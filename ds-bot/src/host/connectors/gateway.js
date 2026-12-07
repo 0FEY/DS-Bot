@@ -4,8 +4,10 @@
 // config. The gateway adds the credential here and streams the answer back.
 // When a connector's read-only switch is on, tools/list answers are filtered to
 // readOnlyHint tools and write tools/call is refused locally.
+import { constants as bufferConstants } from 'node:buffer'
 import { createServer } from 'node:http'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { isIP } from 'node:net'
 
 // Loaded on the first call, not with this file, so that undici's own start-up (it installs a
 // default global dispatcher when none exists) happens after the launcher's proxy policy.
@@ -33,24 +35,140 @@ const sseMessage = (body) => {
   return frames.length === 1 ? frames[0] : null
 }
 
-// Upstreams are https; loopback HTTP is allowed for local custom servers.
-const loopbackHttp = url => /^http:\/\/(127\.|localhost|::1)/i.test(String(url))
-
-const readAll = stream => new Promise((resolve, reject) => {
-  if (stream.errored) { reject(stream.errored); return }
-  const chunks = []
-  stream.on('data', chunk => chunks.push(chunk))
-  stream.on('end', () => resolve(Buffer.concat(chunks)))
-  stream.on('error', reject)
-})
-
-const badGateway = (res) => {
-  if (res.headersSent) { res.destroy(); return }
-  res.writeHead(502, { 'content-type': 'application/json' })
-  res.end(JSON.stringify({ error: 'connector upstream failed' }))
+// Upstreams are https; loopback HTTP is allowed for local custom servers. The
+// address is judged by parsing it, never by a prefix match: a prefix regex
+// passes `http://localhost.evil.com` or `http://127.evil.com` as loopback and
+// `http://127.0.0.1:8080@evil.com` as loopback while its host is evil.com.
+// WHATWG parsing normalizes every other spelling of the same address
+// (127.1, 0x7f000001, [0:0:0:0:0:0:0:1]) to its canonical form, so the parsed
+// hostname is the only thing to test.
+const loopbackHost = (parsed) => {
+  const host = parsed.hostname
+  if (host === 'localhost' || host === '[::1]' || host === '::1') return true
+  return isIP(host) === 4 && host.startsWith('127.')
 }
 
-export function createGateway({ credential, readOnly, onUnauthorized, sessionRecovery, log = () => {} }) {
+const allowedUrl = (parsed) => parsed.protocol === 'https:' || (parsed.protocol === 'http:' && loopbackHost(parsed))
+
+export const loopbackHttp = (url) => {
+  let parsed
+  try { parsed = new URL(String(url)) } catch { return false }
+  return parsed.protocol === 'http:' && loopbackHost(parsed)
+}
+
+// The one rule every connector address passes before it is stored or spoken to:
+// https, or plain http strictly to a loopback host.
+export const isAllowedConnectorUrl = (url) => {
+  let parsed
+  try { parsed = new URL(String(url)) } catch { return false }
+  return allowedUrl(parsed)
+}
+
+// tools/list answers are buffered whole so annotations can be read and filtered;
+// without a cap a hostile or broken upstream exhausts host memory. 16 MiB is far
+// beyond any real tool list; gateways in tests pass a small override.
+export const DEFAULT_MAX_TOOLS_LIST_BYTES = 16 * 1024 * 1024
+
+// A stream that outgrew its cap ends with this typed error.
+export class ResponseTooLargeError extends Error {
+  constructor(maxBytes) {
+    super(`response exceeded ${maxBytes} bytes`)
+    this.name = 'ResponseTooLargeError'
+    this.code = 'RESPONSE_TOO_LARGE'
+  }
+}
+
+// A stored connector address that must not be spoken to: neither https nor
+// strict loopback http. The failure is in the connector's configuration, not
+// upstream, so the answer carries the address message instead of the generic one.
+class ConnectorUrlError extends Error {
+  constructor() {
+    super('connector address must be https')
+    this.name = 'ConnectorUrlError'
+    this.code = 'CONNECTOR_URL_NOT_ALLOWED'
+  }
+}
+
+// Buffered bodies are copied into fixed-size slabs instead of retaining the
+// incoming chunks: an HTTP/1 chunk can be a small view into a much larger
+// receive buffer, so retaining it would pin memory far above the cap.
+const SLAB_BYTES = 64 * 1024
+
+const readAll = (stream, maxBytes) => new Promise((resolve, reject) => {
+  if (stream.errored) { reject(stream.errored); return }
+  const slabs = []
+  let slab = null
+  let slabOffset = 0
+  let total = 0
+  const cleanup = () => {
+    stream.off('data', onData)
+    stream.off('end', onEnd)
+    stream.off('error', onError)
+    slab = null
+    slabs.length = 0
+  }
+  const onData = (chunk) => {
+    const source = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    const len = source.length
+    // Bytes are measured before anything is allocated or copied, so memory never
+    // exceeds the cap plus the slabs already accepted.
+    if (maxBytes !== undefined && len > maxBytes - total) {
+      cleanup()
+      stream.destroy()
+      reject(new ResponseTooLargeError(maxBytes))
+      return
+    }
+    let srcOffset = 0
+    while (srcOffset < len) {
+      if (slab === null) {
+        slab = Buffer.allocUnsafe(maxBytes === undefined ? SLAB_BYTES : Math.min(SLAB_BYTES, maxBytes - total))
+        slabOffset = 0
+        slabs.push(slab)
+      }
+      const copyLen = Math.min(slab.length - slabOffset, len - srcOffset)
+      source.copy(slab, slabOffset, srcOffset, srcOffset + copyLen)
+      slabOffset += copyLen
+      srcOffset += copyLen
+      total += copyLen
+      if (slabOffset >= slab.length) slab = null
+    }
+  }
+  const onEnd = () => {
+    try {
+      // The last slab can be part-filled; the explicit length keeps concat to the
+      // copied bytes (the copies above already carry multi-byte UTF-8 across the
+      // slab boundary: concat joins the slabs back into one unbroken buffer).
+      const out = Buffer.concat(slabs, total)
+      cleanup()
+      resolve(out)
+    } catch (error) {
+      cleanup()
+      reject(error)
+    }
+  }
+  const onError = (error) => { cleanup(); reject(error) }
+  stream.on('data', onData)
+  stream.on('end', onEnd)
+  stream.on('error', onError)
+})
+
+const badGateway = (res, message = 'connector upstream failed') => {
+  if (res.headersSent) { res.destroy(); return }
+  res.writeHead(502, { 'content-type': 'application/json' })
+  res.end(JSON.stringify({ error: message }))
+}
+
+// A broken tools/list cap must not weaken the protection: anything that is not a
+// positive safe integer within what can still decode to a string falls back to the
+// default. The 256 MiB ceiling keeps `toString('utf8')` below MAX_STRING_LENGTH.
+const validMaxToolsListBytes = (value) => (
+  Number.isSafeInteger(value) && value > 0 && value <= Math.min(bufferConstants.MAX_STRING_LENGTH, 256 * 1024 * 1024)
+    ? value
+    : DEFAULT_MAX_TOOLS_LIST_BYTES
+)
+
+export function createGateway({ credential, readOnly, onUnauthorized, sessionRecovery, maxToolsListBytes = DEFAULT_MAX_TOOLS_LIST_BYTES, log = () => {} }) {
+  maxToolsListBytes = validMaxToolsListBytes(maxToolsListBytes)
   const nonce = randomBytes(24).toString('base64url')
   let server = null
   let port = 0
@@ -105,8 +223,14 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
   // old client spoke HTTP/1.1 only, so that is kept. The answer is a stream and is never buffered
   // here. `signal` ends the call when the client leaves.
   async function sendUpstream(id, entry, method, path, headers, body, signal) {
+    // Every attempt validates the exact address it is about to speak to, the
+    // retry after a 401 refresh included: a refreshed credential with an address
+    // that is neither https nor loopback never leaves the process, and the
+    // request is built only from this validated object.
+    let target
+    try { target = new URL(String(entry.url)) } catch { target = null }
+    if (target === null || !allowedUrl(target)) throw new ConnectorUrlError()
     const { request } = await loadUndici()
-    const target = new URL(entry.url)
     const suffix = new URL(path, 'http://x')
     if (suffix.pathname !== '/') {
       target.pathname = `${target.pathname.replace(/\/$/, '')}/${suffix.pathname.replace(/^\//, '')}`
@@ -140,11 +264,6 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
     if (entry === undefined) {
       res.writeHead(404, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'connector not connected' }))
-      return
-    }
-    if (!/^https:\/\//i.test(entry.url) && !loopbackHttp(entry.url)) {
-      res.writeHead(502, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: 'connector address must be https' }))
       return
     }
     // A client that leaves before the upstream answers must not leave its call running.
@@ -198,7 +317,7 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
       upstream?.destroy?.()
       if (abort.signal.aborted) return
       log('ds-bot: connector gateway %s: %s', id, error?.message ?? error)
-      badGateway(res)
+      badGateway(res, error instanceof ConnectorUrlError ? error.message : undefined)
     }
     // Read-only: a write tools/call never reaches the server.
     if (limited && req.method === 'POST' && body !== undefined) {
@@ -216,18 +335,22 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
       if (rpc?.method === 'tools/list') {
         let upstream
         let raw
+        let isSse
+        let payload
         try {
           upstream = await sendWithRefresh(entry)
           if (upstream === undefined) return
           if (upstream.errored) throw upstream.errored
           if (upstream.statusCode === 401 && signInAgain(id, body, upstream, res)) return
-          raw = await readAll(upstream)
+          raw = await readAll(upstream, maxToolsListBytes)
+          // Reading and decoding are the same failure domain as the stream
+          // itself: an answer that cannot decode never reaches the client.
+          isSse = String(upstream.headers['content-type'] ?? '').includes('text/event-stream')
+          payload = isSse ? sseMessage(raw.toString('utf8')) : raw.toString('utf8')
         } catch (error) {
           failUpstream(error, upstream)
           return
         }
-        const isSse = String(upstream.headers['content-type'] ?? '').includes('text/event-stream')
-        const payload = isSse ? sseMessage(raw.toString('utf8')) : raw.toString('utf8')
         let out = raw
         try {
           const parsed = payload === null ? null : JSON.parse(payload)
@@ -289,15 +412,20 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
     }
     // Unfiltered tools/list: buffer to learn annotations, then send as-is.
     let raw
+    let payload
     try {
-      raw = await readAll(upstream)
+      raw = await readAll(upstream, maxToolsListBytes)
+      // Decoding belongs to the same failure domain as the read itself, in both
+      // the filtered and the unfiltered path.
+      const isSse = String(upstream.headers['content-type'] ?? '').includes('text/event-stream')
+      payload = isSse ? sseMessage(raw.toString('utf8')) : raw.toString('utf8')
     } catch (error) {
       failUpstream(error, upstream)
       return
     }
     try {
-      const isSse = String(upstream.headers['content-type'] ?? '').includes('text/event-stream')
-      const payload = isSse ? sseMessage(raw.toString('utf8')) : raw.toString('utf8')
+      // Parsing stays best-effort: the answer passes through byte-for-byte even
+      // when it is not one parseable JSON-RPC payload.
       if (payload !== null) processList(id, JSON.parse(payload), false)
     } catch { /* annotations stay as they were */ }
     res.writeHead(upstream.statusCode ?? 502, heads)
