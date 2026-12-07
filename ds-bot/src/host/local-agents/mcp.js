@@ -50,6 +50,13 @@ function isLoopbackOrigin(origin) {
 
 const PROTOCOL_VERSION = '2025-03-26'
 const KEEPALIVE_MS = 20_000
+// One JSON-RPC POST can legitimately carry large tool arguments (diffs, file
+// contents), so the cap is generous; it exists to stop an unbounded string from
+// growing until the host runs out of memory. The read deadline is a total
+// deadline, not an idle one: a client trickling one byte at a time (slowloris)
+// must not hold the request open forever.
+export const DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024
+export const DEFAULT_BODY_TIMEOUT_MS = 30_000
 export const META_LIST_TOOLS = 'dsbot_list_tools'
 export const META_CALL_TOOL = 'dsbot_call_tool'
 export const toolSignature = tools => (Array.isArray(tools) ? tools : []).map(tool => tool?.name).filter(Boolean).sort().join('\0')
@@ -203,7 +210,7 @@ export function packMcpTools(listed, { schemaBudget, coreTools = DEFAULT_CORE_TO
 export class LoopbackMcp {
   // onCall(name, args) -> Promise<{text, isError}> runs while the adapter waits
   // for the DSH result; it resolves when the tool call settles.
-  constructor(tools, onCall, { onToolsListed, onStreamsEmpty, onCallClosed, schemaBudget, coreTools } = {}) {
+  constructor(tools, onCall, { onToolsListed, onStreamsEmpty, onCallClosed, schemaBudget, coreTools, maxBodyBytes, bodyTimeoutMs } = {}) {
     this.token = randomBytes(32).toString('hex')
     this.tools = tools
     this.onCall = onCall
@@ -212,6 +219,8 @@ export class LoopbackMcp {
     this.onCallClosed = onCallClosed
     this.schemaBudget = Number.isSafeInteger(schemaBudget) && schemaBudget > 0 ? schemaBudget : undefined
     this.coreTools = Array.isArray(coreTools) ? coreTools : DEFAULT_CORE_TOOLS
+    this.maxBodyBytes = Number.isSafeInteger(maxBodyBytes) && maxBodyBytes > 0 ? maxBodyBytes : DEFAULT_MAX_BODY_BYTES
+    this.bodyTimeoutMs = Number.isSafeInteger(bodyTimeoutMs) && bodyTimeoutMs > 0 ? bodyTimeoutMs : DEFAULT_BODY_TIMEOUT_MS
     this.calls = new Map()
     this.streams = new Set()
     this.closed = false
@@ -219,8 +228,10 @@ export class LoopbackMcp {
     this.bindingEpoch = 0
     this.lastServedToolSig = undefined
     this.server = createServer((request, response) => void this.serve(request, response).catch(() => {
-      if (!response.headersSent) response.writeHead(500)
-      response.end()
+      try {
+        if (!response.headersSent && !response.destroyed) response.writeHead(500)
+        response.end()
+      } catch {}
     }))
     this.url = undefined
   }
@@ -377,7 +388,31 @@ export class LoopbackMcp {
     // started while detached (or bound to a previous live) cannot dispatch
     // into a newly rebound live after detach()/rebind().
     const epoch = this.bindingEpoch
-    const body = await readBody(request)
+    let body
+    try {
+      body = await readBody(request, this.maxBodyBytes, this.bodyTimeoutMs)
+    } catch (error) {
+      // A body that cannot be read never reaches JSON parsing. When the client
+      // already went away the response is destroyed and there is nothing to
+      // write to; otherwise the failure is answered like any other request.
+      if (response.destroyed || response.writableEnded) return
+      const status = error?.code === 'BODY_TOO_LARGE' ? 413 : error?.code === 'BODY_TIMEOUT' ? 408 : 400
+      const text = status === 413 ? 'request body too large' : status === 408 ? 'request body timeout' : 'request body read failed'
+      response.writeHead(status, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32000, message: text } }))
+      // The rest of the body is still arriving, and destroying the socket now
+      // would race this answer against a TCP reset. readBody leaves the stream
+      // resumed so node keeps discarding the incoming bytes; once the request
+      // stream closes the connection is a clean idle keep-alive connection
+      // under the server's normal lifecycle. A client that never finishes
+      // sending gets one more timeout window before its socket is destroyed.
+      if (!request.closed && !request.destroyed && !request.readableEnded) {
+        const drainTimer = setTimeout(() => { request.socket.destroy() }, this.bodyTimeoutMs)
+        drainTimer.unref?.()
+        request.once('close', () => clearTimeout(drainTimer))
+      }
+      return
+    }
     let message
     try { message = JSON.parse(body) } catch { response.writeHead(400); response.end(); return }
     const messages = Array.isArray(message) ? message : [message]
@@ -605,10 +640,79 @@ export class LoopbackMcp {
   }
 }
 
-const readBody = (request) => new Promise((resolve, reject) => {
-  let body = ''
-  request.setEncoding('utf8')
-  request.on('data', chunk => { body += chunk })
-  request.on('end', () => resolve(body))
-  request.on('error', reject)
+const bodyReadError = (code, message) => Object.assign(new Error(message), { code })
+
+// Reads one request body with a hard byte ceiling and a total (not idle)
+// deadline. Bytes are counted on the raw buffers and the body is decoded once
+// at the end, so multi-byte UTF-8 characters cannot slip past the cap through
+// UTF-16 string lengths or split across chunk boundaries. A valid oversized
+// Content-Length fails before the first byte; a missing or misleading one is
+// still caught by the streaming byte count.
+const readBody = (request, maxBytes, timeoutMs) => new Promise((resolve, reject) => {
+  let chunks = null
+  let total = 0
+  let ended = false
+  let settled = false
+  let timer
+  const cleanup = () => {
+    clearTimeout(timer)
+    request.removeListener('data', onData)
+    request.removeListener('end', onEnd)
+    request.removeListener('error', onError)
+    request.removeListener('close', onClose)
+    chunks = null
+  }
+  const fail = (error) => {
+    if (settled) return
+    settled = true
+    cleanup()
+    // Keep the stream flowing with no listeners so node discards the rest of
+    // the body instead of leaving it unread in the socket buffer; whoever
+    // answers the request can then close or reuse the connection cleanly.
+    request.resume()
+    reject(error)
+  }
+  const onData = (chunk) => {
+    // Chunks that arrive in the same tick as a failure must not reach the
+    // buffer list: cleanup() already dropped it.
+    if (settled) return
+    total += chunk.length
+    if (total > maxBytes) {
+      fail(bodyReadError('BODY_TOO_LARGE', `request body exceeds the ${maxBytes} byte limit`))
+      return
+    }
+    chunks.push(chunk)
+  }
+  const onEnd = () => {
+    if (settled) return
+    ended = true
+    settled = true
+    const buffers = chunks
+    cleanup()
+    resolve(Buffer.concat(buffers).toString('utf8'))
+  }
+  const onError = error => fail(error)
+  // 'close' fires after a completed body too; only a close before 'end' means
+  // the client went away mid-body and the bytes can never complete.
+  const onClose = () => {
+    if (!ended) fail(bodyReadError('BODY_INCOMPLETE', 'the connection closed before the request body completed'))
+  }
+  // Header names are lowercase in node. A value that is not a plain
+  // non-negative integer (whitespace, sign, duplicates joined with a comma) is
+  // ignored here rather than trusted or rejected: the streaming count below is
+  // authoritative either way. Lengths beyond 15 digits exceed any cap as
+  // integers, so exact parsing is unnecessary. This check stays below the
+  // listener declarations so cleanup() never touches them uninitialized.
+  const contentLength = request.headers['content-length']
+  if (typeof contentLength === 'string' && contentLength.length <= 15 && /^\d+$/.test(contentLength) && Number(contentLength) > maxBytes) {
+    fail(bodyReadError('BODY_TOO_LARGE', `request body exceeds the ${maxBytes} byte limit`))
+    return
+  }
+  chunks = []
+  timer = setTimeout(() => fail(bodyReadError('BODY_TIMEOUT', `request body did not complete within ${timeoutMs} ms`)), timeoutMs)
+  timer.unref?.()
+  request.on('data', onData)
+  request.on('end', onEnd)
+  request.on('error', onError)
+  request.on('close', onClose)
 })
