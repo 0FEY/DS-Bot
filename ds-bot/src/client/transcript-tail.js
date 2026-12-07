@@ -63,20 +63,10 @@ export function RequestTail({ sessionId, useRoster, useCards, useHeldCards, useW
 const flowNear = anchor => anchor?.closest?.('[data-bt-center]')?.querySelector('[data-bt-flow]')
   ?? document.querySelector('[data-bt-flow]')
 
-// A blank Session has no transcript yet. Its cards go on the empty page itself, before
-// the composer's seat, so they scroll with the page and are never part of the input.
-function blankPage(anchor, current) {
-  const seat = anchor?.closest?.('[data-composer-seat]')
-  if (!seat?.parentNode) return null
-  const page = current ?? document.createElement('div')
-  page.className = 'bt-tail-blank'
-  if (page.nextSibling !== seat) seat.parentNode.insertBefore(page, seat)
-  return page
-}
-
-// The DSH plugin only has slots around the composer, so what belongs to the transcript is
-// moved to its end from there.
-export function IntoTranscript({ children }) {
+// What belongs to the transcript but is mounted by the composer is moved to its end from
+// there. `blankPage` gives a place when there is no transcript yet (the DSH plugin's blank
+// Session); without one the cards draw where they are.
+export function IntoTranscript({ blankPage = null, children }) {
   const anchor = useRef(null)
   const [host, setHost] = useState(null)
   useLayoutEffect(() => {
@@ -88,7 +78,7 @@ export function IntoTranscript({ children }) {
       frame = 0
       flow = flowNear(anchor.current)
       if (flow) { blank?.remove(); blank = null }
-      else blank = blankPage(anchor.current, blank)
+      else blank = blankPage?.(anchor.current, blank) ?? null
       setHost(flow ?? blank)
     }
     // Streaming mutates the transcript constantly: look again only once its end is gone.

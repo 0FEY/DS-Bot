@@ -4,23 +4,24 @@ import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 
-// The plugin form can only mount around the composer, so IntoTranscript moves its cards
-// out: to the end of the transcript, or onto the empty page of a blank Session.
+// The plugin form can only mount around the composer, so its cards are moved out: to the
+// end of the transcript, or onto the empty page of a blank Session.
 const { outputFiles } = await build({
-  entryPoints: [fileURLToPath(new URL('../src/client/transcript-tail.js', import.meta.url))],
+  entryPoints: [fileURLToPath(new URL('../src/client/plugin-tail.js', import.meta.url))],
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
   external: ['react', 'react-dom'],
   plugins: [{
     name: 'cards',
     setup(bundler) {
-      const cards = /^\.\/(btw|computer|connectors|error-boundary|handoff-card|learning-card|model-menu|questions|secret-card|widget-cell|work-pause-card|memo)\.js$/
+      const cards = /^\.\/(btw|computer|connectors|error-boundary|handoff-card|learning-card|model-menu|queue-card|questions|secret-card|widget-cell|work-pause-card|memo)\.js$/
       bundler.onResolve({ filter: cards }, args => ({ path: args.path.slice(2), namespace: 'card' }))
       bundler.onLoad({ filter: /.*/, namespace: 'card' }, () => ({
         contents: `const none = () => null
           export const memo = fn => fn, wrapCellBoundary = node => node
           export const BtwTail = none, AppAccessTail = none, ComputerHandoffTail = none, ConnectorTail = none, MailTail = none
           export const HandoffTail = none, LearningTail = none, ModelChoiceTail = none, QuestionTail = none, SecretTail = none
-          export const WidgetTail = none, WorkPauseTail = none`,
+          export const WidgetTail = none, WorkPauseTail = none
+          export const SessionQueueTail = none, QuestionCard = none`,
         loader: 'js',
       }))
     },
@@ -58,8 +59,8 @@ function page({ flow = null } = {}) {
     MutationObserver: class { constructor(fn) { observe = fn } observe() {} disconnect() {} },
     requestAnimationFrame: (fn) => { fn(); return 0 }, cancelAnimationFrame() {},
   })
-  const render = () => module.exports.IntoTranscript({ children: 'card' })
-  render()
+  const mount = module.exports.PluginTail({})
+  mount.type(mount.props)
   return { nodes, seat, state, mutate: () => observe(), host: () => host, stop: () => stop() }
 }
 

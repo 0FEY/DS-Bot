@@ -95368,15 +95368,7 @@ function RequestTail({ sessionId, useRoster, useCards, useHeldCards, useWork, us
   );
 }
 var flowNear = (anchor) => anchor?.closest?.("[data-bt-center]")?.querySelector("[data-bt-flow]") ?? document.querySelector("[data-bt-flow]");
-function blankPage(anchor, current2) {
-  const seat = anchor?.closest?.("[data-composer-seat]");
-  if (!seat?.parentNode) return null;
-  const page = current2 ?? document.createElement("div");
-  page.className = "bt-tail-blank";
-  if (page.nextSibling !== seat) seat.parentNode.insertBefore(page, seat);
-  return page;
-}
-function IntoTranscript({ children }) {
+function IntoTranscript({ blankPage: blankPage2 = null, children }) {
   const anchor = (0, import_react128.useRef)(null);
   const [host, setHost] = (0, import_react128.useState)(null);
   (0, import_react128.useLayoutEffect)(() => {
@@ -95390,7 +95382,7 @@ function IntoTranscript({ children }) {
       if (flow) {
         blank3?.remove();
         blank3 = null;
-      } else blank3 = blankPage(anchor.current, blank3);
+      } else blank3 = blankPage2?.(anchor.current, blank3) ?? null;
       setHost(flow ?? blank3);
     };
     const observer2 = new MutationObserver(() => {
@@ -95411,16 +95403,24 @@ function IntoTranscript({ children }) {
 
 // src/client/plugin-tail.js
 var import_react129 = require("react");
+function blankPage(anchor, current2) {
+  const seat = anchor?.closest?.("[data-composer-seat]");
+  if (!seat?.parentNode) return null;
+  const page = current2 ?? document.createElement("div");
+  page.className = "bt-tail-blank";
+  if (page.nextSibling !== seat) seat.parentNode.insertBefore(page, seat);
+  return page;
+}
 function PluginTail(props) {
   return (0, import_react129.createElement)(
     IntoTranscript,
-    null,
+    { blankPage },
     (0, import_react129.createElement)(RequestTail, props),
     (0, import_react129.createElement)(SessionQueueTail, props)
   );
 }
 function TranscriptQuestion(props) {
-  return (0, import_react129.createElement)(IntoTranscript, null, (0, import_react129.createElement)(QuestionCard, props));
+  return (0, import_react129.createElement)(IntoTranscript, { blankPage }, (0, import_react129.createElement)(QuestionCard, props));
 }
 
 // src/client/paste-card-dsh.js
