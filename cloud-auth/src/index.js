@@ -767,7 +767,7 @@ export async function handleRequest(request, env, { nowMs = Date.now(), fetchFn 
     })
   }
 
-  if (request.method === 'GET' && url.pathname === '/favicon.svg') {
+  if (request.method === 'GET' && url.pathname === '/dsbot-icon.svg') {
     return new Response(DSBOT_FAVICON_SVG, {
       status: 200,
       headers: {
