@@ -1175,6 +1175,10 @@ export function install(rt) {
     ]
     return files
   }
+  // Scan and import read a server address the same way: only a string counts.
+  // A non-string `url` (a number, object or array in a hand-edited config) must
+  // not shadow a valid string `serverUrl`, and it must never be stored as-is.
+  const importUrl = (spec) => (typeof spec?.url === 'string' ? spec.url : typeof spec?.serverUrl === 'string' ? spec.serverUrl : undefined)
   const importScan = async () => {
     const found = []
     for (const file of importFiles()) {
@@ -1184,7 +1188,7 @@ export function install(rt) {
       if (servers === null || typeof servers !== 'object' || Array.isArray(servers)) continue
       for (const [name, spec] of Object.entries(servers)) {
         if (spec === null || typeof spec !== 'object') continue
-        const url = typeof spec.url === 'string' ? spec.url : typeof spec.serverUrl === 'string' ? spec.serverUrl : undefined
+        const url = importUrl(spec)
         const command = typeof spec.command === 'string' ? spec.command : undefined
         if (url === undefined && command === undefined) continue
         found.push({
@@ -1447,8 +1451,8 @@ export function install(rt) {
         const taken = new Set(Object.keys(state.connectors ?? {}))
         const id = customId(name, taken)
         const custom = { name }
-        if (typeof spec.url === 'string' || typeof spec.serverUrl === 'string') {
-          const address = spec.url ?? spec.serverUrl
+        const address = importUrl(spec)
+        if (address !== undefined) {
           if (!isAllowedConnectorUrl(address)) {
             skipped.push({ name, reason: 'Connector addresses must start with https://' })
             continue
