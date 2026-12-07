@@ -4,14 +4,16 @@
 // prompt cache still hits.
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { carryPrefixReusableCompaction } from './cache-prefix.js'
+import { carryPrefixReusableCompaction, isSessionPrefixWarm } from './cache-prefix.js'
 import { OCR_CACHE_MAX, OCR_PROMPT, OCR_RETRY_MS, OCR_TIMEOUT_MS } from './constants.js'
 import { replaceFile } from './files.js'
 import { assembleLlmStream } from './models.js'
 import { splitRef } from './text.js'
 
 const DEFAULT_MAX_LIVE_IMAGES = 4
+const DEFAULT_WARM_MAX_LIVE_IMAGES = 10
 const DEFAULT_OFFLOAD_PRESSURE_RATIO = 0.5
+const DEFAULT_WARM_OFFLOAD_PRESSURE_RATIO = 0.8
 
 // ---------------------------------------------------------------------------
 // Offloaded-image placeholder wording (#2976).
@@ -223,12 +225,14 @@ export function install(rt) {
 
   // `textOnlyModels` names models whose provider claims image input but rejects it.
   const textOnlyModels = new Set(config.textOnlyModels ?? [])
-  const maxLiveImages = Number.isInteger(config.imageOffloadMaxLive) && config.imageOffloadMaxLive >= 0
+  const explicitMaxLive = Number.isInteger(config.imageOffloadMaxLive) && config.imageOffloadMaxLive >= 0
+  const maxLiveImages = explicitMaxLive
     ? config.imageOffloadMaxLive
     : DEFAULT_MAX_LIVE_IMAGES
-  const pressureRatio = typeof config.imageOffloadPressureRatio === 'number'
+  const explicitPressureRatio = typeof config.imageOffloadPressureRatio === 'number'
     && config.imageOffloadPressureRatio > 0
     && config.imageOffloadPressureRatio <= 1
+  const pressureRatio = explicitPressureRatio
     ? config.imageOffloadPressureRatio
     : DEFAULT_OFFLOAD_PRESSURE_RATIO
   const ocrPath = join(home, 'ocr.json')
@@ -620,7 +624,7 @@ export function install(rt) {
     return kind === 'error' || kind === 'aborted'
   }
 
-  const pressureTriggered = async (session) => {
+  const pressureTriggered = async (session, { warm = false } = {}) => {
     if (maxLiveImages === 0) return true
     if (typeof rt.contextRuntime?.linesForSession !== 'function') return false
     try {
@@ -637,22 +641,40 @@ export function install(rt) {
         checkRatio: config.checkRatio,
         checkTokens: config.checkTokens,
       })
-      return Number.isFinite(lines?.check) && lines.check > 0 && tokens >= lines.check * pressureRatio
+      const effectiveRatio = warm && !explicitPressureRatio
+        ? Math.max(pressureRatio, DEFAULT_WARM_OFFLOAD_PRESSURE_RATIO)
+        : pressureRatio
+      return Number.isFinite(lines?.check) && lines.check > 0 && tokens >= lines.check * effectiveRatio
     } catch {
       return false
     }
   }
 
-  const offloadSelection = (candidates, highPressure) => {
+  const offloadSelection = (candidates, highPressure, { warm = false } = {}) => {
     const liveCount = liveImageCount(candidates)
     if (liveCount === 0) return { liveCount, targets: [], keepsLive: false }
     if (highPressure) return { liveCount, targets: candidates, keepsLive: false }
-    if (liveCount <= maxLiveImages) return { liveCount, targets: [], keepsLive: true }
+    const limit = warm && !explicitMaxLive ? Math.max(maxLiveImages, DEFAULT_WARM_MAX_LIVE_IMAGES) : maxLiveImages
+    if (liveCount <= limit) return { liveCount, targets: [], keepsLive: true }
     return {
       liveCount,
-      targets: oldestOffloadTargets(candidates, liveCount - maxLiveImages),
-      keepsLive: maxLiveImages > 0,
+      targets: oldestOffloadTargets(candidates, liveCount - limit),
+      keepsLive: limit > 0,
     }
+  }
+
+  // Reclaims earlier-turn images on a cold-cache wakeup (zero extra prefix miss).
+  async function offloadColdImages(session, { beforeSeq } = {}) {
+    if (closed || rt.readOnly() !== undefined || !session || !Number.isInteger(beforeSeq)) return 0
+    if (!ctx.sessions.messageProjections.some(projection => projection.type === 'image/offload')) return 0
+    const candidates = offloadTargets(session, beforeSeq)
+    if (liveImageCount(candidates) === 0) return 0
+    const highPressure = await pressureTriggered(session, { warm: false })
+    const selection = offloadSelection(candidates, highPressure, { warm: false })
+    if (selection.targets.length === 0) return 0
+    session.append('image/offload', { targets: selection.targets })
+    await ctx.sessions.flush(session)
+    return selection.targets.reduce((count, target) => count + target.imageIndexes.length, 0)
   }
 
   ctx.on('agent/status', ({ agent, status }) => {
@@ -703,13 +725,14 @@ export function install(rt) {
             checkedSessions.add(session)
             return
           }
-          const highPressure = await pressureTriggered(session)
+          const warm = isSessionPrefixWarm(session)
+          const highPressure = await pressureTriggered(session, { warm })
           if (!isLiveSession()) return
           if (blockedInsideLock()) {
             sessionsWithImages.add(sessionId)
             return
           }
-          const selection = offloadSelection(offloadTargets(session, beforeSeq), highPressure)
+          const selection = offloadSelection(offloadTargets(session, beforeSeq), highPressure, { warm })
           if (selection.liveCount === 0) {
             checkedSessions.add(session)
             return
@@ -737,13 +760,14 @@ export function install(rt) {
             checkedSessions.add(session)
             return
           }
-          const highPressure = await pressureTriggered(session)
+          const warm = isSessionPrefixWarm(session)
+          const highPressure = await pressureTriggered(session, { warm })
           if (!isLiveSession()) return
           if (blockedBeforeLock()) {
             sessionsWithImages.add(sessionId)
             return
           }
-          const selection = offloadSelection(candidates, highPressure)
+          const selection = offloadSelection(candidates, highPressure, { warm })
           if (selection.targets.length === 0) {
             sessionsWithImages.add(sessionId)
             return
@@ -773,5 +797,5 @@ export function install(rt) {
     ocrFailed.clear()
   }, 'ds-bot: images cleanup')
 
-  Object.assign(rt, { imagesForGroup })
+  Object.assign(rt, { imagesForGroup, offloadColdImages })
 }

@@ -28,7 +28,15 @@ import { buildCheckpointPack, extractToolTrail, toolArgSummary as summarizeToolA
 import { install as ensureContextRuntime } from './context-runtime.js'
 import { assembleLlmStream } from './models.js'
 import { isImageUrlRejection } from './overload.js'
-import { markPrefixReusableCompaction, unmarkPrefixReusableCompaction } from './cache-prefix.js'
+import {
+  assessPruneCacheImpact,
+  calibratedRetainTokens,
+  isSessionPrefixWarm,
+  lastSessionUsage,
+  markPrefixReusableCompaction,
+  shouldPruneForCache,
+  unmarkPrefixReusableCompaction,
+} from './cache-prefix.js'
 import { compressedRelayPreview, parseReplies, presentedFileName, presentedFiles, relayRange, stackReplies } from '../shared/group-replies.js'
 import { CHECKPOINT_PROMPT, DEFAULT_CHECK_RATIO, STEWARD_SYSTEM, checkpointCount, checkpointTail, checkpointTailNote, checkpointText, parseDecision, selectRetainedRange, stewardRequest } from './steward.js'
 import { RESUME_DELAY_MS } from './resume.js'
@@ -2177,29 +2185,34 @@ export function install(rt) {
     return undefined
   }
 
-  // Read-only dry-run of how many tokens tool-result pruning would reclaim without
-  // mutating the Session or breaking the provider's KV prefix cache.
+  // Read-only dry-run of how many tokens tool-result pruning would reclaim and
+  // how much trailing cached suffix mutating the earliest prunable node would bust.
   function estimatePrunableSavings(session, pruner, { beforeSeq } = {}) {
-    if (typeof pruner?.pruneContent !== 'function' || typeof session?.eventAt !== 'function') return undefined
-    const nodes = session?.surface?.nodes
-    if (!Array.isArray(nodes)) return undefined
-    const meter = ctx.get?.('tokenMeter')
-    let count = 0
-    let saved = 0
-    for (const seq of nodes) {
-      if (beforeSeq !== undefined && seq >= beforeSeq) continue
-      const event = session.eventAt(seq)
-      if (event?.type !== 'tool/result') continue
-      const original = typeof session.deriveEventMessage === 'function' ? session.deriveEventMessage(event) : event.data?.message
-      if (!Array.isArray(original?.content)) continue
-      const pruned = pruner.pruneContent(original.content)
-      if (pruned === null) continue
-      count += 1
-      const before = meter?.estimateMessage?.(original) ?? fallbackMessageTokens(original)
-      const after = meter?.estimateMessage?.({ ...original, content: pruned }) ?? fallbackMessageTokens({ ...original, content: pruned })
-      saved += Math.max(0, before - after)
-    }
-    return { count, saved }
+    return assessPruneCacheImpact(session, pruner, {
+      beforeSeq,
+      meter: ctx.get?.('tokenMeter'),
+      fallbackMessageTokens,
+    })
+  }
+
+  // Returns true only when model-free tool-result pruning is net-positive for
+  // prompt cache (always allowed on cold caches; gated on warm caches so we
+  // never wipe 150k+ cached tokens to reclaim a tiny tool output before condense).
+  function allowCacheAwarePrune(session, pruner, { tokens, target, usable, beforeSeq } = {}) {
+    if (pruner === undefined) return false
+    const warm = isSessionPrefixWarm(session)
+    if (!warm) return true
+    const impact = estimatePrunableSavings(session, pruner, { beforeSeq })
+    if (impact === undefined) return false
+    return shouldPruneForCache({
+      warm,
+      tokens,
+      target,
+      usable,
+      saved: impact.saved,
+      invalidatedSuffix: impact.invalidatedSuffix,
+      count: impact.count,
+    })
   }
 
   // Prunes only tool results older than `beforeSeq`, matching ToolResultPruner's
@@ -2326,8 +2339,8 @@ export function install(rt) {
   }
 
   // Condenses the part through its own backend. `inTurn`: before a step of a running
-  // turn past the hard line, retains a balanced recent verbatim tail (~16% of the usable
-  // window, capped below the check line) via compactRegion and only falls back to
+  // turn past the hard line, retains a bounded recent verbatim tail (calibrated to real
+  // provider token density and capped at 16k tokens) via compactRegion and only falls back to
   // context-overflow when still at or above the hard line; otherwise runs as an idle
   // maintenance pass targeting below the check line, whose checkpoint carries recent
   // verbatim exchanges and tool activity. True when the part ended up below its target
@@ -2345,7 +2358,13 @@ export function install(rt) {
       // service gives the engine its own context, with the services it injects.
       let result = null
       if (inTurn) {
-        const retainTokens = Math.min(Math.floor(lines.usable * 0.16), Math.floor(lines.check * 0.35))
+        const retainTokens = calibratedRetainTokens({
+          usable: lines.usable,
+          check: lines.check,
+          session: agent.session,
+          meter: ctx.get?.('tokenMeter'),
+          fallbackMessageTokens,
+        })
         const range = typeof engine.compactRegion === 'function'
           ? selectRetainedRange(agent.session, measureOf(agent.session), retainTokens)
           : null
@@ -5249,22 +5268,69 @@ export function install(rt) {
     const lines = await contextLines(agent.session, { route: payload.modelSelection }).catch(() => undefined)
     let tokens = tokensOf(agent.session)
     if (fresh === undefined && tokens !== undefined && tokens > 0) lowerPartBase(agent.id, tokens)
+    // Cold-cache opportunistic cleanup: when a session wakes up after its KV
+    // cache has already expired, reclaiming old oversized tool outputs and
+    // earlier-turn images incurs zero extra cache-invalidation penalty and
+    // directly shrinks the cold reload.
+    if (
+      !readOnly()
+      && payload.step === 1
+      && lines !== undefined
+      && tokens !== undefined
+      && !localPart(agent.session)
+      && tokens >= Math.floor(lines.check * 0.5)
+      && lastSessionUsage(agent.session) !== undefined
+      && !isSessionPrefixWarm(agent.session)
+    ) {
+      try {
+        const cutoff = protectedPruneCutoff(agent.session)
+        if (cutoff !== undefined) {
+          const offloaded = await rt.offloadColdImages?.(agent.session, { beforeSeq: cutoff })
+          if (Number.isFinite(offloaded) && offloaded > 0) {
+            const afterImages = tokensOf(agent.session)
+            if (afterImages !== undefined) {
+              tokens = afterImages
+              lowerPartBase(agent.id, afterImages)
+            }
+          }
+        }
+        const pruner = prunerOf(agent)
+        const coldDry = pruner === undefined ? undefined : estimatePrunableSavings(agent.session, pruner, { beforeSeq: cutoff })
+        if (tokens >= Math.floor(lines.check * 0.5) && coldDry !== undefined && coldDry.count > 0 && coldDry.saved >= 4_000) {
+          const reclaimed = await pruneToolResults(agent, { inTurn: true, target: Math.floor(lines.check * 0.5), signal: payload.signal })
+          if (reclaimed.pruned > 0) {
+            const afterCold = tokensOf(agent.session)
+            if (afterCold !== undefined) {
+              tokens = afterCold
+              lowerPartBase(agent.id, afterCold)
+            }
+          }
+        }
+      } catch (error) {
+        if (payload.signal?.aborted) throw error
+      }
+    }
     if (deferredPrune.has(agent.id)) {
       if (lines !== undefined && tokens !== undefined && tokens < lines.check) {
         deferredPrune.delete(agent.id)
       } else if (!readOnly() && lines !== undefined && tokens !== undefined && tokens >= lines.check) {
         deferredPrune.delete(agent.id)
-        const deferred = await pruneToolResults(agent, { inTurn: true, target: lines.check, signal: payload.signal })
-        if (deferred.pruned > 0) {
-          const afterDeferred = tokensOf(agent.session)
-          if (afterDeferred !== undefined) {
-            tokens = afterDeferred
-            if (afterDeferred < lines.check) partBase.set(agent.id, afterDeferred)
-            else lowerPartBase(agent.id, afterDeferred)
+        const pruner = prunerOf(agent)
+        const canCompact = engineOf(agent) !== undefined
+        if (!canCompact || allowCacheAwarePrune(agent.session, pruner, { tokens, target: lines.check, usable: lines.usable })) {
+          const deferred = await pruneToolResults(agent, { inTurn: true, target: lines.check, signal: payload.signal })
+          if (deferred.pruned > 0) {
+            const afterDeferred = tokensOf(agent.session)
+            if (afterDeferred !== undefined) {
+              tokens = afterDeferred
+              if (afterDeferred < lines.check) partBase.set(agent.id, afterDeferred)
+              else lowerPartBase(agent.id, afterDeferred)
+            }
           }
         }
-        // If deferred pruning still leaves the part at/above check, ensure turn-end
-        // checkContext runs instead of being blocked by the C/4 growth gate.
+        // If deferred pruning was skipped to preserve warm cache or still leaves
+        // the part at/above check, ensure turn-end checkContext runs instead of
+        // being blocked by the C/4 growth gate.
         if (tokens >= lines.check) midTurnCondensed.add(agent.id)
       }
     }
@@ -5278,15 +5344,33 @@ export function install(rt) {
     // When an explicit binding checkTokens cap lowers check well below hard, condense
     // in place past the mid-turn soft line without tearing down the active turn.
     if (tokens < lines.hard) {
-      const pruned = await pruneToolResults(agent, { inTurn: true, target: midTurnSoft, signal: payload.signal })
-      const afterPrune = pruned.pruned > 0 ? tokensOf(agent.session) : tokens
+      const pruner = prunerOf(agent)
+      const canCompact = engineOf(agent) !== undefined
+      const skipPruneForWarmCache = canCompact
+        && pruner !== undefined
+        && !allowCacheAwarePrune(agent.session, pruner, { tokens, target: midTurnSoft, usable: lines.usable })
+      const pruned = skipPruneForWarmCache
+        ? { pruned: 0 }
+        : await pruneToolResults(agent, { inTurn: true, target: midTurnSoft, signal: payload.signal })
+      let afterPrune = pruned.pruned > 0 ? tokensOf(agent.session) : tokens
       if (afterPrune !== undefined && afterPrune < midTurnSoft) {
         if (afterPrune < lines.check) partBase.set(agent.id, afterPrune)
         else lowerPartBase(agent.id, afterPrune)
         return next()
       }
-      const condensed = engineOf(agent) !== undefined
+      const condensed = canCompact
         && await condense(agent, lines, { inTurn: true, signal: payload.signal, outcome: { overflow: false } })
+      if (!condensed && skipPruneForWarmCache) {
+        const fallback = await pruneToolResults(agent, { inTurn: true, target: midTurnSoft, signal: payload.signal })
+        if (fallback.pruned > 0) {
+          afterPrune = tokensOf(agent.session)
+          if (afterPrune !== undefined && afterPrune < midTurnSoft) {
+            if (afterPrune < lines.check) partBase.set(agent.id, afterPrune)
+            else lowerPartBase(agent.id, afterPrune)
+            return next()
+          }
+        }
+      }
       if (!condensed) {
         partBase.set(agent.id, afterPrune ?? tokens)
         // Throttle further mid-turn retries below hard without suppressing the idle
@@ -5295,7 +5379,14 @@ export function install(rt) {
       }
       return next()
     }
-    const pruned = await pruneToolResults(agent, { inTurn: true, target: lines.hard, signal: payload.signal })
+    const hardPruner = prunerOf(agent)
+    const hardCanCompact = engineOf(agent) !== undefined && !hardPreStepBackoff.has(agent.id)
+    const skipHardPruneForWarmCache = hardCanCompact
+      && hardPruner !== undefined
+      && !allowCacheAwarePrune(agent.session, hardPruner, { tokens, target: lines.hard, usable: lines.usable })
+    const pruned = skipHardPruneForWarmCache
+      ? { pruned: 0 }
+      : await pruneToolResults(agent, { inTurn: true, target: lines.hard, signal: payload.signal })
     if (pruned.pruned > 0) {
       const afterPrune = tokensOf(agent.session)
       if (afterPrune !== undefined && afterPrune < lines.hard) {
@@ -5315,6 +5406,20 @@ export function install(rt) {
     }
     const outcome = { overflow: false }
     if (await decide(agent, { midTurn: payload.step > 1 }) === 'compact' && await condense(agent, lines, { inTurn: true, signal: payload.signal, outcome })) return next()
+    // Safety valve: if warm-cache gating skipped pruning expecting condense to run
+    // on the hot prefix, but condense declined or failed, fall back to pruning before
+    // forcing a part switch or risking a provider overflow.
+    if (skipHardPruneForWarmCache) {
+      const fallback = await pruneToolResults(agent, { inTurn: true, target: lines.hard, signal: payload.signal })
+      if (fallback.pruned > 0) {
+        const afterFallback = tokensOf(agent.session)
+        if (afterFallback !== undefined && afterFallback < lines.hard) {
+          if (afterFallback < lines.check) partBase.set(agent.id, afterFallback)
+          else lowerPartBase(agent.id, afterFallback)
+          return next()
+        }
+      }
+    }
     const midTurn = payload.step > 1 || rt.liveOf(agent.id).carried === true
     if (midTurn && (autoSwitchChains.get(agent.id)?.resumeSwitches ?? 0) >= AUTO_SWITCH_RESUME_LIMIT) {
       autoSwitchChains.delete(agent.id)
@@ -5714,11 +5819,24 @@ export function install(rt) {
       // dry-run predicts pruning alone will drop below lines.check; otherwise keep the
       // prefix cache intact so writeNote / writeCheckpoint run on the hot KV prefix.
       const pruner = prunerOf(agent)
-      const dry = pruner === undefined ? { count: 0, saved: 0 } : estimatePrunableSavings(agent.session, pruner)
-      // Defer only when the dry run positively says pruning alone would land below the line:
-      // an unknown saving is not that promise, and treating it as one would skip every idle
-      // maintenance pass for a part this check cannot measure.
-      const prunableOnly = pruner !== undefined && dry !== undefined && dry.count > 0 && tokens - dry.saved < lines.check
+      const dry = pruner === undefined ? { count: 0, saved: 0, invalidatedSuffix: 0 } : estimatePrunableSavings(agent.session, pruner)
+      // Defer only when the dry run positively says pruning alone would land below the
+      // check line AND is cache-positive (or no compaction engine exists to make room,
+      // in which case deferred pruning avoids an unnecessary context switch).
+      const canCompact = engineOf(agent) !== undefined
+      const prunableOnly = pruner !== undefined
+        && dry !== undefined
+        && dry.count > 0
+        && tokens - dry.saved < lines.check
+        && (!canCompact || shouldPruneForCache({
+          warm: isSessionPrefixWarm(agent.session),
+          tokens,
+          target: lines.check,
+          usable: lines.usable,
+          saved: dry.saved,
+          invalidatedSuffix: dry.invalidatedSuffix,
+          count: dry.count,
+        }))
       if (prunableOnly) {
         // Pruning alone may land below the line, but its replacement records may only be
         // written inside an open turn (see turnIsOpen): leave the history alone here and let

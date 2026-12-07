@@ -211,6 +211,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'effect ds-bot: computer use',
     'effect ds-bot: inbox',
     'on llm/stream',
+    'on llm-pi-ai/request-headers',
     'on llm/stream',
     'effect ds-bot: provider concurrency gate',
     'effect ds-bot: usage ledger',

@@ -152,6 +152,41 @@ const readAll = (stream, maxBytes) => new Promise((resolve, reject) => {
   stream.on('error', onError)
 })
 
+const parseJsonRpcPayload = (body, contentType) => {
+  const raw = body?.toString('utf8') ?? ''
+  if (raw.trim() === '') return undefined
+  const isSse = String(contentType ?? '').includes('text/event-stream')
+  if (isSse) {
+    for (const block of raw.split(/\r?\n\r?\n/)) {
+      const data = block.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
+      if (data === '') continue
+      try {
+        const parsed = JSON.parse(data)
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) && ('result' in parsed || 'error' in parsed)) return parsed
+      } catch { /* ignore non-JSON SSE keepalive/comment frames */ }
+    }
+    return undefined
+  }
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+
+const awaitWithinSignal = (promise, signal) => {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('aborted'))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error('aborted'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    Promise.resolve(promise).then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+      error => { signal.removeEventListener('abort', onAbort); reject(error) },
+    )
+  })
+}
+
 const badGateway = (res, message = 'connector upstream failed') => {
   if (res.headersSent) { res.destroy(); return }
   res.writeHead(502, { 'content-type': 'application/json' })
@@ -167,7 +202,7 @@ const validMaxToolsListBytes = (value) => (
     : DEFAULT_MAX_TOOLS_LIST_BYTES
 )
 
-export function createGateway({ credential, readOnly, onUnauthorized, sessionRecovery, maxToolsListBytes = DEFAULT_MAX_TOOLS_LIST_BYTES, log = () => {} }) {
+export function createGateway({ credential, readOnly, onUnauthorized, sessionRecovery, reinitTimeoutMs = 30_000, maxToolsListBytes = DEFAULT_MAX_TOOLS_LIST_BYTES, log = () => {} }) {
   maxToolsListBytes = validMaxToolsListBytes(maxToolsListBytes)
   const nonce = randomBytes(24).toString('base64url')
   let server = null
@@ -176,6 +211,113 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
   const annotations = new Map()
   const sessions = new Map()
   const active = new Set()
+
+  const snapshotForwardHeaders = (headers) => {
+    const out = {}
+    for (const name of FORWARD_HEADERS) {
+      if (name === 'mcp-session-id') continue
+      if (headers[name] !== undefined) out[name] = headers[name]
+    }
+    return out
+  }
+
+  // Re-establishes an expired upstream MCP session transparently using the client's
+  // recorded initialize handshake, mapping the client's stable mcp-session-id onto
+  // the fresh upstream session id so dsh-mcp-client never needs to dispose and drop
+  // every Bot's registered tools / prompt cache. Only commits the new upstream id
+  // atomically AFTER initialize result validation AND notifications/initialized succeed.
+  const reinitializeSession = (id, session, initialEntry) => {
+    if (session.reinitPromise !== undefined) return session.reinitPromise
+    const task = (async () => {
+      if (session.closing === true || session.init === undefined || sessions.get(id) !== session) return false
+      const controller = new AbortController()
+      session.reinitAbort = controller
+      active.add(controller)
+      try {
+        const initTimeout = Number.isFinite(reinitTimeoutMs) && reinitTimeoutMs > 0 ? reinitTimeoutMs : 30_000
+        // Single end-to-end deadline covering initialize, OAuth refresh, body reads, and notifications/initialized.
+        const initSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(initTimeout)])
+        const sendInit = async (target) => {
+          let upstream = await sendUpstream(id, target, 'POST', session.init.path, session.init.headers, session.init.body, initSignal)
+          if (upstream.statusCode === 401) {
+            let retried = false
+            try { retried = await awaitWithinSignal(onUnauthorized(id), initSignal) === true } catch { upstream.destroy(); return undefined }
+            if (retried) {
+              upstream.resume()
+              upstream = await sendUpstream(id, credential(id) ?? target, 'POST', session.init.path, session.init.headers, session.init.body, initSignal)
+            }
+          }
+          return upstream
+        }
+        const target = credential(id) ?? initialEntry
+        if (target === undefined) return false
+        const initRes = await sendInit(target)
+        if (initRes === undefined) return false
+        let initBody
+        try { initBody = await awaitWithinSignal(readAll(initRes, DEFAULT_MAX_TOOLS_LIST_BYTES), initSignal) } catch { initRes.destroy(); return false }
+        if (session.closing === true || sessions.get(id) !== session) return false
+        if (initRes.statusCode !== 200) return false
+        const initRpc = parseJsonRpcPayload(initBody, initRes.headers['content-type'])
+        if (
+          initRpc === undefined
+          || initRpc.jsonrpc !== '2.0'
+          || session.init.rpcId === undefined
+          || initRpc.id !== session.init.rpcId
+          || initRpc.error !== undefined
+          || initRpc.result === null
+          || typeof initRpc.result !== 'object'
+          || Array.isArray(initRpc.result)
+        ) {
+          return false
+        }
+        const expectedVersion = session.protocolVersion ?? session.init.protocolVersion
+        const negotiatedVersion = initRpc.result.protocolVersion
+        if (typeof negotiatedVersion !== 'string' || negotiatedVersion === '') return false
+        if (typeof expectedVersion === 'string' && expectedVersion !== '' && negotiatedVersion !== expectedVersion) {
+          return false
+        }
+        const rawUpstreamId = initRes.headers['mcp-session-id']
+        const nextUpstreamId = typeof rawUpstreamId === 'string' && rawUpstreamId !== '' ? rawUpstreamId : undefined
+        if (session.initialized !== undefined) {
+          const notifHeaders = nextUpstreamId !== undefined
+            ? { ...session.initialized.headers, 'mcp-session-id': nextUpstreamId }
+            : session.initialized.headers
+          let notifRes
+          try {
+            notifRes = await sendUpstream(
+              id,
+              credential(id) ?? target,
+              'POST',
+              session.initialized.path,
+              notifHeaders,
+              session.initialized.body,
+              initSignal,
+            )
+          } catch (error) {
+            if (error instanceof ConnectorUrlError) throw error
+            return false
+          }
+          if (notifRes === undefined) return false
+          try { await awaitWithinSignal(readAll(notifRes, DEFAULT_MAX_TOOLS_LIST_BYTES), initSignal) } catch { notifRes.destroy(); return false }
+          if (notifRes.statusCode < 200 || notifRes.statusCode >= 300) return false
+        }
+        if (session.closing === true || sessions.get(id) !== session) return false
+        // Atomic commit: publish the initialized upstream session only after full handshake success.
+        session.upstreamId = nextUpstreamId
+        session.needsReinit = false
+        return true
+      } catch (error) {
+        if (error instanceof ConnectorUrlError) throw error
+        return false
+      } finally {
+        active.delete(controller)
+        if (session.reinitAbort === controller) session.reinitAbort = undefined
+        if (session.reinitPromise === task) session.reinitPromise = undefined
+      }
+    })()
+    session.reinitPromise = task
+    return task
+  }
 
   const toolReadOnly = (id, name) => {
     const flags = annotations.get(id)
@@ -277,26 +419,83 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
     const path = suffix === '' ? '/' : suffix
     const limited = readOnly(id) === true
     const session = sessions.get(id)
-    const recover = req.method === 'POST' && session !== undefined && req.headers['mcp-session-id'] === session.id
-      ? sessionRecovery?.(id) : undefined
+    const matchesSession = session !== undefined && req.headers['mcp-session-id'] === session.id
+    const recover = req.method === 'POST' && matchesSession ? sessionRecovery?.(id) : undefined
     const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : await readAll(req)
     let rpc
     if (req.method === 'POST' && body !== undefined) {
       try { rpc = JSON.parse(body.toString('utf8')) } catch { /* not JSON-RPC */ }
     }
+    if (matchesSession && typeof req.headers['mcp-protocol-version'] === 'string' && req.headers['mcp-protocol-version'] !== '') {
+      session.protocolVersion = req.headers['mcp-protocol-version']
+    }
+    if (matchesSession && req.method === 'POST' && rpc?.method === 'notifications/initialized' && body !== undefined) {
+      session.initialized = { path, headers: snapshotForwardHeaders(req.headers), body }
+    }
+    const buildOutgoingHeaders = () => {
+      if (!matchesSession) return req.headers
+      if (session.upstreamId === session.id) return req.headers
+      const mapped = { ...req.headers }
+      if (session.upstreamId !== undefined) mapped['mcp-session-id'] = session.upstreamId
+      else delete mapped['mcp-session-id']
+      return mapped
+    }
+    const mapResponseHeaders = (upstreamHeaders) => {
+      const heads = {}
+      for (const name of RETURN_HEADERS) if (upstreamHeaders[name] !== undefined) heads[name] = upstreamHeaders[name]
+      if (matchesSession && session.upstreamId !== undefined && heads['mcp-session-id'] === session.upstreamId) {
+        heads['mcp-session-id'] = session.id
+      }
+      return heads
+    }
     const send = async (target) => {
-      const upstream = await sendUpstream(id, target, req.method, path, req.headers, body, abort.signal)
-      if (upstream.statusCode === 404 && recover !== undefined) {
-        // Deliver the failed call's response before asking the engine to dispose the client.
-        res.once('finish', () => recover(() => sessions.get(id) === session))
+      // DELETE immediately marks the session closing, aborts any in-flight re-handshake,
+      // and detaches local state so concurrent POSTs cannot start a new re-handshake
+      // while the upstream DELETE is still in flight.
+      if (req.method === 'DELETE' && matchesSession) {
+        session.closing = true
+        session.reinitAbort?.abort()
+        if (sessions.get(id) === session) sessions.delete(id)
+      } else if (matchesSession && !session.closing && (session.needsReinit === true || session.reinitPromise !== undefined) && session.init !== undefined) {
+        // If a previous request observed an expired upstream session (404), transparently
+        // re-run the saved initialize handshake before forwarding this new request so the
+        // mounted MCP client keeps its tools registered without busting prompt caches.
+        const ok = await reinitializeSession(id, session, target)
+        if (!ok) {
+          // Handshake failed or timed out: fail this request immediately and trigger
+          // sessionRecovery instead of falling back to the dead session or re-entering
+          // an unbounded OAuth refresh wait inside sendWithRefresh.
+          if (recover !== undefined) {
+            if (abort.signal.aborted || res.writableEnded) recover(() => sessions.get(id) === session)
+            else res.once('finish', () => recover(() => sessions.get(id) === session))
+          }
+          if (!abort.signal.aborted && !res.headersSent) {
+            res.writeHead(404, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: 'connector session expired' }))
+          }
+          return undefined
+        }
+      }
+      const effectiveTarget = credential(id) ?? target
+      const sentUpstreamId = matchesSession ? session.upstreamId : undefined
+      const upstream = await sendUpstream(id, effectiveTarget, req.method, path, buildOutgoingHeaders(), body, abort.signal)
+      if (req.method !== 'DELETE' && upstream.statusCode === 404 && matchesSession && !session.closing && session.upstreamId === sentUpstreamId) {
+        if (session.init !== undefined) {
+          // Never replay the failed call itself; mark the session for transparent
+          // re-initialization on the next request instead of disposing the client fiber.
+          session.needsReinit = true
+        } else if (recover !== undefined) {
+          // Deliver the failed call's response before asking the engine to dispose the client.
+          res.once('finish', () => recover(() => sessions.get(id) === session))
+        }
       }
       return upstream
     }
     // One refresh + retry when the answer is still unsent. Returning undefined
-    // means the client went away while the refresh was in flight.
+    // means the client went away or failed re-init already ended the response.
     const sendWithRefresh = async (target) => {
       let upstream = await send(target)
-      if (upstream.statusCode !== 401) return upstream
+      if (upstream === undefined || upstream.statusCode !== 401) return upstream
       let retried = false
       try {
         retried = await onUnauthorized(id) === true
@@ -307,6 +506,7 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
       if (retried) {
         upstream.resume()
         upstream = await send(credential(id) ?? target)
+        if (upstream === undefined) return undefined
       } else if (abort.signal.aborted) {
         upstream.destroy()
         return undefined
@@ -359,8 +559,7 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
             out = isSse ? Buffer.from(`event: message\ndata: ${filtered}\n\n`) : Buffer.from(filtered)
           }
         } catch { /* pass the answer through unchanged */ }
-        const heads = {}
-        for (const name of RETURN_HEADERS) if (upstream.headers[name] !== undefined) heads[name] = upstream.headers[name]
+        const heads = mapResponseHeaders(upstream.headers)
         if (!isSse) heads['content-length'] = out.length
         else delete heads['content-length']
         res.writeHead(upstream.statusCode ?? 502, heads)
@@ -385,13 +584,34 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
     if (upstream.statusCode === 401 && req.method === 'POST' && signInAgain(id, body, upstream, res)) return
     if (rpc?.method === 'initialize' && req.headers['mcp-session-id'] === undefined && upstream.statusCode === 200) {
       const idHeader = upstream.headers['mcp-session-id']
-      if (typeof idHeader === 'string' && idHeader !== '') sessions.set(id, { id: idHeader })
-      else sessions.delete(id)
+      const prev = sessions.get(id)
+      prev?.reinitAbort?.abort()
+      if (typeof idHeader === 'string' && idHeader !== '') {
+        const initRpcId = typeof rpc?.id === 'string' || typeof rpc?.id === 'number' ? rpc.id : undefined
+        const initProtocolVersion = typeof rpc?.params?.protocolVersion === 'string' ? rpc.params.protocolVersion : undefined
+        const headerProtocolVersion = typeof upstream.headers['mcp-protocol-version'] === 'string' && upstream.headers['mcp-protocol-version'] !== ''
+          ? upstream.headers['mcp-protocol-version']
+          : undefined
+        sessions.set(id, {
+          id: idHeader,
+          upstreamId: idHeader,
+          protocolVersion: headerProtocolVersion,
+          closing: false,
+          init: body !== undefined && initRpcId !== undefined
+            ? { path, headers: snapshotForwardHeaders(req.headers), body, protocolVersion: initProtocolVersion, rpcId: initRpcId }
+            : undefined,
+          initialized: undefined,
+          needsReinit: false,
+          reinitPromise: undefined,
+          reinitAbort: undefined,
+        })
+      } else {
+        sessions.delete(id)
+      }
     }
     // tools/list without the read-only filter still feeds the annotation cache.
     const isList = rpc?.method === 'tools/list'
-    const heads = {}
-    for (const name of RETURN_HEADERS) if (upstream.headers[name] !== undefined) heads[name] = upstream.headers[name]
+    const heads = mapResponseHeaders(upstream.headers)
     if (!isList || limited) {
       const close = () => { upstream.destroy() }
       res.on('close', close)
@@ -437,7 +657,12 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
     get nonce() { return nonce },
     urlFor(id) { return `http://127.0.0.1:${port}/c/${id}` },
     headers() { return { Authorization: `Bearer ${nonce}` } },
-    forget(id) { annotations.delete(id); sessions.delete(id) },
+    forget(id) {
+      annotations.delete(id)
+      const session = sessions.get(id)
+      session?.reinitAbort?.abort()
+      sessions.delete(id)
+    },
     async listen() {
       if (server !== null) return
       server = createServer((req, res) => {
