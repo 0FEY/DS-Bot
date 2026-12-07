@@ -215,10 +215,16 @@ function makePartsHarness({ local = true, context = { used: 220_000, size: 262_0
 // ---------------------------------------------------------------------------
 
 test('R1: isContextOnlyMessage classifies clocks, memory snapshots/updates/recalls, snapshots, and silent notices', () => {
-  for (const kind of ['runtime-context', 'time-context', 'ds-bot-time-context', 'ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall', 'working-directory', 'compact-checkpoint', 'snapshot']) {
+  for (const kind of ['runtime-context', 'time-context', 'ds-bot-time-context', 'agent-instructions', 'ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall', 'working-directory', 'compact-checkpoint', 'snapshot']) {
     assert.equal(isContextOnlyMessage(user('u', 'ctx', { kind })), true, kind)
   }
-  assert.equal(isContextOnlyMessage(user('u', 'snap', { kind: 'custom', form: 'snapshot' })), true)
+  for (const form of ['snapshot', 'instructions', 'catalog']) {
+    assert.equal(isContextOnlyMessage(user('u', form, { kind: 'custom', form })), true, form)
+  }
+  for (const form of ['notice', 'relay', 'recall']) {
+    assert.equal(isContextOnlyMessage(user('u', form, { kind: 'custom', form })), false, form)
+  }
+  assert.equal(isContextOnlyMessage(user('u', 'session ref', { kind: 'session-reference', form: 'recall' })), false)
   for (const role of ['note', 'cancelled', 'stopped', 'update']) {
     assert.equal(isContextOnlyMessage(user('u', 'notice', { kind: 'bot', role })), true, role)
   }
@@ -1121,4 +1127,17 @@ test('#3204: a replay with no unread input does not ask for an answer to a curre
   assert.doesNotMatch(text, /Current input/)
   assert.match(text, /Do not rerun completed work/)
   assert.match(text, /continue any explicitly pending work/i)
+})
+
+test('#3337: replay keeps current-turn workspace instructions whole alongside a skill invocation without marking them current input', async () => {
+  const longInstructions = `AGENTS_HEADER_${'x'.repeat(2_500)}_AGENTS_TAIL`
+  const longSkill = `SKILL_HEADER_${'y'.repeat(2_500)}_SKILL_TAIL`
+  const text = await replay3204([
+    user('prompt', 'Run the skill'),
+    user('ws', longInstructions, { kind: 'agent-instructions', form: 'instructions' }),
+    user('skill', longSkill, { kind: 'skill-invocation', form: 'instructions' }),
+  ], undefined, { lineMax: 64, bytes: 128 })
+  assert.deepEqual(replayMarkers3204(text), ['Run the skill'])
+  assert.ok(text.includes(longInstructions), 'workspace instructions must not be truncated at lineMax')
+  assert.ok(text.includes(longSkill), 'skill invocation instructions must not be truncated at lineMax')
 })
