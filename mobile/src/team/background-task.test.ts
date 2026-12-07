@@ -509,3 +509,37 @@ test('periodic sync yields and closes its socket when stopBackgroundSync runs or
   assert.equal(closed, 1, 'aborted sync must immediately close its socket without running RPCs')
   assert.equal(helloCalls, 0)
 })
+
+test('periodic sync keeps socket open until catch-up batch finishes delivering so offline push cannot jump ahead', async () => {
+  resetMocks()
+  mocks.savedCursor = { boot: 'boot-1', seq: 40 }
+  const order: string[] = []
+  mocks.openImpl = async () => ({
+    onClose: () => () => {},
+    onEvent: () => () => {},
+    close: async () => { order.push('close') },
+  })
+  mocks.callBotImpl = async (_client, endpoint) => {
+    if (endpoint === 'hello') return { api: 1, boot: 'boot-1', seq: 42 }
+    if (endpoint === 'notices') {
+      return {
+        boot: 'boot-1',
+        seq: 42,
+        reset: false,
+        notices: [
+          { seq: 41, kind: 'message', botId: 'b1', name: 'Chief', text: 'First' },
+          { seq: 42, kind: 'message', botId: 'b1', name: 'Chief', text: 'Second' },
+        ],
+      }
+    }
+    return {}
+  }
+  mocks.deliverImpl = async (notice) => {
+    order.push(`deliver:${notice.seq}`)
+    return true
+  }
+
+  await bgMod.runBackgroundTask({ kind: 'sync' })
+  assert.deepEqual(order, ['deliver:41', 'deliver:42', 'close'])
+  assert.equal(mocks.savedCursor?.seq, 42)
+})

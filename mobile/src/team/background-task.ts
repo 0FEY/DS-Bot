@@ -75,45 +75,41 @@ async function handlePeriodicSync(): Promise<void> {
     const client = await openLink(computer, identity, undefined, { signal })
     const onAbort = () => { void client.close().catch(() => {}) }
     signal.addEventListener('abort', onAbort, { once: true })
-    let hello: { api: number | null; boot: string; seq: number }
-    let saved: { boot: string; seq: number } | null
-    let answer: NoticeCursorAnswer | undefined
     try {
       if (shouldYield()) return
-      hello = await callBot<{ api: number | null; boot: string; seq: number }>(client, 'hello', {})
+      const hello = await callBot<{ api: number | null; boot: string; seq: number }>(client, 'hello', {})
       if (shouldYield() || hello.api === null) return
-      saved = await loadNoticeCursor(computer.hostDeviceId)
+      const saved = await loadNoticeCursor(computer.hostDeviceId)
       if (shouldYield()) return
-      if (saved !== null) {
-        answer = await callBot<NoticeCursorAnswer>(client, 'notices', { boot: saved.boot, since: saved.seq })
+      if (saved === null) {
+        // First sync seeds the watermark so historical notices do not flood the phone.
+        await saveNoticeCursor(computer.hostDeviceId, hello.boot, hello.seq)
+        return
       }
+      const answer = await callBot<NoticeCursorAnswer>(client, 'notices', { boot: saved.boot, since: saved.seq })
+      if (shouldYield()) return
+      const nextBoot = typeof answer.boot === 'string' && answer.boot.length > 0 ? answer.boot : hello.boot
+      // Keep the sync tunnel open until the fetched batch finishes posting so the host
+      // does not emit a newer UnifiedPush that advances recordNoticeSeen past undelivered items;
+      // foreground resume still closes the socket immediately via onAbort.
+      const list = Array.isArray(answer.notices) ? (answer.notices as NoticeEntry[]) : []
+      for (const entry of list) {
+        if (shouldYield()) return
+        await deliverSystemNotice(entry, {
+          hostId: computer.hostDeviceId,
+          hostName: computer.name,
+          boot: nextBoot,
+          appActive: false,
+          dedupe: true,
+        })
+      }
+      if (shouldYield()) return
+      const finalSeq = typeof answer.seq === 'number' ? answer.seq : hello.seq
+      await saveNoticeCursor(computer.hostDeviceId, nextBoot, finalSeq)
     } finally {
       signal.removeEventListener('abort', onAbort)
       await client.close().catch(() => {})
     }
-    if (shouldYield()) return
-    if (saved === null) {
-      // First sync seeds the watermark so historical notices do not flood the phone.
-      await saveNoticeCursor(computer.hostDeviceId, hello.boot, hello.seq)
-      return
-    }
-    if (answer === undefined) return
-    const nextBoot = typeof answer.boot === 'string' && answer.boot.length > 0 ? answer.boot : hello.boot
-    // Both same-boot gaps and post-restart resets on an already-tracked host carry retained notices to deliver.
-    const list = Array.isArray(answer.notices) ? (answer.notices as NoticeEntry[]) : []
-    for (const entry of list) {
-      if (shouldYield()) return
-      await deliverSystemNotice(entry, {
-        hostId: computer.hostDeviceId,
-        hostName: computer.name,
-        boot: nextBoot,
-        appActive: false,
-        dedupe: true,
-      })
-    }
-    if (shouldYield()) return
-    const finalSeq = typeof answer.seq === 'number' ? answer.seq : hello.seq
-    await saveNoticeCursor(computer.hostDeviceId, nextBoot, finalSeq)
   } finally {
     if (syncAbort === controller) syncAbort = null
   }
