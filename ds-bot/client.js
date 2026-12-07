@@ -38784,10 +38784,13 @@ button.bt-q-opt:active{background:var(--bt-active)}
 .bt-q :is(button.bt-q-opt:hover,.bt-q-opt[aria-pressed=true]) .bt-key{background:var(--bt-card);color:var(--bt-ink)}
 .bt-key{flex:none;box-sizing:border-box;width:var(--bt-key,24px);height:var(--bt-key,24px);border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-2);font-size:12px;line-height:var(--bt-key,24px);font-weight:500;text-align:center;font-variant-numeric:tabular-nums;transition:background-color .12s ease,color .12s ease}
 .bt-q-body{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:1px;padding-top:2px}
-/* With a description the key spans the two text lines less 2px above and below. */
-.bt-q-opt:has(.bt-q-desc){--bt-key:34px}
-.bt-q-opt:has(.bt-q-desc) .bt-key{margin-top:2px;border-radius:10px;font-size:13px}
-.bt-q-opt:has(.bt-q-desc) .bt-q-body{padding-top:0}
+/* With a description the key spans the two text lines less 2px above and below. A list
+   holding one such row uses that size for every row, so its keys and rules line up. */
+.bt-q-opt:has(.bt-q-desc),.bt-q-list:has(.bt-q-desc) .bt-q-opt{--bt-key:34px}
+.bt-q-opt:has(.bt-q-desc) .bt-key,.bt-q-list:has(.bt-q-desc) .bt-key{margin-top:2px;border-radius:10px;font-size:13px}
+.bt-q-opt:has(.bt-q-desc) .bt-q-body,.bt-q-list:has(.bt-q-desc) .bt-q-body{padding-top:0}
+.bt-q-list:has(.bt-q-desc) .bt-q-opt:not(:has(.bt-q-desc)){align-items:center}
+.bt-q-list:has(.bt-q-desc) .bt-q-opt:not(:has(.bt-q-desc)) .bt-key{margin-top:0}
 .bt-q-label{font-size:14px;line-height:20px;font-weight:500;white-space:normal;overflow-wrap:anywhere}
 .bt-q-desc{font-size:12px;line-height:17px;color:var(--bt-ink-2);overflow-wrap:anywhere}
 .bt-q-check{flex:none;display:inline-flex;align-items:center;color:var(--bt-ink-2);animation:bt-check-pop ${SPRING_POP.duration}ms ${SPRING_POP.easing} backwards}
