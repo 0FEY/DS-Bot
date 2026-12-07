@@ -143,7 +143,8 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
         if (
           initRpc === undefined
           || initRpc.jsonrpc !== '2.0'
-          || (session.init.rpcId !== undefined && initRpc.id !== session.init.rpcId)
+          || session.init.rpcId === undefined
+          || initRpc.id !== session.init.rpcId
           || initRpc.error !== undefined
           || initRpc.result === null
           || typeof initRpc.result !== 'object'
@@ -153,11 +154,8 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
         }
         const expectedVersion = session.protocolVersion ?? session.init.protocolVersion
         const negotiatedVersion = initRpc.result.protocolVersion
-        if (
-          typeof expectedVersion === 'string'
-          && expectedVersion !== ''
-          && (typeof negotiatedVersion !== 'string' || negotiatedVersion !== expectedVersion)
-        ) {
+        if (typeof negotiatedVersion !== 'string' || negotiatedVersion === '') return false
+        if (typeof expectedVersion === 'string' && expectedVersion !== '' && negotiatedVersion !== expectedVersion) {
           return false
         }
         const rawUpstreamId = initRes.headers['mcp-session-id']
@@ -459,6 +457,7 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
       const prev = sessions.get(id)
       prev?.reinitAbort?.abort()
       if (typeof idHeader === 'string' && idHeader !== '') {
+        const initRpcId = typeof rpc?.id === 'string' || typeof rpc?.id === 'number' ? rpc.id : undefined
         const initProtocolVersion = typeof rpc?.params?.protocolVersion === 'string' ? rpc.params.protocolVersion : undefined
         const headerProtocolVersion = typeof upstream.headers['mcp-protocol-version'] === 'string' && upstream.headers['mcp-protocol-version'] !== ''
           ? upstream.headers['mcp-protocol-version']
@@ -468,7 +467,9 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
           upstreamId: idHeader,
           protocolVersion: headerProtocolVersion,
           closing: false,
-          init: body !== undefined ? { path, headers: snapshotForwardHeaders(req.headers), body, protocolVersion: initProtocolVersion, rpcId: rpc?.id } : undefined,
+          init: body !== undefined && initRpcId !== undefined
+            ? { path, headers: snapshotForwardHeaders(req.headers), body, protocolVersion: initProtocolVersion, rpcId: initRpcId }
+            : undefined,
           initialized: undefined,
           needsReinit: false,
           reinitPromise: undefined,

@@ -298,7 +298,9 @@ export function calibratedRetainTokens({
 // instructions, MCP resource listings, and third-party/browser plugin rules).
 // Every DSH / DS Bot core, security, plan-mode (`plan:policy`), team (`team:policy`),
 // computer-use (`computer-use:*`), tool, and future harness section is core-mutable
-// by default and ALWAYS updates surface node 0 immediately.
+// by default and passes straight through to DSH's system-prompt assembly unchanged
+// (where DSH places it according to the route's placement policy, e.g. appending
+// updated system messages on `in-history` routes).
 const VOLATILE_PINNABLE_SECTIONS = new Set([
   'mcp-resource-servers',
 ])

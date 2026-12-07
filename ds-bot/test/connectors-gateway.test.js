@@ -205,7 +205,7 @@ test('gateway ignores straggler 404s from already-replaced sessions, bounds hung
           return
         }
         res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': `u-${initCount}` })
-        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: {} }))
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '2025-03-26' } }))
         return
       }
       if (rpc.method === 'notifications/initialized') {
@@ -323,7 +323,7 @@ test('gateway ignores straggler 404s from already-replaced sessions, bounds hung
         if (firstCall) {
           firstCall = false
           res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'h-1' })
-          res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: {} }))
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '2025-03-26' } }))
           return
         }
         heldResponses.push(res) // Hang re-init forever!
@@ -641,4 +641,72 @@ test('gateway bounds OAuth refresh timeout during re-init and triggers recovery 
   assert.equal(authRefreshCalls, 1, 'failed re-init must not re-enter sendWithRefresh for a second OAuth wait')
   assert.equal(recoveries, 1, 'OAuth-timed-out re-init must immediately trigger sessionRecovery')
   assert.ok(elapsed < 300, `expected prompt timeout near 60ms, took ${elapsed}ms`)
+})
+
+test('gateway refuses to record id-less initialize and rejects empty result even when no protocolVersion was previously known', async (t) => {
+  let initCount = 0
+  const upstream = createServer((req, res) => {
+    const chunks = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => {
+      const rpc = JSON.parse(Buffer.concat(chunks).toString())
+      if (rpc.method === 'initialize') {
+        initCount += 1
+        res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': `e-${initCount}` })
+        // Deliberately return empty result: {} with no protocolVersion.
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id ?? null, result: {} }))
+        return
+      }
+      res.writeHead(404).end('expired')
+    })
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  t.after(() => { upstream.closeAllConnections?.(); upstream.close() })
+
+  let recoveries = 0
+  const gw = createGateway({
+    credential: () => ({ url: `http://127.0.0.1:${upstream.address().port}/mcp`, headers: {} }),
+    readOnly: () => false,
+    onUnauthorized: async () => false,
+    sessionRecovery: () => isCurrent => { if (isCurrent()) recoveries += 1 },
+  })
+  await gw.listen()
+  t.after(() => gw.close())
+  const baseHeaders = { ...gw.headers(), 'content-type': 'application/json' }
+
+  // 1) initialize without a JSON-RPC id -> gateway does NOT record session.init, so 404 immediately triggers recovery.
+  const noIdInit = await fetch(gw.urlFor('noid'), {
+    method: 'POST', headers: baseHeaders,
+    body: JSON.stringify({ jsonrpc: '2.0', method: 'initialize', params: {} }),
+  })
+  const noIdSid = noIdInit.headers.get('mcp-session-id')
+  const noIdCall = await fetch(gw.urlFor('noid'), {
+    method: 'POST', headers: { ...baseHeaders, 'mcp-session-id': noIdSid },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'x' } }),
+  })
+  assert.equal(noIdCall.status, 404)
+  await noIdCall.text()
+  assert.equal(recoveries, 1, 'id-less initialize must not be recorded for transparent re-init')
+  assert.equal(initCount, 1)
+
+  // 2) initialize WITH valid id but NO params.protocolVersion -> re-init receiving empty result: {} MUST still be rejected!
+  const validInit = await fetch(gw.urlFor('emptyres'), {
+    method: 'POST', headers: baseHeaders,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'initialize', params: {} }),
+  })
+  const emptySid = validInit.headers.get('mcp-session-id')
+  const eh = { ...baseHeaders, 'mcp-session-id': emptySid }
+  const first404 = await fetch(gw.urlFor('emptyres'), {
+    method: 'POST', headers: eh,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'expire' } }),
+  })
+  assert.equal(first404.status, 404)
+  await first404.text()
+  const second = await fetch(gw.urlFor('emptyres'), {
+    method: 'POST', headers: eh,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'retry' } }),
+  })
+  assert.equal(second.status, 404)
+  await second.text()
+  assert.equal(recoveries, 2, 'empty result: {} without protocolVersion must always reject re-init and trigger recovery')
 })
