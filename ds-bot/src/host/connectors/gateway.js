@@ -6,6 +6,7 @@
 // readOnlyHint tools and write tools/call is refused locally.
 import { createServer } from 'node:http'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { isIP } from 'node:net'
 
 // Loaded on the first call, not with this file, so that undici's own start-up (it installs a
 // default global dispatcher when none exists) happens after the launcher's proxy policy.
@@ -33,15 +34,70 @@ const sseMessage = (body) => {
   return frames.length === 1 ? frames[0] : null
 }
 
-// Upstreams are https; loopback HTTP is allowed for local custom servers.
-const loopbackHttp = url => /^http:\/\/(127\.|localhost|::1)/i.test(String(url))
+// Upstreams are https; loopback HTTP is allowed for local custom servers. The
+// address is judged by parsing it, never by a prefix match: a prefix regex
+// passes `http://localhost.evil.com` or `http://127.evil.com` as loopback and
+// `http://127.0.0.1:8080@evil.com` as loopback while its host is evil.com.
+// WHATWG parsing normalizes every other spelling of the same address
+// (127.1, 0x7f000001, [0:0:0:0:0:0:0:1]) to its canonical form, so the parsed
+// hostname is the only thing to test.
+export const loopbackHttp = (url) => {
+  let parsed
+  try { parsed = new URL(String(url)) } catch { return false }
+  if (parsed.protocol !== 'http:') return false
+  const host = parsed.hostname
+  if (host === 'localhost' || host === '[::1]' || host === '::1') return true
+  return isIP(host) === 4 && host.startsWith('127.')
+}
 
-const readAll = stream => new Promise((resolve, reject) => {
+// The one rule every connector address passes before it is stored or spoken to:
+// https, or plain http strictly to a loopback host.
+export const isAllowedConnectorUrl = (url) => {
+  let parsed
+  try { parsed = new URL(String(url)) } catch { return false }
+  return parsed.protocol === 'https:' || loopbackHttp(url)
+}
+
+// tools/list answers are buffered whole so annotations can be read and filtered;
+// without a cap a hostile or broken upstream exhausts host memory. 16 MiB is far
+// beyond any real tool list; gateways in tests pass a small override.
+export const DEFAULT_MAX_TOOLS_LIST_BYTES = 16 * 1024 * 1024
+
+// A stream that outgrew its cap ends with this typed error.
+export class ResponseTooLargeError extends Error {
+  constructor(maxBytes) {
+    super(`response exceeded ${maxBytes} bytes`)
+    this.name = 'ResponseTooLargeError'
+    this.code = 'RESPONSE_TOO_LARGE'
+  }
+}
+
+const readAll = (stream, maxBytes) => new Promise((resolve, reject) => {
   if (stream.errored) { reject(stream.errored); return }
   const chunks = []
-  stream.on('data', chunk => chunks.push(chunk))
-  stream.on('end', () => resolve(Buffer.concat(chunks)))
-  stream.on('error', reject)
+  let total = 0
+  const cleanup = () => {
+    stream.off('data', onData)
+    stream.off('end', onEnd)
+    stream.off('error', onError)
+  }
+  const onData = (chunk) => {
+    // Bytes are measured before the oversize chunk is retained, so memory never
+    // exceeds the cap plus the chunks already accepted.
+    total += Buffer.byteLength(chunk)
+    if (maxBytes !== undefined && total > maxBytes) {
+      cleanup()
+      stream.destroy()
+      reject(new ResponseTooLargeError(maxBytes))
+      return
+    }
+    chunks.push(chunk)
+  }
+  const onEnd = () => { cleanup(); resolve(Buffer.concat(chunks)) }
+  const onError = (error) => { cleanup(); reject(error) }
+  stream.on('data', onData)
+  stream.on('end', onEnd)
+  stream.on('error', onError)
 })
 
 const badGateway = (res) => {
@@ -50,7 +106,7 @@ const badGateway = (res) => {
   res.end(JSON.stringify({ error: 'connector upstream failed' }))
 }
 
-export function createGateway({ credential, readOnly, onUnauthorized, sessionRecovery, log = () => {} }) {
+export function createGateway({ credential, readOnly, onUnauthorized, sessionRecovery, maxToolsListBytes = DEFAULT_MAX_TOOLS_LIST_BYTES, log = () => {} }) {
   const nonce = randomBytes(24).toString('base64url')
   let server = null
   let port = 0
@@ -142,7 +198,7 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
       res.end(JSON.stringify({ error: 'connector not connected' }))
       return
     }
-    if (!/^https:\/\//i.test(entry.url) && !loopbackHttp(entry.url)) {
+    if (!isAllowedConnectorUrl(entry.url)) {
       res.writeHead(502, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'connector address must be https' }))
       return
@@ -221,7 +277,7 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
           if (upstream === undefined) return
           if (upstream.errored) throw upstream.errored
           if (upstream.statusCode === 401 && signInAgain(id, body, upstream, res)) return
-          raw = await readAll(upstream)
+          raw = await readAll(upstream, maxToolsListBytes)
         } catch (error) {
           failUpstream(error, upstream)
           return
@@ -290,7 +346,7 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
     // Unfiltered tools/list: buffer to learn annotations, then send as-is.
     let raw
     try {
-      raw = await readAll(upstream)
+      raw = await readAll(upstream, maxToolsListBytes)
     } catch (error) {
       failUpstream(error, upstream)
       return
