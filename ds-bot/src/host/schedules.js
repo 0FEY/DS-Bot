@@ -514,12 +514,14 @@ export function install(rt) {
     // delivery) can still reach this collapse. The clock listeners compose outside this
     // listener in production (they are prepended, and a reload may reorder them either
     // way), and they append their reading to ANY non-reject decision whose injection is
-    // due — including this emptied one. When the clock is not due, enter:[] hits the
-    // loop's empty-batch break and the turn ends without another model call; when it is
-    // due, exactly one extra step runs carrying nothing but the clock reading. Reject
-    // would avoid that step but truncates tool-chain turns and strands queued input
-    // (the reject path never re-reads the inbox), so the bounded single clock step is
-    // the correct trade.
+    // due — including this emptied one. After a turn-ending plain-text step (or finished
+    // tool turn): when the clock is not due, enter:[] hits the loop's empty-batch break
+    // and the turn ends with 0 extra model calls; when the clock is due, exactly 1 extra
+    // clock-only step runs. Mid-tool-chain (while tool results still drive the next step),
+    // enter:[] lets the normal follow-up step proceed cleanly instead of degrading the
+    // turn to blocked, and never truncates queued input. Reject would truncate tool-chain
+    // turns and strand queued input (the reject path never re-reads the inbox), so the
+    // bounded single clock step is the correct trade.
     if (relay && messages.length < decision.messages.length && !messages.some(message => !isContextOnlySource(message?.source))) {
       // dsh-agent-loop's step-1 reject path closes the turn without re-reading the inbox,
       // so anything still queued in next-turn would sit until some unrelated later wake.

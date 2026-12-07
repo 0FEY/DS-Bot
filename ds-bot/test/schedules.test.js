@@ -2153,15 +2153,54 @@ test('(real ReactLoopAgent) a notice claimed at a turn boundary collapses the no
   assert.equal(rig.eventsOf('g1').filter(ev => ev.type === 'turn/start').length, 3, 'exactly three turns: the re-drive fires once and terminates')
 })
 
-test('(real ReactLoopAgent, real dsh-time-context) a mid-turn collapse is invisible when the clock is not due, and costs exactly one clock-only model step when it is', async (t) => {
-  // dsh-time-context 0.2.2-rc.5 registers its listener prepended on the harness root,
-  // so it composes OUTSIDE the whole runtime chain (the reload-order comment in
-  // time-context.js documents the same in production). The mid-turn collapse returns
-  // enter:[] — but the outer clock appends its reading to any surviving enter whose
-  // injection is due, reviving the batch past the loop's empty-batch break. This test
-  // documents the exact cost with the real plugin at refreshIntervalMs 0 (injection
-  // due at every step): the notice copy still never enters a request, and the waste
-  // is bounded at exactly one model step carrying nothing but the clock.
+test('(real ReactLoopAgent) two consecutive pre-upgrade notices ahead of a real reminder starting with [SCHEDULE CHANGE] never strand the reminder', async (t) => {
+  // Regression for consecutive reload-window notices: when notice #1 is rejected at
+  // step 1, redriveInbox() must strip notice #2 BEFORE assigning wakeup=true so the
+  // genuine reminder (even one whose prompt text starts with "[SCHEDULE CHANGE]\\n")
+  // receives wakeup=true directly instead of being stranded behind a deleted notice.
+  const rig = await createRealRelayRig(t, { streamHandler: plainTextStream })
+  const agent = await rig.registerSession('g1')
+
+  agent.followup(realReminder('first task'))
+  agent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [realNotice('notice-1')] })
+  agent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 1, inserted: [realNotice('notice-2')] })
+  agent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 2, inserted: [realReminder('[SCHEDULE CHANGE]\nsecond task')] })
+  assert.equal(agent.inbox.nextTurn.length, 3, 'two notices and a genuine reminder sit in next-turn behind the running turn')
+
+  await settle(() => rig.eventsOf('g1').filter(ev => ev.type === 'turn/end').length >= 3, 5000, 'the reminder behind two consecutive notices must be re-driven and complete')
+
+  const ends = rig.eventsOf('g1').filter(ev => ev.type === 'turn/end')
+  assert.deepEqual(ends.map(ev => ev.data.reason.kind), ['completed', 'blocked', 'completed'])
+  const calls = rig.llmCalls.filter(call => call.sessionId === 'g1')
+  assert.equal(calls.length, 2, 'only the two genuine reminders burn model steps')
+  const secondText = calls[1].options.messages.filter(m => m.role === 'user').map(m => textOf(m.content)).join('\n')
+  assert.ok(secondText.includes(JSON.stringify('[SCHEDULE CHANGE]\nsecond task')), 'the genuine reminder whose prompt starts with [SCHEDULE CHANGE] reaches the model')
+  assert.ok(!secondText.includes('notice-1') && !secondText.includes('notice-2'), 'neither admin notice enters any model request')
+  assert.equal(agent.inbox.nextTurn.length + agent.inbox.nextStep.length, 0, 'nothing remains queued or stranded')
+  await realDelay(50)
+  assert.equal(rig.eventsOf('g1').filter(ev => ev.type === 'turn/start').length, 3, 'exactly three turns with no stray empty wakeup')
+})
+
+test('(real ReactLoopAgent, real dsh-time-context) after a plain-text step, a mid-turn collapse adds 0 steps when the clock is not due and at most 1 clock-only step when it is due', async (t) => {
+  // 1. Clock NOT due (refreshIntervalMs: 60_000): enter:[] hits dsh-agent-loop's
+  //    empty-batch break so the plain-text turn ends with 0 extra model steps.
+  const quietRig = await createRealRelayRig(t, {
+    clock: { refreshIntervalMs: 60_000 },
+    streamHandler: plainTextStream,
+  })
+  const quietAgent = await quietRig.registerSession('g1')
+  quietAgent.followup(realReminder('the clock-not-due batch'))
+  quietAgent.session.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [realNotice('schedule-quiet')] })
+  await settle(() => quietRig.eventsOf('g1').some(ev => ev.type === 'turn/end'), 5000, 'clock-not-due turn must settle')
+  assert.equal(quietRig.llmCalls.filter(call => call.sessionId === 'g1').length, 1, 'clock not due: 0 extra model steps after mid-turn collapse')
+  assert.equal(quietRig.eventsOf('g1').filter(ev => ev.type === 'turn/end')[0].data.reason.kind, 'completed')
+  assert.ok(!quietRig.userTexts('g1').some(text => text.includes('[SCHEDULE CHANGE]')))
+  assert.equal(quietAgent.inbox.nextTurn.length + quietAgent.inbox.nextStep.length, 0)
+
+  // 2. Clock due at every step (refreshIntervalMs: 0): dsh-time-context composes
+  //    OUTSIDE the runtime chain and appends its reading to any surviving enter,
+  //    so the cost is bounded at exactly one extra clock-only model step while the
+  //    notice copy still never enters any request.
   const rig = await createRealRelayRig(t, {
     clock: { refreshIntervalMs: 0 },
     streamHandler: plainTextStream,

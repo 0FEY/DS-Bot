@@ -3019,11 +3019,25 @@ export function install(rt) {
   const removeForMove = (agent, messages) => {
     for (const message of messages) removeMessageForMove(agent, message)
   }
+  const isRelayAgent = (agent) => {
+    const id = agent?.id
+    if (typeof id !== 'string' || id === '') return false
+    if (rt.roomOf(id) !== undefined) return true
+    const past = rt.pastOwners?.get?.(id)
+    return past !== undefined && past.roomId !== undefined && past.botId === undefined
+  }
   const wake = (agent, priorityIds) => {
     const pending = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
     removeForMove(agent, pending)
-    const silent = pending.filter(isSilentRelay)
-    const active = pending.filter(message => !isSilentRelay(message))
+    // Drop any remaining pre-upgrade [SCHEDULE CHANGE] notices on relay sessions before
+    // choosing which remaining item receives wakeup=true; otherwise a second consecutive
+    // notice would consume wakeup=true and get deleted on insert, leaving real reminders
+    // behind it re-enqueued with wakeup=false and stranded.
+    const kept = isRelayAgent(agent)
+      ? pending.filter(message => !isScheduleChangeNotice(message))
+      : pending
+    const silent = kept.filter(isSilentRelay)
+    const active = kept.filter(message => !isSilentRelay(message))
     // Keep PAUSE_NOTE and rolled-back turn input ahead of newer steered follow-ups in next-step.
     const rank = message => (textOf(message?.content) === PAUSE_NOTE ? 2 : (priorityIds?.has(message?.id) ? 1 : 0))
     active.sort((a, b) => rank(b) - rank(a))
@@ -3031,6 +3045,7 @@ export function install(rt) {
     for (let i = 0; i < active.length; i += 1) {
       agent.send(active[i], inboxTargetOf(active[i]), i === 0)
     }
+    return active.length > 0
   }
 
   // Re-drive input still pending in an idle agent's inbox after its driver retired
@@ -3043,8 +3058,7 @@ export function install(rt) {
     if (agent === undefined || agent === null || agent.status !== 'idle') return false
     if ((agent.inbox?.nextStep?.length ?? 0) === 0 && (agent.inbox?.nextTurn?.length ?? 0) === 0) return false
     try {
-      wake(agent)
-      return true
+      return wake(agent)
     } catch (error) {
       rt.warn('ds-bot: input kept in %s could not be re-driven: %s', agent.id, error)
       return false
