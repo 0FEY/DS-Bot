@@ -7,7 +7,7 @@ import { test } from 'node:test'
 import { createRuntime } from '../index.js'
 import slack from '../src/host/im/platforms/slack.js'
 import { fakeContext } from './fake-ctx.js'
-import { fakeWsServer } from './fake-ws.js'
+import { fakeWsServer, rawWsServer } from './fake-ws.js'
 
 // A fake Slack: the Web API answers from `replies`, apps.connections.open hands
 // back the fake Socket Mode URL; envelopes pushed by the test must be ACKed.
@@ -909,4 +909,42 @@ test('stop() during a stalled HTTP 200 body on chat.postMessage or files.complet
   await Promise.all([img200Ready, img200Head])
   h2.stop()
   await assert.rejects(imgPromise, error => error?.unknown === true && error?.stopped !== true)
+})
+
+// A disconnect frame asks the client to close and reconnect. When the server
+// then blackholes the close handshake — no answering close frame, ever — a
+// bare close() would sit in CLOSING until the 30s ws close timeout with the
+// status still saying ready. closeOrTerminate bounds the wait: the transport
+// is terminated after the grace window, the close event fires, and the
+// reconnect lands in seconds.
+test('a disconnect frame over a blackholed close handshake reconnects in seconds, not after the 30s close timeout', async (t) => {
+  const raw = await rawWsServer({
+    script(conn) {
+      conn.send(JSON.stringify({ type: 'hello' }))
+      conn.onFrame = () => {}
+      if (conn.index === 0) {
+        // Let the client settle, then ask for the reconnect and blackhole:
+        // the close frame answering the disconnect is read but never answered.
+        setTimeout(() => {
+          if (conn.tcp.destroyed) return
+          conn.send(JSON.stringify({ type: 'disconnect', reason: 'refresh' }))
+          conn.onFrame = () => {}
+        }, 60)
+      }
+    },
+  })
+  t.after(() => raw.close())
+  const fake = await fakeSlack()
+  t.after(() => fake.close())
+  fake.replies['apps.connections.open'] = { result: { ok: true, url: raw.url } }
+  const statuses = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => handle.stop())
+
+  assert.equal(await until(() => statuses.some(status => status.state === 'ready'), 120), true, 'the session is ready before the disconnect')
+  const first = await until(() => raw.connections[0])
+  assert.equal(await until(() => first.closeReceived, 120), true, 'the disconnect is answered with a close frame')
+  const second = await until(() => raw.connections[1], 120)
+  assert.ok(second, 'the bounded terminate() delivers the close event and the reconnect lands in seconds')
+  assert.equal(await until(() => statuses.filter(status => status.state === 'ready').length >= 2, 120), true, 'the replacement socket reaches ready')
 })

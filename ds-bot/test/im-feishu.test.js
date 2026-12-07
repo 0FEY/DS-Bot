@@ -1092,3 +1092,60 @@ test('stop() reclaims a blackholed long connection instead of leaking it', async
   assert.equal(await until(() => first.closeReceived, 60), true, 'stop() sent its close frame')
   assert.equal(await until(() => first.closed, 120), true, 'stop() reclaims the transport even though the peer never answers')
 })
+
+// stop() while the gateway endpoint lookup is still in flight: the fetch must
+// be aborted with the connection instead of hanging until the server or the OS
+// gives up on it. Two stalls — one that never answers at all, one that stalls
+// inside the body after the headers — because the abort has to reach the body
+// read too, not just the request.
+test('stop() aborts an in-flight gateway endpoint lookup, whether stalled before or after the headers', async (t) => {
+  const runCase = async (stall) => {
+    const state = { requests: 0, closed: 0 }
+    const json = (res, body) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(body))
+    }
+    const http = createServer((req, res) => {
+      // The startup token and identity lookups answer normally; only the
+      // gateway endpoint lookup stalls.
+      if (req.url === '/open-apis/auth/v3/tenant_access_token/internal') {
+        json(res, { code: 0, tenant_access_token: 'fs-tok', expire: 7200 })
+        return
+      }
+      if (req.url === '/open-apis/bot/v3/info') {
+        json(res, { code: 0, bot: { open_id: 'ou_bot', app_name: 'fakebot' } })
+        return
+      }
+      if (req.url !== '/callback/ws/endpoint') {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      state.requests += 1
+      res.on('close', () => { state.closed += 1 })
+      if (stall === 'body') {
+        // Headers and half the JSON body, then silence forever.
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.write('{"code":0,"msg":"success","data":{"URL":"ws://127.0.0.1:1"')
+        return
+      }
+      // 'head': accept the request and never answer at all.
+    })
+    await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
+    const fake = {
+      api: `http://127.0.0.1:${http.address().port}`,
+      close: () => { http.closeAllConnections?.(); http.close() },
+    }
+    const statuses = []
+    const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+    assert.equal(await until(() => state.requests >= 1, 60), true, `[${stall}] the endpoint lookup is in flight`)
+    handle.stop()
+    t.after(() => {})
+    assert.equal(await until(() => state.closed >= 1, 60), true, `[${stall}] stop() aborts the hanging lookup instead of leaving it open`)
+    assert.equal(statuses.some(status => status.state === 'error'), false, `[${stall}] the abort is a clean stop, not an error verdict`)
+    http.closeAllConnections?.()
+    http.close()
+  }
+  await runCase('head')
+  await runCase('body')
+})

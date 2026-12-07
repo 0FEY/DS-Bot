@@ -6,7 +6,7 @@
 import { chunkMarkdown } from '../format.js'
 import { discardBody, fetchTimeoutOf, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes } from './media.js'
 import { retryDelay } from './retry.js'
-import { closeOrTerminate, socketClass } from './socket.js'
+import { CLOSE_GRACE_MS, closeOrTerminate, socketClass, terminateSocket } from './socket.js'
 
 const API = 'https://discord.com/api/v10'
 const GATEWAY = 'wss://gateway.discord.gg/?v=10&encoding=json'
@@ -160,34 +160,86 @@ export default {
       return run
     }
 
+    // The close of a detached socket whose reconnect is still unclassified: the
+    // only close event allowed to decide what happens next. `ws` emits 'close'
+    // with the peer's real close code even when terminate() has to destroy the
+    // transport first, so the fatal/non-fatal verdict belongs in the close
+    // handler alone — a reconnect that started before the verdict was exactly
+    // the race that let a fresh socket identify next to an in-flight fatal
+    // close and then lose its generation to that close's teardown.
+    let pendingDrop
+    const classifyDrop = (target) => {
+      if (pendingDrop?.target !== target) return
+      const { gen, attempt } = pendingDrop
+      pendingDrop = undefined
+      if (stopped) return
+      clearTimeout(reconnectTimer)
+      reconnectTimer = setTimeout(() => { if (!stopped && generation === gen) void open(sessionId !== undefined) }, retryDelay(attempt))
+      reconnectTimer.unref?.()
+    }
+    // A fatal close on a detached socket is as final as one on the live socket:
+    // the generation is invalidated and any connection already open — one can
+    // only exist when the classification fallback fired because no close event
+    // ever arrived — is torn down with it, so the process never holds a socket
+    // that identifies into a refusal the gateway already delivered.
+    const fatalClose = (event) => {
+      pendingDrop = undefined
+      generation += 1
+      clearTimeout(heartbeatTimer)
+      clearTimeout(helloTimer)
+      helloTimer = undefined
+      clearTimeout(reconnectTimer)
+      sessionId = undefined
+      resumeUrl = undefined
+      sequence = undefined
+      const previous = socket
+      socket = undefined
+      closeOrTerminate(previous, 1000, 'fatal close')
+      handlers.onStatus({ state: 'error', error: `Discord closed the gateway (${event?.code}${event?.reason ? `: ${event.reason}` : ''})` })
+    }
     const dropSocket = (gen, target, reason) => {
       if (stopped || generation !== gen || socket !== target) return
-      // A half-open TCP socket may never answer `close()` with a `'close'` event;
-      // advance the generation and schedule the reconnect directly so a dead peer
-      // cannot strand the connection in `ready`.
+      // Detach and advance the generation, but do not reconnect yet: the close
+      // code is not known. closeOrTerminate forces the verdict — terminate()
+      // inside the grace window emits 'close' with the peer's real code even
+      // when the peer blackholes the TCP teardown — and the detached close
+      // handler then classifies: fatal stops the connection for good, anything
+      // else reconnects. The fallback timer only covers a socket whose close
+      // event never fires at all (a test fake or a non-ws implementation); it
+      // is deliberately longer than the terminate grace so classification
+      // always wins on a real socket.
       const nextGen = ++generation
+      const attempt = reconnectAttempt++
       clearTimeout(heartbeatTimer)
       clearTimeout(helloTimer)
       helloTimer = undefined
       clearTimeout(reconnectTimer)
       socket = undefined
-      // The polite close goes first so a fatal close code the peer already sent
-      // can still be delivered inside the bounded grace window; a peer that
-      // blackholes close frames gets its transport destroyed by the bounded
-      // terminate() fallback instead of leaking the socket forever.
-      closeOrTerminate(target, 4000, reason)
+      pendingDrop = { target, gen: nextGen, attempt }
+      // A socket that is already closing carries its verdict in the close frame
+      // it has, so there is nothing to wait for: terminate() at once and the
+      // real code is still delivered. A socket that is still open may have a
+      // fatal close frame in flight — the peer can answer our own close with
+      // one — so it gets the polite close first and the bounded grace window
+      // to deliver whatever is already on the wire.
+      if (target.readyState === 1) closeOrTerminate(target, 4000, reason)
+      else terminateSocket(target, 4000, reason)
       handlers.onStatus({ state: 'connecting' })
-      scheduleReconnect(nextGen)
+      reconnectTimer = setTimeout(() => {
+        if (!stopped && generation === nextGen) void open(sessionId !== undefined)
+      }, CLOSE_GRACE_MS + retryDelay(attempt))
+      reconnectTimer.unref?.()
     }
-    // Bounded wait for a CLOSING/CLOSED socket to deliver its real `'close'` event
-    // (which carries fatal codes like 4004) before the watchdog forces a drop.
-    const CLOSING_GRACE_MS = 5_000
     const send = (gen, target, packet) => {
       if (stopped || generation !== gen || socket !== target) return false
-      // A CLOSING socket may still be finishing its TCP close handshake to deliver
-      // a fatal close code (e.g. 4004). Do not detach immediately; let the
-      // heartbeat watchdog hold the socket through one bounded grace window.
-      if (target?.readyState !== 1) return false
+      // A write into a socket that is no longer open goes nowhere — ws throws
+      // or silently discards it — and the socket's close verdict is already
+      // fixed, so it is dropped on the spot instead of holding a zombie in
+      // `ready` until the close handshake gives up on its own.
+      if (target?.readyState !== 1) {
+        dropSocket(gen, target, 'Socket closing')
+        return false
+      }
       // A write can throw on a half-dead transport. Letting it escape beat()
       // crashed the process as an uncaught exception inside a timer, so drop the
       // socket and move to the next generation instead.
@@ -200,29 +252,21 @@ export default {
       }
     }
     const heartbeat = (gen, target) => send(gen, target, { op: 1, d: sequence ?? null })
-    const scheduleHeartbeat = (interval, gen, next, { initialClosing = false } = {}) => {
+    const scheduleHeartbeat = (interval, gen, next) => {
       clearTimeout(heartbeatTimer)
       heartbeatAcked = true
-      let closingGraceUsed = initialClosing
       const beat = () => {
         // A timer armed by a replaced or stopped connection must not touch the
         // new generation's socket: it read the shared `socket` and closed the
         // live one for a heartbeat the dead one missed.
         if (stopped || generation !== gen || socket !== next) return
-        // Give a CLOSING/CLOSED socket one bounded grace window to deliver its
-        // real `'close'` event (including fatal codes like 4004) even if the
-        // prior heartbeat was still unacknowledged, then force-drop if stuck.
+        // A socket that is no longer open is dropped at once rather than given
+        // a grace window: terminate() preserves the close code the peer already
+        // sent, so the grace bought nothing but dead time in `ready`.
         if (next.readyState !== 1) {
-          if (!closingGraceUsed) {
-            closingGraceUsed = true
-            heartbeatTimer = setTimeout(beat, Math.min(interval, CLOSING_GRACE_MS))
-            heartbeatTimer.unref?.()
-            return
-          }
-          dropSocket(gen, next, 'Heartbeat lost')
+          dropSocket(gen, next, 'Socket closing')
           return
         }
-        closingGraceUsed = false
         if (!heartbeatAcked) {
           dropSocket(gen, next, 'Heartbeat lost')
           return
@@ -232,8 +276,7 @@ export default {
         heartbeatTimer = setTimeout(beat, interval)
         heartbeatTimer.unref?.()
       }
-      const firstDelay = initialClosing ? Math.min(interval, CLOSING_GRACE_MS) : interval * Math.random()
-      heartbeatTimer = setTimeout(beat, firstDelay)
+      heartbeatTimer = setTimeout(beat, interval * Math.random())
       heartbeatTimer.unref?.()
     }
 
@@ -340,6 +383,10 @@ export default {
       clearTimeout(helloTimer)
       helloTimer = undefined
       clearTimeout(reconnectTimer)
+      // A replacement socket does not inherit the previous generation's
+      // unclassified close: any close that still arrives for it belongs to a
+      // dead generation, except for a fatal code, which is always honored.
+      pendingDrop = undefined
       const previous = socket
       socket = undefined
       closeOrTerminate(previous, 1000, 'replaced')
@@ -375,11 +422,11 @@ export default {
         if (packet.op === 10) {
           clearTimeout(helloTimer)
           helloTimer = undefined
-          const sent = send(gen, next, resume && sessionId
+          send(gen, next, resume && sessionId
             ? { op: 6, d: { token, session_id: sessionId, seq: sequence ?? null } }
             : { op: 2, d: { token, intents: INTENTS, properties: { os: process.platform, browser: 'ds-bot', device: 'ds-bot' } } })
           if (!stopped && generation === gen && socket === next) {
-            scheduleHeartbeat(Number(packet.d?.heartbeat_interval) || 40_000, gen, next, { initialClosing: !sent })
+            scheduleHeartbeat(Number(packet.d?.heartbeat_interval) || 40_000, gen, next)
           }
           return
         }
@@ -420,20 +467,19 @@ export default {
       next.addEventListener('close', (event) => {
         // A fatal close code means the token itself is refused, so it is honored
         // even when it arrives on a socket the watchdog already detached: the
-        // reconnect that watchdog just scheduled would open a socket that
-        // identifies straight into the same refusal.
+        // teardown kills whatever the classification fallback may have opened
+        // in the meantime, and nothing reconnects past it.
         if (socket !== next) {
-          if (!stopped && FATAL_CLOSE_CODES.has(event?.code)) {
-            generation += 1
-            clearTimeout(heartbeatTimer)
-            clearTimeout(helloTimer)
-            helloTimer = undefined
-            clearTimeout(reconnectTimer)
-            sessionId = undefined
-            resumeUrl = undefined
-            sequence = undefined
-            handlers.onStatus({ state: 'error', error: `Discord closed the gateway (${event.code}${event?.reason ? `: ${event.reason}` : ''})` })
+          if (stopped) return
+          if (FATAL_CLOSE_CODES.has(event?.code)) {
+            fatalClose(event)
+            return
           }
+          // The only non-fatal detached close allowed to act is the one whose
+          // reconnect is still unclassified; a close that arrives after the
+          // fallback already opened the replacement belongs to a dead
+          // generation and must not schedule a second socket next to it.
+          classifyDrop(next)
           return
         }
         if (stopped || generation !== gen) return
@@ -449,10 +495,7 @@ export default {
         socket = undefined
         const code = event?.code
         if (FATAL_CLOSE_CODES.has(code)) {
-          sessionId = undefined
-          resumeUrl = undefined
-          sequence = undefined
-          handlers.onStatus({ state: 'error', error: `Discord closed the gateway (${code}${event?.reason ? `: ${event.reason}` : ''})` })
+          fatalClose(event)
           return
         }
         handlers.onStatus({ state: 'connecting' })
@@ -548,6 +591,7 @@ export default {
         clearTimeout(helloTimer)
         helloTimer = undefined
         clearTimeout(reconnectTimer)
+        pendingDrop = undefined
         channelTitles.clear()
         const previous = socket
         socket = undefined

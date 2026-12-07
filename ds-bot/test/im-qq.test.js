@@ -1230,3 +1230,195 @@ test('a server-requested reconnect (op 7) over a blackholed close is not strande
   assert.equal(await until(() => first.closed, 120), true, 'the blackholed close handshake does not pin the socket')
   assert.equal(await until(() => statuses.filter(status => status.state === 'ready').length >= 2, 160), true, 'the bot reconnects after the blackholed close')
 })
+
+// A 4004 close frame arriving on a socket the connection already detached —
+// here: op 7 drops the socket and the fatal-for-this-token frame races the
+// client's own close on the same TCP flight, with the FIN withheld. The close
+// verdict only exists once the bounded terminate() delivers it, and when it
+// lands the token must be rotated and the session forgotten instead of a
+// reconnect resuming straight into the same expiry: the fresh connection
+// identifies (op 2, never op 6) with a token the platform was asked to mint
+// again.
+test('a 4004 racing the client\'s own reconnect close refreshes the token and identifies instead of resuming (production ws path)', async (t) => {
+  const raw = await rawWsServer({
+    script(conn) {
+      conn.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 30_000 } }))
+      conn.holdOpen = true
+      conn.onFrame = ({ payload }) => {
+        const packet = JSON.parse(payload)
+        if (packet.op === 2) {
+          conn.send(JSON.stringify({ op: 0, t: 'READY', s: 1, d: { session_id: `s${conn.index}`, user: { id: '81', username: 'fakebot' } } }))
+          if (conn.index === 0) {
+            setTimeout(() => {
+              if (conn.tcp.destroyed) return
+              // Same TCP flight: the client reads the reconnect request first
+              // and close()s, with the token-expiry frame arriving as the
+              // answer to that close — a 4004 delivered on a detached socket.
+              conn.send(JSON.stringify({ op: 7, d: null }))
+              conn.sendClose(4004)
+              conn.onFrame = () => {}
+            }, 30)
+          }
+        }
+        if (packet.op === 6) conn.send(JSON.stringify({ op: 0, t: 'RESUMED', s: 9, d: {} }))
+        if (packet.op === 1) conn.send(JSON.stringify({ op: 11, d: null }))
+      }
+    },
+  })
+  t.after(() => raw.close())
+  const fake = await fakeQq()
+  t.after(() => fake.close())
+  fake.replies['/gateway'] = { result: { url: raw.url } }
+  let tokenCalls = 0
+  fake.replies['/app/getAppAccessToken'] = () => {
+    tokenCalls += 1
+    return { result: { access_token: `qqtok-${tokenCalls}`, expires_in: 7200 } }
+  }
+  const statuses = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => handle.stop())
+
+  const first = await until(() => raw.connections[0])
+  assert.equal(await until(() => statuses.some(status => status.state === 'ready'), 120), true, 'the first socket reaches ready')
+  assert.equal(await until(() => first.closeReceived, 120), true, 'the reconnect request is answered with a close frame')
+  const second = await until(() => raw.connections[1], 160)
+  assert.ok(second, 'the expired token does not end the connection — it recovers with a fresh one')
+  assert.equal(await until(() => tokenCalls >= 2, 40), true, 'the detached 4004 forces a token refresh instead of reusing the expired token')
+  assert.equal(
+    await until(() => second.frames.some(frame => frame.opcode === 1 && JSON.parse(frame.payload).op === 2), 40),
+    true, 'the recovery identifies (op 2) because the session died with the token',
+  )
+  assert.equal(
+    second.frames.some(frame => frame.opcode === 1 && JSON.parse(frame.payload).op === 6),
+    false, 'a resume with the expired session must never leave the client',
+  )
+  assert.equal(await until(() => statuses.filter(status => status.state === 'ready').length >= 2, 120), true, 'the fresh token reaches ready again')
+})
+
+// The same racing 4004, but the token it refuses is already the freshly
+// rotated one — the recovery connection never authenticated, so a second
+// refusal cannot be cured by rotating again: the connection stops permanently
+// instead of looping refresh after refresh.
+test('a racing 4004 that also refuses the freshly rotated token stops permanently (production ws path)', async (t) => {
+  const raw = await rawWsServer({
+    script(conn) {
+      conn.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 30_000 } }))
+      conn.holdOpen = true
+      conn.onFrame = ({ payload }) => {
+        const packet = JSON.parse(payload)
+        if (packet.op === 2) {
+          setTimeout(() => {
+            if (conn.tcp.destroyed) return
+            if (conn.index === 0) conn.send(JSON.stringify({ op: 0, t: 'READY', s: 1, d: { session_id: 's1', user: { id: '81', username: 'fakebot' } } }))
+            // Every connection is asked to reconnect and then refused for its
+            // token; the second one dies before it ever authenticated, with a
+            // token the refresh itself minted.
+            conn.send(JSON.stringify({ op: 7, d: null }))
+            conn.sendClose(4004)
+            conn.onFrame = () => {}
+          }, 30)
+        }
+      }
+    },
+  })
+  t.after(() => raw.close())
+  const fake = await fakeQq()
+  t.after(() => fake.close())
+  fake.replies['/gateway'] = { result: { url: raw.url } }
+  let tokenCalls = 0
+  fake.replies['/app/getAppAccessToken'] = () => {
+    tokenCalls += 1
+    return { result: { access_token: `qqtok-${tokenCalls}`, expires_in: 7200 } }
+  }
+  const statuses = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => handle.stop())
+
+  const error = await until(() => statuses.find(status => status.state === 'error'), 160)
+  assert.ok(error, 'a fresh token still refused with 4004 is a terminal verdict')
+  assert.match(error.error, /4004/)
+  await new Promise(done => setTimeout(done, 800))
+  assert.ok(raw.connections.length <= 2, 'the terminal verdict never reconnects into a third socket')
+  assert.equal(tokenCalls <= 2, true, 'refreshing does not loop once the fresh token itself is refused')
+  assert.equal(statuses.at(-1)?.state, 'error')
+})
+
+// A server-initiated close frame with the TCP FIN withheld: the client never
+// close()d first, so nothing finishes the ws close handshake — the socket sits
+// in CLOSING until the 30s ws close timeout. The first heartbeat write into it
+// must drop the socket on the spot: the verdict (fatal 4014) still arrives
+// with its real code because terminate() preserves the received close frame,
+// and it arrives in seconds, not half a minute.
+test('a server-initiated 4014 with blackholed FIN reaches error in seconds, not after the 30s close timeout (production ws path)', async (t) => {
+  const raw = await rawWsServer({
+    script(conn) {
+      conn.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 100 } }))
+      conn.holdOpen = true
+      conn.onFrame = ({ payload }) => {
+        const packet = JSON.parse(payload)
+        if (packet.op === 2) {
+          conn.send(JSON.stringify({ op: 0, t: 'READY', s: 1, d: { session_id: 's1', user: { id: '81', username: 'fakebot' } } }))
+          setTimeout(() => {
+            if (conn.tcp.destroyed) return
+            // The fatal close frame, then silence: no close handshake answer,
+            // no FIN. The client side of the connection blackholes from here.
+            conn.sendClose(4014)
+            conn.onFrame = () => {}
+          }, 30)
+        }
+        if (packet.op === 1) conn.send(JSON.stringify({ op: 11, d: null }))
+      }
+    },
+  })
+  t.after(() => raw.close())
+  const fake = await fakeQq()
+  t.after(() => fake.close())
+  fake.replies['/gateway'] = { result: { url: raw.url } }
+  const statuses = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => handle.stop())
+
+  assert.equal(await until(() => statuses.some(status => status.state === 'ready'), 120), true, 'the session is ready before the fatal close')
+  const error = await until(() => statuses.find(status => status.state === 'error'), 120)
+  assert.ok(error, 'the watchdog drops the stuck CLOSING socket instead of waiting out the ws close timeout')
+  assert.match(error.error, /4014/, 'the real fatal code survives the forced teardown')
+  // No server-side close proof is possible here — the client FINs with its
+  // close echo long before the teardown — so the fast verdict itself is the
+  // proof: without terminate() the close event could not fire for 30 seconds.
+  await new Promise(done => setTimeout(done, 500))
+  assert.equal(raw.connections.length, 1, 'a fatal close never reconnects')
+  assert.equal(statuses.at(-1)?.state, 'error')
+})
+
+// The periodic token refresh being refused permanently (the credentials
+// themselves are dead): the connection must end for good — generation
+// invalidated and the live socket torn down — not keep heartbeating on a
+// connection whose token can never be rotated again.
+test('a permanent refusal of the periodic token refresh stops the connection and tears down the socket', async (t) => {
+  const fake = await fakeQq()
+  t.after(() => fake.close())
+  let tokenCalls = 0
+  fake.replies['/app/getAppAccessToken'] = () => {
+    tokenCalls += 1
+    // 32 seconds puts the first periodic refresh on the 5s floor of its wait.
+    if (tokenCalls === 1) return { result: { access_token: 'qqtok-1', expires_in: 32 } }
+    return { error: 40001, message: 'credentials revoked', status: 401 }
+  }
+  const statuses = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => handle.stop())
+
+  assert.equal(await until(() => statuses.some(status => status.state === 'ready'), 120), true, 'the connection is live before the refresh comes due')
+  const ws = await until(() => fake.sockets[0])
+  let socketClosed = false
+  ws.on('close', () => { socketClosed = true })
+  const error = await until(() => statuses.find(status => status.state === 'error'), 200)
+  assert.ok(error, 'the permanent refresh refusal ends the connection (the first refresh comes due after the 5s floor)')
+  assert.match(error.error, /refused|revoked/i)
+  const framesBefore = fake.packets.length
+  await new Promise(done => setTimeout(done, 600))
+  assert.equal(fake.packets.length, framesBefore, 'no heartbeat survives the terminal verdict — the generation is dead')
+  assert.ok(!statuses.slice(statuses.indexOf(error) + 1).some(status => status.state === 'ready'), 'the connection never comes back')
+  assert.equal(tokenCalls >= 2, true, 'the refusal came from the periodic refresh itself')
+  assert.equal(socketClosed, true, 'the live socket is torn down with the connection instead of heartbeating on')
+})

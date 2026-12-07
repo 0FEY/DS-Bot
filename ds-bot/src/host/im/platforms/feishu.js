@@ -280,6 +280,16 @@ export default {
     }
     let openFailures = 0
     let gatewayRefusals = 0
+    // The gateway endpoint lookup of one generation, aborted the moment that
+    // generation ends: without it stop() (or a superseding retry) left an
+    // unanswered fetch hanging until the server or the OS gave up on it, and
+    // its late answer could still steer a connection that no longer existed.
+    let endpointAbort
+    const supersedeEndpoint = () => {
+      endpointAbort?.abort()
+      endpointAbort = new AbortController()
+      return endpointAbort
+    }
     const pruneParts = (now = Date.now()) => {
       for (const [id, entry] of parts) {
         if (now - entry.at > PARTS_TTL_MS) parts.delete(id)
@@ -288,6 +298,7 @@ export default {
     const retry = (gen, error, delay = retryDelay(openFailures)) => {
       if (stopped || generation !== gen) return
       generation += 1
+      supersedeEndpoint()
       clearSocketTimers()
       pruneParts()
       const previous = socket
@@ -302,12 +313,19 @@ export default {
     const open = async () => {
       if (stopped) return
       const gen = ++generation
+      const endpoint = supersedeEndpoint()
       let url
       let pingEvery = 90_000
       try {
         const answer = await postAppCredentials(env, `${apiBase(env, fields)}/callback/ws/endpoint`,
-          { AppID: appId, AppSecret: appSecret }, { locale: 'zh', 'user-agent': 'DS-Bot' })
-        const body = await answer.json().catch(() => ({}))
+          { AppID: appId, AppSecret: appSecret }, { locale: 'zh', 'user-agent': 'DS-Bot' },
+          { signal: AbortSignal.any([stopping.signal, endpoint.signal]) })
+        const body = await answer.json().catch((error) => {
+          // An aborted read is the generation ending, not a malformed answer:
+          // it must not be misread as an empty successful one.
+          if (answer.ok && (error?.name === 'AbortError' || error?.name === 'TimeoutError')) throw error
+          return {}
+        })
         url = body.data?.URL
         if (!answer.ok || url === undefined || (body.code !== undefined && body.code !== 0)) {
           const deniedByPolicy = isPolicyDenial(body.msg)
@@ -635,12 +653,13 @@ function imageMediaType(bytes) {
   throw new Error('Feishu returned an unsupported image format')
 }
 
-async function postAppCredentials(env, url, payload, headers = {}) {
+async function postAppCredentials(env, url, payload, headers = {}, { signal } = {}) {
   const response = await env.fetch(url, {
     method: 'POST',
     redirect: 'manual',
     headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify(payload),
+    ...(signal !== undefined ? { signal } : {}),
   })
   if (response.status >= 300 && response.status < 400) {
     void response.body?.cancel().catch(() => {})

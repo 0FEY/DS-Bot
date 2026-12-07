@@ -120,13 +120,24 @@ const encodeFrame = (data, opcode) => {
 // listed in `hangUpgrade`, never runs at all: the HTTP request is left
 // unanswered, which is a peer stalled inside the WebSocket handshake). The conn
 // records `frames` (`{ opcode, payload }`, text as utf8 strings), `closeReceived`,
-// `sawUpgrade` and `closed`; the test can `conn.send(textOrBuffer)`,
-// `conn.sendClose(code)` or flip `conn.blackhole` whenever it wants. `closed`
-// flipping true is what proves the client reclaimed the transport: a client
-// that only close()s a blackholed peer leaks the TCP socket forever, while
-// terminate() destroys it and the 'close' event fires here.
+// `sawUpgrade`, `ended` and `closed`; the test can `conn.send(textOrBuffer)`,
+// `conn.sendClose(code)` or flip `conn.blackhole` whenever it wants. `ended`
+// is the client FIN arriving: what terminate() provokes even against a peer
+// that blackholes everything, while a client that merely close()s never sends
+// it. `closed` is the server socket fully closed — with the default FIN echo
+// it is the same proof one step later. A script can set `conn.holdOpen = true`
+// to model the nastier peer that answers no close frame and withholds its own
+// TCP FIN as well: the server's write half stays open, so the client's close
+// event cannot come from the transport at all — only terminate() (or the ws
+// 30s close timeout) delivers it, with the close frame's real code attached.
 export function rawWsServer({ script, hangUpgrade = () => false } = {}) {
-  const server = createTcpServer()
+  // allowHalfOpen is essential: Node's default (false) closes the writable
+  // side automatically when the client's FIN arrives, answering it whether the
+  // script wants to or not — a `holdOpen` conn could never withhold its FIN,
+  // and a test asserting a verdict against a blackholed teardown would pass
+  // trivially on a teardown that never happened. With half-open allowed, the
+  // FIN echo below is the only answer the client ever gets.
+  const server = createTcpServer({ allowHalfOpen: true })
   const connections = []
   server.on('connection', (tcp) => {
     const conn = {
@@ -134,6 +145,8 @@ export function rawWsServer({ script, hangUpgrade = () => false } = {}) {
       tcp,
       frames: [],
       closed: false,
+      ended: false,
+      holdOpen: false,
       closeReceived: false,
       upgraded: false,
       sawUpgrade: false,
@@ -149,8 +162,15 @@ export function rawWsServer({ script, hangUpgrade = () => false } = {}) {
     // destroys its end (a FIN arrives here as 'end'), and echoing that end is
     // what a passively-closing server does — only then does 'close' fire. A
     // client that merely close()s a blackholed peer never sends the FIN, so
-    // `closed` staying false is exactly the leaked-transport proof.
-    tcp.on('end', () => tcp.end())
+    // `ended` staying false is exactly the leaked-transport proof. A conn in
+    // holdOpen keeps its write half instead: the FIN is acknowledged by
+    // `ended` but never answered, leaving the client waiting on a teardown
+    // that never comes — the client's close event cannot be delivered by the
+    // transport inside the 30s ws close timeout, only by terminate().
+    tcp.on('end', () => {
+      conn.ended = true
+      if (!conn.holdOpen) tcp.end()
+    })
     tcp.on('close', () => { conn.closed = true })
     tcp.on('error', () => {})
     if (hangUpgrade(conn.index) === true) {

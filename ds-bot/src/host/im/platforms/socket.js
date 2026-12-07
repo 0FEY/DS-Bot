@@ -10,10 +10,27 @@
 // 'close' with the peer's real close code instead of an abnormal 1006, so a
 // fatal close code is never lost to a half-dead transport.
 
-let wsModule
+// One shared promise per producer: callers in flight at the same time
+// deduplicate onto it, a resolved value stays cached for good, and a rejection
+// clears the cache so the next caller tries again instead of re-using a
+// failure. A load that never settles keeps its entry either way — there is
+// nothing better to hand out.
+export const cacheSettled = (produce) => {
+  let cached
+  return () => {
+    cached ??= produce().then(
+      value => value,
+      (error) => { cached = undefined; throw error },
+    )
+    return cached
+  }
+}
+
 // Loaded on first socket so plugin startup skips `ws` when no stream platform
-// is in use.
-export const loadWs = () => (wsModule ??= import('ws').then(mod => mod.default))
+// is in use. The rejection must not be cached either: one transient resolution
+// failure (a corrupted read, a half-written install) cannot be allowed to
+// poison every socket the process ever opens.
+export const loadWs = cacheSettled(() => import('ws').then(mod => mod.default))
 
 // A test's own WebSocket class wins. Anything else — undefined, or Node's
 // built-in passed straight through by the host — is replaced by `ws`, which is
@@ -26,8 +43,10 @@ export const socketClass = (env) => env.WebSocket !== undefined && env.WebSocket
 // enough for a healthy peer to finish the close handshake (and for a close frame
 // carrying a fatal code to be delivered), short enough that a blackholed peer
 // does not pin the socket for long. The timer is unref'd: a teardown in flight
-// must never hold the process open.
-const CLOSE_GRACE_MS = 1_000
+// must never hold the process open. Exported because the reconnect fallback of
+// a dropped socket is sized from it: that fallback must fire only after the
+// grace window has had its chance to deliver the real close code.
+export const CLOSE_GRACE_MS = 1_000
 
 // Tearing a socket down for good. close() is sent first so a healthy peer sees
 // a proper close handshake and a fake socket in a test only ever needs close();
@@ -42,7 +61,23 @@ export const closeOrTerminate = (target, code, reason, graceMs = CLOSE_GRACE_MS)
   try { target.close(code, reason) } catch { /* already gone */ }
   if (typeof target.terminate !== 'function') return
   if (target.readyState === 3) return
-  const timer = setTimeout(() => {
+  // The grace timer pins the socket object until it fires, so a close that
+  // finishes inside the window must cancel it: a healthy connection churning
+  // sockets would otherwise hold every one of them alive for a full second
+  // past its natural end. The one-shot listener is removed again from whichever
+  // side runs second, so it never outlives its need either.
+  let timer
+  const cancel = () => {
+    if (timer !== undefined) clearTimeout(timer)
+    timer = undefined
+    if (typeof target.removeEventListener === 'function') target.removeEventListener('close', cancel)
+    else if (typeof target.removeListener === 'function') target.removeListener('close', cancel)
+  }
+  if (typeof target.addEventListener === 'function') target.addEventListener('close', cancel, { once: true })
+  else if (typeof target.once === 'function') target.once('close', cancel)
+  else if (typeof target.on === 'function') target.on('close', cancel)
+  timer = setTimeout(() => {
+    cancel()
     try {
       if (target.readyState !== 3) target.terminate()
     } catch { /* already gone */ }

@@ -10,7 +10,7 @@ import {
   mediaSignal, readCappedBytes, readJson,
 } from './media.js'
 import { retryDelay } from './retry.js'
-import { socketClass, terminateSocket } from './socket.js'
+import { closeOrTerminate, socketClass, terminateSocket } from './socket.js'
 
 // The production socket comes from socket.js: `ws` with terminate(), so a
 // gateway that blackholes close frames cannot leak its TCP transport on every
@@ -329,7 +329,12 @@ export default {
         if (packet.envelope_id !== undefined && next.readyState === 1) {
           try { next.send(JSON.stringify({ envelope_id: packet.envelope_id })) } catch { /* closing */ }
         }
-        if (packet.type === 'disconnect') { next.close(4000); return }
+        // Slack asks for a reconnect with a disconnect frame, not a close. A
+        // bare close() trusts the peer to finish the handshake: a server that
+        // never answers it left the socket in CLOSING until the ws close
+        // timeout (30s) while the status still said ready, so the close gets
+        // the bounded terminate() fallback like every other teardown here.
+        if (packet.type === 'disconnect') { closeOrTerminate(next, 4000, 'disconnect'); return }
         if (packet.type === 'events_api' && packet.payload?.type === 'event_callback') {
           void enqueueInbound(() => onEvent(packet.payload.event ?? {})).catch(error => env.log?.warn?.('ds-bot im: slack event failed: %s', error?.message ?? error))
         } else if (packet.type === 'interactive') {
