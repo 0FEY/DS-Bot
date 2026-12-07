@@ -4585,6 +4585,15 @@ export function install(rt) {
     adoptQueuedDelivery: (work, sessionId) => adoptActiveDelivery(work, sessionId, { status: 'queued' }),
     onWorkSettled,
     emitWorkSettled,
+    settleUnadmittedDelivery(sessionId, turn, info, failure) {
+      const active = activeClaims.get(sessionId)
+      if (active !== undefined && !infoMatchesClaim(info, active)) return
+      notifyTurnLifecycle({
+        type: failure === undefined ? 'turn/aborted' : 'turn/failed', sessionId, turn, info,
+        reasonKind: failure === undefined ? 'aborted' : 'error',
+        isUserTurn: false, hadUserMessage: false, ...(failure === undefined ? {} : { failure }),
+      })
+    },
     notifyTurnLifecycle,
   })
   const initialCoordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
