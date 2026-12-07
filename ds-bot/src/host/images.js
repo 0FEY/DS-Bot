@@ -329,7 +329,12 @@ export function install(rt) {
     }
     const assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
     const finish = assembler.finish
-    if (finish.kind === 'error' || finish.kind === 'aborted') throw new Error(finish.failure?.message ?? finish.kind)
+    if (finish.kind === 'error' || finish.kind === 'aborted') {
+      const err = new Error(finish.failure?.message ?? finish.kind)
+      if (finish.failure?.code !== undefined) err.code = finish.failure.code
+      if (finish.failure?.status !== undefined) err.status = finish.failure.status
+      throw err
+    }
     const text = assembler.blocks().filter(block => block.type === 'text').map(block => block.text).join('\n').trim()
     if (text === '') throw new Error('the vision model returned no text')
     const model = (await rt.catalog()).find(entry => entry.ref === route.ref)?.name ?? route.model
