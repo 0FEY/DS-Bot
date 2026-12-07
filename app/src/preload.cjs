@@ -113,6 +113,15 @@ if (startPage !== undefined) {
       ipcRenderer.on('ds-bot:shortcut', handler)
       return () => { ipcRenderer.removeListener('ds-bot:shortcut', handler) }
     },
+    onNavigateHistory: (run) => {
+      if (typeof run !== 'function') return () => {}
+      ipcRenderer.removeAllListeners('ds-bot:navigate-history')
+      const handler = (_event, direction) => {
+        if (direction === 'back' || direction === 'forward') run(direction)
+      }
+      ipcRenderer.on('ds-bot:navigate-history', handler)
+      return () => { ipcRenderer.removeListener('ds-bot:navigate-history', handler) }
+    },
     onCloseActive: (run) => {
       if (typeof run !== 'function') return () => {}
       ipcRenderer.removeAllListeners('ds-bot:close-active')

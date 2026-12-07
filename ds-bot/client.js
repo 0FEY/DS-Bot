@@ -94660,6 +94660,297 @@ function registerPluginShortcuts(shortcuts, { onError, ...deps }) {
   };
 }
 
+// src/client/session-history.js
+var DEFAULT_MAX_HISTORY = 100;
+var DEFAULT_CROSS_CHANNEL_WINDOW_MS = 250;
+var DEFAULT_AUXCLICK_WINDOW_MS = 200;
+function sameNavigationTarget(a, b2) {
+  if (a === b2) return true;
+  if (!a || !b2 || a.kind !== b2.kind) return false;
+  if (a.kind === "inbox") return true;
+  return a.kind === "session" && a.id === b2.id && a.surface === b2.surface;
+}
+function canonicalNavigationTarget({
+  shownId = null,
+  roster = null,
+  ui = null,
+  surfaceMode = "bot",
+  isAgentSession: isAgentSession2 = null
+} = {}) {
+  if (!roster?.ready) return null;
+  const mode = surfaceMode === "agent" ? "agent" : "bot";
+  if (mode === "bot" && ui?.inbox === true) {
+    return { kind: "inbox", surface: "bot" };
+  }
+  if (typeof shownId !== "string" || shownId === "") return null;
+  const bot = roster.byId?.[shownId];
+  if (bot) return { kind: "session", id: bot.id, surface: "bot" };
+  const room2 = roster.roomsById?.[shownId];
+  if (room2) return { kind: "session", id: room2.id, surface: "bot" };
+  const agentOwned = roster.agentOf?.[shownId] !== void 0 || Boolean(isAgentSession2?.(shownId));
+  if (agentOwned) {
+    return { kind: "session", id: shownId, surface: mode };
+  }
+  return null;
+}
+function isNavigationTargetReachable(entry, {
+  roster = null,
+  isAgentSession: isAgentSession2 = null,
+  canOpenInbox = true
+} = {}) {
+  if (!entry || !roster?.ready) return false;
+  if (entry.kind === "inbox") return Boolean(canOpenInbox);
+  if (entry.kind !== "session" || typeof entry.id !== "string" || entry.id === "") return false;
+  if (entry.surface === "agent") {
+    return roster.agentOf?.[entry.id] !== void 0 || Boolean(isAgentSession2?.(entry.id));
+  }
+  return Boolean(
+    roster.byId?.[entry.id] || roster.roomsById?.[entry.id] || roster.agentOf?.[entry.id] !== void 0 || isAgentSession2?.(entry.id)
+  );
+}
+function isSessionNavigationBlocked({
+  ui = null,
+  doc = typeof document === "undefined" ? null : document,
+  isRecording = isShortcutRecording
+} = {}) {
+  if (isRecording?.() === true) return true;
+  if (ui && (ui.shortcuts || ui.palette || ui.groupSearch || ui.releaseNotes || ui.memory || ui.settings || ui.newChat || ui.exchange || ui.groupActivity || ui.voice || ui.signIn)) {
+    return true;
+  }
+  if (doc && typeof doc.querySelectorAll === "function") {
+    for (const modal of doc.querySelectorAll('[aria-modal="true"], [role="alertdialog"]')) {
+      if (typeof modal.closest === "function" && modal.closest("[data-leaving]")) continue;
+      if (modal.classList?.contains("bt-ib-page") || typeof modal.closest === "function" && modal.closest(".bt-ib-pane")) {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+function createSessionHistory({
+  maxEntries = DEFAULT_MAX_HISTORY
+} = {}) {
+  const limit = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEFAULT_MAX_HISTORY;
+  let entries2 = [];
+  let index = -1;
+  let observed = null;
+  let pending = null;
+  const cloneEntry = (entry) => entry.kind === "inbox" ? { kind: "inbox", surface: "bot" } : { kind: "session", id: entry.id, surface: entry.surface === "agent" ? "agent" : "bot" };
+  const compact2 = (isReachable, pinnedIndex) => {
+    const kept = [];
+    let nextIndex = -1;
+    for (let i = 0; i < entries2.length; i += 1) {
+      const item = entries2[i];
+      const keep = i === pinnedIndex || Boolean(isReachable(item));
+      if (!keep) continue;
+      const prev = kept.at(-1);
+      if (prev && sameNavigationTarget(prev, item)) {
+        if (i === pinnedIndex) nextIndex = kept.length - 1;
+        continue;
+      }
+      kept.push(item);
+      if (i === pinnedIndex) nextIndex = kept.length - 1;
+    }
+    entries2 = kept;
+    if (nextIndex >= 0) index = nextIndex;
+    else if (entries2.length === 0) index = -1;
+    else index = Math.min(Math.max(0, index), entries2.length - 1);
+  };
+  const record = (raw) => {
+    if (!raw || typeof raw !== "object") return false;
+    const entry = cloneEntry(raw);
+    observed = entry;
+    pending = null;
+    if (index >= 0 && sameNavigationTarget(entries2[index], entry)) return false;
+    if (index < entries2.length - 1) {
+      entries2 = entries2.slice(0, index + 1);
+    }
+    entries2.push(entry);
+    index = entries2.length - 1;
+    if (entries2.length > limit) {
+      const excess = entries2.length - limit;
+      entries2 = entries2.slice(excess);
+      index = Math.max(0, index - excess);
+    }
+    return true;
+  };
+  const sync2 = (raw) => {
+    if (!raw || typeof raw !== "object") return false;
+    const entry = cloneEntry(raw);
+    if (observed !== null && sameNavigationTarget(entry, observed)) return false;
+    observed = entry;
+    if (pending !== null) {
+      if (sameNavigationTarget(entry, pending.to)) {
+        pending = null;
+        return false;
+      }
+      if (pending.ignored.some((item) => sameNavigationTarget(entry, item))) {
+        return false;
+      }
+      pending = null;
+    }
+    return record(entry);
+  };
+  const findTargetIndex = (direction, isReachable) => {
+    const delta = direction === "back" ? -1 : direction === "forward" ? 1 : 0;
+    if (delta === 0 || index < 0 || entries2.length === 0) return -1;
+    const current2 = entries2[index];
+    for (let i = index + delta; i >= 0 && i < entries2.length; i += delta) {
+      const candidate = entries2[i];
+      if (!isReachable(candidate)) continue;
+      if (sameNavigationTarget(candidate, current2)) continue;
+      return i;
+    }
+    return -1;
+  };
+  const step = (direction, isReachable = () => true) => {
+    if (index < 0 || entries2.length === 0) return null;
+    const current2 = entries2[index];
+    const targetIdx = findTargetIndex(direction, isReachable);
+    if (targetIdx < 0) {
+      const currentReachable = Boolean(isReachable(current2));
+      compact2(isReachable, currentReachable ? index : -1);
+      return null;
+    }
+    const target = cloneEntry(entries2[targetIdx]);
+    compact2(isReachable, targetIdx);
+    if (observed !== null && sameNavigationTarget(observed, target)) {
+      pending = null;
+    } else {
+      const prevIgnored = pending !== null ? pending.ignored : [];
+      const ignored = prevIgnored.some((item) => sameNavigationTarget(item, current2)) ? prevIgnored : [...prevIgnored, current2];
+      pending = { ignored, to: target };
+    }
+    return target;
+  };
+  return {
+    record,
+    sync: sync2,
+    step,
+    canGo: (direction, isReachable = () => true) => findTargetIndex(direction, isReachable) >= 0,
+    clearPending: () => {
+      pending = null;
+    },
+    reset: () => {
+      entries2 = [];
+      index = -1;
+      observed = null;
+      pending = null;
+    },
+    snapshot: () => ({ entries: entries2.map(cloneEntry), index })
+  };
+}
+function mouseSideButtonDirection(event) {
+  if (!event || typeof event.button !== "number") return null;
+  if (event.button !== 3 && event.button !== 4) return null;
+  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return null;
+  if (typeof event.target?.closest === "function" && event.target.closest("webview")) return null;
+  return event.button === 3 ? "back" : "forward";
+}
+function createMouseNavDispatcher({
+  onNavigate,
+  isBlocked = () => false,
+  isActive = () => true,
+  now: now3 = () => Date.now(),
+  crossChannelWindowMs = DEFAULT_CROSS_CHANNEL_WINDOW_MS,
+  auxClickWindowMs = DEFAULT_AUXCLICK_WINDOW_MS
+} = {}) {
+  const pendingPairs = [];
+  let lastDomEvent = null;
+  const dispatch = (direction, source) => {
+    if (direction !== "back" && direction !== "forward") return false;
+    if (!isActive()) return false;
+    const t2 = now3();
+    while (pendingPairs.length > 0 && t2 - pendingPairs[0].at > crossChannelWindowMs) {
+      pendingPairs.shift();
+    }
+    const matchIdx = pendingPairs.findIndex((item) => item.direction === direction && item.source !== source);
+    if (matchIdx >= 0) {
+      pendingPairs.splice(matchIdx, 1);
+      return false;
+    }
+    pendingPairs.push({ direction, source, at: t2 });
+    if (pendingPairs.length > 8) pendingPairs.shift();
+    if (isBlocked()) return false;
+    onNavigate?.(direction);
+    return true;
+  };
+  const handleDomRelease = (event, kind) => {
+    if (!isActive()) return false;
+    const direction = mouseSideButtonDirection(event);
+    if (!direction) return false;
+    event.preventDefault?.();
+    const t2 = now3();
+    if (lastDomEvent !== null && lastDomEvent.direction === direction && lastDomEvent.kind !== kind && t2 - lastDomEvent.at <= auxClickWindowMs) {
+      lastDomEvent = null;
+      return true;
+    }
+    lastDomEvent = { direction, kind, at: t2 };
+    dispatch(direction, "dom");
+    return true;
+  };
+  return {
+    handleMouseDown(event) {
+      if (!isActive()) return false;
+      const direction = mouseSideButtonDirection(event);
+      if (!direction) return false;
+      if (lastDomEvent && lastDomEvent.direction === direction) lastDomEvent = null;
+      event.preventDefault?.();
+      return true;
+    },
+    handleMouseUp: (event) => handleDomRelease(event, "mouseup"),
+    handleAuxClick: (event) => handleDomRelease(event, "auxclick"),
+    handleAppCommand(direction) {
+      return dispatch(direction, "ipc");
+    }
+  };
+}
+function attachMouseNavigation({
+  target = typeof window === "undefined" ? null : window,
+  bridge: bridge3 = null,
+  onNavigate,
+  isBlocked,
+  isActive,
+  now: now3,
+  crossChannelWindowMs,
+  auxClickWindowMs
+} = {}) {
+  const dispatcher = createMouseNavDispatcher({
+    onNavigate,
+    isBlocked,
+    isActive,
+    now: now3,
+    crossChannelWindowMs,
+    auxClickWindowMs
+  });
+  const onMouseDown = (event) => {
+    dispatcher.handleMouseDown(event);
+  };
+  const onMouseUp = (event) => {
+    dispatcher.handleMouseUp(event);
+  };
+  const onAuxClick = (event) => {
+    dispatcher.handleAuxClick(event);
+  };
+  if (typeof target?.addEventListener === "function") {
+    target.addEventListener("mousedown", onMouseDown, true);
+    target.addEventListener("mouseup", onMouseUp, true);
+    target.addEventListener("auxclick", onAuxClick, true);
+  }
+  const offBridge = typeof bridge3?.onNavigateHistory === "function" ? bridge3.onNavigateHistory((direction) => {
+    dispatcher.handleAppCommand(direction);
+  }) : null;
+  return () => {
+    if (typeof target?.removeEventListener === "function") {
+      target.removeEventListener("mousedown", onMouseDown, true);
+      target.removeEventListener("mouseup", onMouseUp, true);
+      target.removeEventListener("auxclick", onAuxClick, true);
+    }
+    if (typeof offBridge === "function") offBridge();
+  };
+}
+
 // src/client/locales/all.js
 init_zh();
 init_zh_tw();
@@ -97279,6 +97570,53 @@ ${rules.join("\n")}` : rules.join("\n");
     unread: botCompletions,
     ui
   }), "ds-bot: sidebar completions");
+  ctx.effect(() => {
+    const history = createSessionHistory();
+    const syncHistory = () => {
+      if (surface.getSnapshot().mode !== "bot") return;
+      const entry = canonicalNavigationTarget({
+        shownId: mainView(),
+        roster: roster.getSnapshot(),
+        ui: ui.getSnapshot(),
+        surfaceMode: "bot",
+        isAgentSession: isAgentSessionId
+      });
+      if (entry) history.sync(entry);
+    };
+    const isReachable = (entry) => isNavigationTargetReachable(entry, {
+      roster: roster.getSnapshot(),
+      isAgentSession: isAgentSessionId,
+      canOpenInbox: typeof actions.openInbox === "function"
+    });
+    const offList = ctx.sessions.list.subscribe(syncHistory);
+    const offRoster = roster.subscribe(syncHistory);
+    const offUi = ui.subscribe(syncHistory);
+    const offSurface = surface.subscribe(syncHistory);
+    syncHistory();
+    const offMouse = attachMouseNavigation({
+      target: typeof window === "undefined" ? null : window,
+      isActive: () => surface.getSnapshot().mode === "bot",
+      isBlocked: () => isSessionNavigationBlocked({
+        ui: ui.getSnapshot(),
+        doc: typeof document === "undefined" ? null : document
+      }),
+      onNavigate: (direction) => {
+        syncHistory();
+        const target = history.step(direction, isReachable);
+        if (!target) return;
+        if (target.kind === "inbox") actions.openInbox?.();
+        else if (isAgentSessionId(target.id)) actions.openAgentSession(target.id);
+        else actions.openSession(target.id);
+      }
+    });
+    return () => {
+      offMouse();
+      offList();
+      offRoster();
+      offUi();
+      offSurface();
+    };
+  }, "ds-bot: mouse navigation history");
   ctx.effect(() => {
     const groups = surfaceGroups({ shell: installShell, conversation: installConversation }, {
       onError: (_group, error) => actions.reportError(new Error(t("Bot mode could not be set up here: {error}", { error: error?.message ?? String(error) })), "surface")

@@ -166,6 +166,7 @@ export class BotViews {
     })
     const entry = {
       tabId, botId, view, createdByBot, openerId, shown: false, visibleNow: false,
+      bounds: rectOf(null),
       favicon: dormant?.favicon ?? null,
       fallbackUrl: url || dormant?.url || 'about:blank',
       fallbackTitle: dormant?.title ?? '',
@@ -333,7 +334,11 @@ export class BotViews {
       entry = this.create(dormant.botId, { tabId, url, createdByBot: dormant.createdByBot })
     }
     // The renderer reports CSS pixels; native view bounds are window DIPs.
-    if (rect !== null) entry.view.setBounds(rectOf(rect, this.#window()?.webContents.getZoomFactor() ?? 1))
+    if (rect !== null) {
+      const bounds = rectOf(rect, this.#window()?.webContents.getZoomFactor() ?? 1)
+      entry.bounds = bounds
+      entry.view.setBounds(bounds)
+    }
     entry.shown = visible === true
     this.#applyVisibility(entry)
     if (visible === true) {
@@ -554,11 +559,53 @@ export class BotViews {
 
   hasFocusedView() {
     for (const entry of this.#views.values()) {
-      if (entry.visible && !entry.view.webContents.isDestroyed() && entry.view.webContents.isFocused?.()) {
+      if (entry.visibleNow && !entry.view.webContents.isDestroyed() && entry.view.webContents.isFocused?.()) {
         return true
       }
     }
     return false
+  }
+
+  hasVisibleViewAt(point) {
+    return this.#findVisibleViewAt(point) !== null
+  }
+
+  /**
+   * Routes a window-level back/forward command (Windows `app-command`) to the Bot browser
+   * view under `point` or currently focused so side buttons navigate that webpage instead
+   * of switching DS Bot conversations. Returns `true` when a Bot browser view owns the event.
+   */
+  navigateActiveView(direction, point = null) {
+    if (direction !== 'back' && direction !== 'forward') return false
+    const entry = this.#findVisibleViewAt(point) ?? this.#findFocusedView()
+    if (!entry) return false
+    const contents = entry.view.webContents
+    if (direction === 'back' && contents.canGoBack()) contents.goBack()
+    else if (direction === 'forward' && contents.canGoForward()) contents.goForward()
+    return true
+  }
+
+  #findFocusedView() {
+    for (const entry of this.#views.values()) {
+      if (entry.visibleNow && !entry.view.webContents.isDestroyed() && entry.view.webContents.isFocused?.()) {
+        return entry
+      }
+    }
+    return null
+  }
+
+  #findVisibleViewAt(point) {
+    if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) return null
+    for (const entry of this.#views.values()) {
+      if (!entry.visibleNow || entry.view.webContents.isDestroyed()) continue
+      // Bounds reflect the latest renderer `place()` report (in window DIPs).
+      const b = entry.bounds
+      if (!b) continue
+      if (point.x >= b.x && point.x < b.x + b.width && point.y >= b.y && point.y < b.y + b.height) {
+        return entry
+      }
+    }
+    return null
   }
 
   dispose() {

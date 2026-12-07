@@ -37,6 +37,7 @@ import { ShortcutsDialog, isMacPlatform, matchGlobalShortcut, resolveActiveModal
 import { closeActiveSurface, isSurfaceCloseKeyEvent, isSurfaceReloadKeyEvent, reloadActiveSurface } from './surface-shortcuts.js'
 import { SidebarFooterActions, SidebarMainPanel, SidebarSlotRows, useSidebarPanel } from './sidebar-slots.js'
 import { SHORTCUT_BY_ID, isCommandAvailable, isShortcutRecording, shortcutsStore, visibleClassicSessions, visibleSidebarTargets } from '../../../ds-bot/src/client/shortcuts-model.js'
+import { attachMouseNavigation, isSessionNavigationBlocked } from '../../../ds-bot/src/client/session-history.js'
 import { RIGHT_PANE_TAB_SLOT, ShellOverlayHost, slots, useSlotEntries } from './slots.js'
 export { ShellOverlayHost }
 import { createTeam } from './team.js'
@@ -927,6 +928,22 @@ export function App({ initialTeam } = {}) {
       if (typeof offReloadActive === 'function') offReloadActive()
     }
   }, [team, activeModalOf, capabilitiesOf, browserEnabled, hasSurfaceCap, hasInboxCap, inClassicMode])
+
+  useEffect(() => attachMouseNavigation({
+    target: typeof window === 'undefined' ? null : window,
+    bridge: globalThis.dsBotApp,
+    isBlocked: () => isSessionNavigationBlocked({
+      ui: team.snapshots?.ui?.(),
+      doc: typeof document === 'undefined' ? null : document,
+      isRecording: isShortcutRecording,
+    }),
+    onNavigate: (direction) => {
+      if (actions.navigateHistory?.(direction)) {
+        closeSidebarPanel()
+        closeDrawer()
+      }
+    },
+  }), [team, actions, closeSidebarPanel, closeDrawer])
   const prefs = hooks.useRoster(value => value.prefs)
   const bots = hooks.useRoster(value => value.bots)
   // The open chat's own background, over the team's.

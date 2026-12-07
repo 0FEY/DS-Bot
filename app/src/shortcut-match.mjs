@@ -60,3 +60,14 @@ export function matchBrowserViewSurfaceAction(input, platform = process.platform
   if (matchesSurfaceLetter(input, 'r', 'KeyR')) return 'reload-active'
   return null
 }
+
+/**
+ * Maps Electron BrowserWindow `app-command` names (Windows/Linux mouse side buttons and
+ * browser navigation keys) to session-history directions.
+ * @returns {'back' | 'forward' | null}
+ */
+export function appCommandHistoryDirection(command) {
+  if (command === 'browser-backward') return 'back'
+  if (command === 'browser-forward') return 'forward'
+  return null
+}

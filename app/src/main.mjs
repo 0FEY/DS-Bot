@@ -41,7 +41,7 @@ import { deferMaximizeOnShow, isAllowedWindowTitle, readWindowBounds, resolveRes
 import { pickPreferredLanguageTag } from './locale-match.mjs'
 import { subframeNavigationAllowed } from './frame-navigation.mjs'
 import { zoomKey, zoomLevel } from './zoom-keys.mjs'
-import { matchBrowserViewSurfaceAction, matchForwardedShortcut } from './shortcut-match.mjs'
+import { appCommandHistoryDirection, matchBrowserViewSurfaceAction, matchForwardedShortcut } from './shortcut-match.mjs'
 import { clearDetectedAppsCache, detectInstalledAppsCached, openInExternalApp, OpenInAppStore, withinRoot } from './open-in-app.mjs'
 
 const { rm } = disk.promises
@@ -72,6 +72,7 @@ const IPC = {
   notify: 'ds-bot:notify', notifyStatus: 'ds-bot:notify-status', badge: 'ds-bot:badge',
   trayBots: 'ds-bot:tray-bots', openSession: 'ds-bot:open-session', openSettings: 'ds-bot:open-settings',
   syncShortcuts: 'ds-bot:sync-shortcuts', shortcut: 'ds-bot:shortcut',
+  navigateHistory: 'ds-bot:navigate-history',
   closeActive: 'ds-bot:close-active', closeActiveReply: 'ds-bot:close-active-reply',
   reloadActive: 'ds-bot:reload-active', reloadActiveReply: 'ds-bot:reload-active-reply',
   openInAppList: 'ds-bot:open-in-app-list', openInAppOpen: 'ds-bot:open-in-app-open',
@@ -2407,6 +2408,27 @@ function createWindow() {
       if (input.type === 'keyDown' && (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i'))) contents.toggleDevTools()
     })
   }
+  // On Windows, mouse side buttons and hardware Back/Forward keys emit `app-command`
+  // (macOS/Linux and Web handle mouse buttons 3/4 via renderer DOM listeners).
+  // Route hits inside a visible/focused Bot browser view to that webpage; otherwise
+  // forward to the team window unless a native card or picker is up.
+  win.on('app-command', (event, command) => {
+    const direction = appCommandHistoryDirection(command)
+    if (direction === null) return
+    if (mainWindow !== win || !mainReady || win.isDestroyed() || contents.isDestroyed()) return
+    event.preventDefault?.()
+    if (cards.size > 0 || pickerCount > 0) return
+    let localPoint = null
+    if (typeof screen?.getCursorScreenPoint === 'function' && typeof win.getContentBounds === 'function') {
+      try {
+        const cursor = screen.getCursorScreenPoint()
+        const bounds = win.getContentBounds()
+        if (cursor && bounds) localPoint = { x: cursor.x - bounds.x, y: cursor.y - bounds.y }
+      } catch { /* display metrics unavailable */ }
+    }
+    if (botViews?.navigateActiveView?.(direction, localPoint) === true) return
+    sendToMainFrame(contents, IPC.navigateHistory, direction)
+  })
   // Hidden or minimized windows pause Bot browser views so off-screen pages stay silent and idle.
   win.on('hide', () => { clearPendingMenuActions(win); botViews?.setWindowHidden(true) })
   win.on('minimize', () => { botViews?.setWindowHidden(true) })

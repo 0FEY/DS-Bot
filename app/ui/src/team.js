@@ -12,6 +12,11 @@ import { frameLayout } from '../../../ds-bot/src/client/frame-layout.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { messageJumpTarget } from '../../../ds-bot/src/client/message-jump.js'
 import { requestPreparation } from '../../../ds-bot/src/client/speech.js'
+import {
+  canonicalNavigationTarget,
+  createSessionHistory,
+  isNavigationTargetReachable,
+} from '../../../ds-bot/src/client/session-history.js'
 import { writeMode } from '../../../ds-bot/src/client/surface.js'
 import {
   createBrowserController,
@@ -93,6 +98,8 @@ export function createTeam() {
   // Remember positions in both modes so switching Bot <-> Classic preserves each side.
   let lastTeamSession = null
   let lastAgentSession = null
+  const sessionHistory = createSessionHistory()
+  let applyingHistory = 0
   // Session storage survives a reload of this window, including after renderer loss.
   let restoreSession = null
   try { restoreSession = globalThis.sessionStorage?.getItem(SHOWN_SESSION_KEY) ?? null } catch { /* storage unavailable */ }
@@ -1344,12 +1351,119 @@ export function createTeam() {
     noteSent: (sessionId, meta) => sessionStore.noteSent(sessionId, meta),
     noteReplyArrival: (sessionId, delta) => sessionStore.noteReplyArrival(sessionId, delta),
     reconnectFeed: () => { restartFeed() },
+    navigateHistory: (direction) => {
+      syncHistory()
+      const target = sessionHistory.step(direction, isHistoryEntryReachable)
+      if (!target) return false
+      applyHistoryEntry(target)
+      return true
+    },
+    canGoBack: () => sessionHistory.canGo('back', isHistoryEntryReachable),
+    canGoForward: () => sessionHistory.canGo('forward', isHistoryEntryReachable),
+  }
+
+  const syncHistory = () => {
+    if (applyingHistory > 0) return
+    const entry = canonicalNavigationTarget({
+      shownId: shown.getSnapshot(),
+      roster: roster.getSnapshot(),
+      ui: ui.getSnapshot(),
+      surfaceMode: surface.getSnapshot().mode,
+      isAgentSession: isAgentSessionId,
+    })
+    if (entry) sessionHistory.sync(entry)
+  }
+
+  const isHistoryEntryReachable = entry => isNavigationTargetReachable(entry, {
+    roster: roster.getSnapshot(),
+    isAgentSession: isAgentSessionId,
+    canOpenInbox: typeof actions.openInbox === 'function',
+  })
+
+  const resetModeChrome = () => {
+    ui.set(state => ({
+      ...state,
+      details: null,
+      view: 'details',
+      renaming: false,
+      tab: null,
+      side: null,
+      task: null,
+      panelYield: false,
+      rightPanel: null,
+      newChat: null,
+      inbox: false,
+      exchange: null,
+      menu: null,
+      palette: null,
+      groupSearch: null,
+      groupActivity: null,
+      settings: null,
+      releaseNotes: null,
+      shortcuts: false,
+    }))
+  }
+
+  const applyHistoryEntry = (entry) => {
+    applyingHistory += 1
+    try {
+      const snap = roster.getSnapshot()
+      const prevMode = surface.getSnapshot().mode
+      const prevShown = shown.getSnapshot()
+      if (entry.kind === 'inbox') {
+        if (prevMode !== 'bot') {
+          if (prevShown && isAgentSessionId(prevShown)) lastAgentSession = prevShown
+          resetModeChrome()
+          writeMode('bot')
+          surface.set({ mode: 'bot' })
+          const fallbackTeam = lastTeamSession && (snap.byId?.[lastTeamSession] || snap.roomsById?.[lastTeamSession])
+            ? lastTeamSession
+            : (snap.mainBotId ?? snap.bots?.[0]?.id)
+          if (fallbackTeam) show(partFor(fallbackTeam))
+        }
+        actions.openInbox?.()
+        return
+      }
+      if (entry.surface === 'agent') {
+        if (prevMode !== 'agent') {
+          if (prevShown && !isAgentSessionId(prevShown)) lastTeamSession = prevShown
+          resetModeChrome()
+          writeMode('agent')
+          surface.set({ mode: 'agent' })
+        }
+        actions.openAgentSession(entry.id)
+        return
+      }
+      if (snap.byId?.[entry.id] || snap.roomsById?.[entry.id]) {
+        if (prevMode !== 'bot') {
+          if (prevShown && isAgentSessionId(prevShown)) lastAgentSession = prevShown
+          resetModeChrome()
+        }
+        actions.openSession(entry.id)
+        return
+      }
+      if (!isAgentSessionId(entry.id)) return
+      if (prevMode !== 'bot') {
+        if (prevShown && isAgentSessionId(prevShown)) lastAgentSession = prevShown
+        resetModeChrome()
+        writeMode('bot')
+        surface.set({ mode: 'bot' })
+      }
+      actions.openAgentSession(entry.id)
+    } finally {
+      applyingHistory -= 1
+      syncHistory()
+    }
   }
 
   // Running and the tool at work come with the team's state; the plugin reads them from
   // DSH's Session status and its own tool cells.
   roster.subscribe(followWork)
   work.subscribe(followWork)
+  shown.subscribe(syncHistory)
+  ui.subscribe(syncHistory)
+  surface.subscribe(syncHistory)
+  roster.subscribe(syncHistory)
   const isCovered = snap => snap.inbox === true || Boolean(snap.newChat) || snap.chatCovered === true
   let wasCovered = isCovered(ui.getSnapshot())
   ui.subscribe(() => {
@@ -1563,6 +1677,7 @@ export function createTeam() {
     status: () => status.getSnapshot(),
     connection: () => connection.getSnapshot(),
     browserTabs: () => browserTabs.getSnapshot(),
+    history: () => sessionHistory.snapshot(),
   }
   return { actions, hooks, snapshots, sessionHook, chat, start }
 }
