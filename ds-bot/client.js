@@ -1952,8 +1952,11 @@ var init_zh = __esm({
       "Started a clean part for {names}": "已为 {names} 开启干净新段",
       "Started a clean part for {switched}; skipped busy: {busy}": "已为 {switched} 开启干净新段；以下成员忙碌中已跳过：{busy}",
       "Started a clean part for {switched}; could not switch: {failed}": "已为 {switched} 开启干净新段；以下成员未能换段：{failed}",
+      "Started a clean part for {switched}; skipped busy: {busy}; could not switch: {failed}": "已为 {switched} 开启干净新段；忙碌中已跳过：{busy}；未能换段：{failed}",
       "{clean} already in a clean part; skipped busy: {busy}": "{clean} 已处于干净新段；以下成员忙碌中已跳过：{busy}",
       "{clean} already in a clean part; could not switch: {failed}": "{clean} 已处于干净新段；以下成员未能换段：{failed}",
+      "{clean} already in a clean part; skipped busy: {busy}; could not switch: {failed}": "{clean} 已处于干净新段；忙碌中已跳过：{busy}；未能换段：{failed}",
+      "Wait for busy Bots: {busy}; could not switch: {failed}": "以下 Bot 仍在忙碌中：{busy}；以下未能换段：{failed}",
       "Could not start a new part for {names}": "暂时无法为 {names} 开启新段",
       "{name} is already in a clean part": "{name} 已处于干净新段",
       "{names} are already in a clean part": "{names} 均已处于干净新段",
@@ -5791,8 +5794,11 @@ var init_ja = __esm({
       "Started a clean part for {names}": "{names} の新しいパートを開始しました",
       "Started a clean part for {switched}; skipped busy: {busy}": "{switched} の新しいパートを開始しました（応答中のためスキップ: {busy}）",
       "Started a clean part for {switched}; could not switch: {failed}": "{switched} の新しいパートを開始しました（切り替え失敗: {failed}）",
+      "Started a clean part for {switched}; skipped busy: {busy}; could not switch: {failed}": "{switched} の新しいパートを開始しました（応答中のためスキップ: {busy}、切り替え失敗: {failed}）",
       "{clean} already in a clean part; skipped busy: {busy}": "{clean} はすでに新しいパートです（応答中のためスキップ: {busy}）",
       "{clean} already in a clean part; could not switch: {failed}": "{clean} はすでに新しいパートです（切り替え失敗: {failed}）",
+      "{clean} already in a clean part; skipped busy: {busy}; could not switch: {failed}": "{clean} はすでに新しいパートです（応答中のためスキップ: {busy}、切り替え失敗: {failed}）",
+      "Wait for busy Bots: {busy}; could not switch: {failed}": "応答中の Bot の完了をお待ちください: {busy}（切り替え失敗: {failed}）",
       "Could not start a new part for {names}": "{names} の新しいパートを開始できませんでした",
       "{name} is already in a clean part": "{name} はすでに新しいパートです",
       "{names} are already in a clean part": "{names} はすでに新しいパートです",
@@ -10210,8 +10216,11 @@ var init_ko = __esm({
       "Started a clean part for {names}": "{names}의 새 파트를 시작했습니다",
       "Started a clean part for {switched}; skipped busy: {busy}": "{switched}의 새 파트를 시작했습니다. 작업 중이라 건너뜀: {busy}",
       "Started a clean part for {switched}; could not switch: {failed}": "{switched}의 새 파트를 시작했습니다. 전환 실패: {failed}",
+      "Started a clean part for {switched}; skipped busy: {busy}; could not switch: {failed}": "{switched}의 새 파트를 시작했습니다. 작업 중이라 건너뜀: {busy}. 전환 실패: {failed}",
       "{clean} already in a clean part; skipped busy: {busy}": "{clean}은(는) 이미 새 파트 상태입니다. 작업 중이라 건너뜀: {busy}",
       "{clean} already in a clean part; could not switch: {failed}": "{clean}은(는) 이미 새 파트 상태입니다. 전환 실패: {failed}",
+      "{clean} already in a clean part; skipped busy: {busy}; could not switch: {failed}": "{clean}은(는) 이미 새 파트 상태입니다. 작업 중이라 건너뜀: {busy}. 전환 실패: {failed}",
+      "Wait for busy Bots: {busy}; could not switch: {failed}": "작업 중인 Bot을 기다려 주세요: {busy}. 전환 실패: {failed}",
       "Could not start a new part for {names}": "{names}의 새 파트를 시작하지 못했습니다",
       "{name} is already in a clean part": "{name}은(는) 이미 새 파트 상태입니다",
       "{names} are already in a clean part": "{names}은(는) 이미 새 파트 상태입니다",
@@ -14635,8 +14644,11 @@ var init_es = __esm({
       "Started a clean part for {names}": "Se inició una parte nueva para {names}",
       "Started a clean part for {switched}; skipped busy: {busy}": "Se inició una parte nueva para {switched}; omitidos por estar ocupados: {busy}",
       "Started a clean part for {switched}; could not switch: {failed}": "Se inició una parte nueva para {switched}; no se pudo cambiar: {failed}",
+      "Started a clean part for {switched}; skipped busy: {busy}; could not switch: {failed}": "Se inició una parte nueva para {switched}; omitidos por estar ocupados: {busy}; no se pudo cambiar: {failed}",
       "{clean} already in a clean part; skipped busy: {busy}": "{clean} ya está en una parte nueva; omitidos por estar ocupados: {busy}",
       "{clean} already in a clean part; could not switch: {failed}": "{clean} ya está en una parte nueva; no se pudo cambiar: {failed}",
+      "{clean} already in a clean part; skipped busy: {busy}; could not switch: {failed}": "{clean} ya está en una parte nueva; omitidos por estar ocupados: {busy}; no se pudo cambiar: {failed}",
+      "Wait for busy Bots: {busy}; could not switch: {failed}": "Espera a los Bots ocupados: {busy}; no se pudo cambiar: {failed}",
       "Could not start a new part for {names}": "No se pudo iniciar una parte nueva para {names}",
       "{name} is already in a clean part": "{name} ya está en una parte nueva",
       "{names} are already in a clean part": "{names} ya están en una parte nueva",
@@ -19021,8 +19033,11 @@ var init_fr = __esm({
       "Started a clean part for {names}": "Nouvelle partie vierge démarrée pour {names}",
       "Started a clean part for {switched}; skipped busy: {busy}": "Nouvelle partie démarrée pour {switched} ; ignorés car occupés : {busy}",
       "Started a clean part for {switched}; could not switch: {failed}": "Nouvelle partie démarrée pour {switched} ; impossible de basculer : {failed}",
+      "Started a clean part for {switched}; skipped busy: {busy}; could not switch: {failed}": "Nouvelle partie démarrée pour {switched} ; ignorés car occupés : {busy} ; impossible de basculer : {failed}",
       "{clean} already in a clean part; skipped busy: {busy}": "{clean} est déjà dans une partie vierge ; ignorés car occupés : {busy}",
       "{clean} already in a clean part; could not switch: {failed}": "{clean} est déjà dans une partie vierge ; impossible de basculer : {failed}",
+      "{clean} already in a clean part; skipped busy: {busy}; could not switch: {failed}": "{clean} est déjà dans une partie vierge ; ignorés car occupés : {busy} ; impossible de basculer : {failed}",
+      "Wait for busy Bots: {busy}; could not switch: {failed}": "Attendez la fin des Bots occupés : {busy} ; impossible de basculer : {failed}",
       "Could not start a new part for {names}": "Impossible de démarrer une nouvelle partie pour {names}",
       "{name} is already in a clean part": "{name} est déjà dans une partie vierge",
       "{names} are already in a clean part": "{names} sont déjà dans une partie vierge",
@@ -23440,8 +23455,11 @@ var init_de = __esm({
       "Started a clean part for {names}": "Neuen leeren Abschnitt gestartet für {names}",
       "Started a clean part for {switched}; skipped busy: {busy}": "Neuen leeren Abschnitt gestartet für {switched}; übersprungen (beschäftigt): {busy}",
       "Started a clean part for {switched}; could not switch: {failed}": "Neuen leeren Abschnitt gestartet für {switched}; Wechsel fehlgeschlagen: {failed}",
+      "Started a clean part for {switched}; skipped busy: {busy}; could not switch: {failed}": "Neuen leeren Abschnitt gestartet für {switched}; übersprungen (beschäftigt): {busy}; Wechsel fehlgeschlagen: {failed}",
       "{clean} already in a clean part; skipped busy: {busy}": "{clean} ist bereits in einem leeren Abschnitt; übersprungen (beschäftigt): {busy}",
       "{clean} already in a clean part; could not switch: {failed}": "{clean} ist bereits in einem leeren Abschnitt; Wechsel fehlgeschlagen: {failed}",
+      "{clean} already in a clean part; skipped busy: {busy}; could not switch: {failed}": "{clean} ist bereits in einem leeren Abschnitt; übersprungen (beschäftigt): {busy}; Wechsel fehlgeschlagen: {failed}",
+      "Wait for busy Bots: {busy}; could not switch: {failed}": "Auf beschäftigte Bots warten: {busy}; Wechsel fehlgeschlagen: {failed}",
       "Could not start a new part for {names}": "Konnte keinen neuen Abschnitt starten für {names}",
       "{name} is already in a clean part": "{name} ist bereits in einem leeren Abschnitt",
       "{names} are already in a clean part": "{names} sind bereits in einem leeren Abschnitt",
@@ -87286,8 +87304,9 @@ function mentionRows(roster, sessionId, query = "") {
   const needle = query.trim().toLowerCase();
   const rows2 = bots.filter((bot) => bot.name.toLowerCase().includes(needle)).map((bot) => ({ bot, text: `@${bot.name} ` }));
   const everyone = t("Everyone");
+  const everyoneText = ROOM_ALL.includes(everyone.toLowerCase()) ? `@${everyone} ` : "@everyone ";
   if (here.room && bots.length > 1 && [everyone, ...ROOM_ALL].some((word) => word.toLowerCase().startsWith(needle))) {
-    rows2.push({ room: here.room, text: `@${everyone} ` });
+    rows2.push({ room: here.room, text: everyoneText });
   }
   return rows2;
 }
@@ -94868,23 +94887,35 @@ function stripSpans(text, spans) {
 function parseGroupNewPartArgs(args, room2, roster) {
   const trimmed2 = String(args ?? "").trim();
   if (trimmed2 === "") return { ok: true, botIds: void 0, all: true };
-  const members = (room2?.members ?? []).map((id) => roster?.byId?.[id]).filter(Boolean);
-  const spans = mentionSpans(trimmed2, members);
+  const memberIds = new Set(room2?.members ?? []);
+  const allBots = [];
+  const seenBot = /* @__PURE__ */ new Set();
+  for (const bot of [...roster?.bots ?? [], ...(room2?.members ?? []).map((id) => roster?.byId?.[id])]) {
+    if (!bot || seenBot.has(bot.id)) continue;
+    seenBot.add(bot.id);
+    allBots.push(bot);
+  }
+  const spans = mentionSpans(trimmed2, allBots);
   const remainder = stripSpans(trimmed2, spans);
   const leftover = remainder.replace(/[\s,，、;；]+/g, " ").trim();
-  if (leftover !== "") {
-    const externalSpans = mentionSpans(leftover, roster?.bots ?? []);
-    const afterExternal = stripSpans(leftover, externalSpans).replace(/[\s,，、;；]+/g, " ").trim();
-    const extraTokens = afterExternal === "" ? [] : afterExternal.split(/\s+/).filter(Boolean);
-    if (extraTokens.every((token) => token.startsWith("@") && token.length > 1)) {
-      const unknown = [
-        ...externalSpans.map((span) => span.bot?.name).filter(Boolean),
-        ...extraTokens.map((token) => token.slice(1))
-      ];
-      if (unknown.length > 0) return { ok: false, error: "unknown-member", unknown };
-    }
-    return { ok: false, error: "invalid-args" };
+  const unknown = [];
+  const seenUnknown = /* @__PURE__ */ new Set();
+  const addUnknown = (name) => {
+    if (!name || seenUnknown.has(name)) return;
+    seenUnknown.add(name);
+    unknown.push(name);
+  };
+  for (const span of spans) {
+    if (span.bot && !memberIds.has(span.bot.id)) addUnknown(span.bot.name);
   }
+  if (leftover !== "") {
+    const extraTokens = leftover.split(/\s+/).filter(Boolean);
+    if (!extraTokens.every((token) => token.startsWith("@") && token.length > 1)) {
+      return { ok: false, error: "invalid-args" };
+    }
+    for (const token of extraTokens) addUnknown(token.slice(1));
+  }
+  if (unknown.length > 0) return { ok: false, error: "unknown-member", unknown };
   if (spans.length === 0) return { ok: false, error: "invalid-args" };
   if (spans.some((span) => span.all === true)) return { ok: true, botIds: void 0, all: true };
   const botIds = [];
@@ -94910,6 +94941,16 @@ function formatGroupNewPartOutcome(result) {
     };
   }
   if (switched.length > 0 && skipped.length > 0) {
+    if (busySkipped.length > 0 && failedSkipped.length > 0) {
+      return {
+        tone: "warn",
+        text: t("Started a clean part for {switched}; skipped busy: {busy}; could not switch: {failed}", {
+          switched: joinNames2(switched),
+          busy: joinNames2(busySkipped),
+          failed: joinNames2(failedSkipped)
+        })
+      };
+    }
     if (busySkipped.length === 0) {
       return {
         tone: "warn",
@@ -94928,6 +94969,16 @@ function formatGroupNewPartOutcome(result) {
     };
   }
   if (alreadyClean.length > 0 && skipped.length > 0) {
+    if (busySkipped.length > 0 && failedSkipped.length > 0) {
+      return {
+        tone: "warn",
+        text: t("{clean} already in a clean part; skipped busy: {busy}; could not switch: {failed}", {
+          clean: joinNames2(alreadyClean),
+          busy: joinNames2(busySkipped),
+          failed: joinNames2(failedSkipped)
+        })
+      };
+    }
     if (busySkipped.length === 0) {
       return {
         tone: "warn",
@@ -94957,7 +95008,16 @@ function formatGroupNewPartOutcome(result) {
       text: t("{names} are already in a clean part", { names: joinNames2(alreadyClean) })
     };
   }
-  if (failedSkipped.length > 0 && busySkipped.length === 0) {
+  if (busySkipped.length > 0 && failedSkipped.length > 0) {
+    return {
+      tone: "error",
+      text: t("Wait for busy Bots: {busy}; could not switch: {failed}", {
+        busy: joinNames2(busySkipped),
+        failed: joinNames2(failedSkipped)
+      })
+    };
+  }
+  if (failedSkipped.length > 0) {
     return {
       tone: "error",
       text: t("Could not start a new part for {names}", { names: joinNames2(failedSkipped) })
@@ -94985,7 +95045,9 @@ async function runGroupNewPart({ room: room2, actions, botIds }) {
   const result = await actions.groupNewPart(room2.id, botIds === void 0 ? void 0 : { botIds });
   const outcome = formatGroupNewPartOutcome(result);
   if (outcome.tone === "error") {
-    throw Object.assign(new Error(outcome.text), { code: "bot/busy", result });
+    const skipped = Array.isArray(result?.skipped) ? result.skipped : [];
+    const hasBusy = skipped.some((entry) => entry?.reason !== "failed");
+    throw Object.assign(new Error(outcome.text), { code: hasBusy ? "bot/busy" : "bot/unavailable", result });
   }
   actions.notice?.(outcome.text, { tone: outcome.tone });
   return { result, outcome };
@@ -95062,14 +95124,39 @@ function resolveNewPartCommand(roster, sessionId, parsed, envelope2 = {}) {
   }
   return { kind: "group", room: room2, sessionId, botIds: parsedArgs.botIds };
 }
-async function matchNewPartEnter(roster, sessionId, line, envelope2, signal, { argsOrAliasOnly = false } = {}) {
+function newPartQueryMatches(query) {
+  const needle = String(query ?? "").trim().toLowerCase();
+  if (needle === "") return true;
+  if ("new-part".includes(needle)) return true;
+  if (t("Start a new part").toLowerCase().includes(needle)) return true;
+  return NEW_PART_ALIASES.some((alias) => alias.toLowerCase().includes(needle));
+}
+function matchNewPartSpace(roster, sessionId, token) {
+  const parsed = parseNewPartLine(token);
+  if (!parsed || !parsed.bare) return void 0;
+  const snap = readRoster2(roster);
+  if (!snap?.ready) return void 0;
+  const surface = newPartSurface(snap, sessionId);
+  if (surface !== "bot" && surface !== "group") return void 0;
+  const entry = surface === "group" ? snap.roomsById?.[sessionId] : snap.byId?.[sessionId];
+  if (!entry || currentPart(entry) !== sessionId) return void 0;
+  return { claim: true, surface, token: `${parsed.token} ` };
+}
+async function matchNewPartClaim(roster, sessionId, token, signal) {
+  const parsed = parseNewPartLine(token);
+  if (!parsed || !parsed.bare) return void 0;
+  const snap = readRoster2(roster)?.ready ? readRoster2(roster) : await whenRosterReady2(roster, signal);
+  const surface = newPartSurface(snap, sessionId);
+  if (surface !== "bot" && surface !== "group") return void 0;
+  const entry = surface === "group" ? snap.roomsById?.[sessionId] : snap.byId?.[sessionId];
+  if (!entry || currentPart(entry) !== sessionId) return void 0;
+  return { surface, token: `${parsed.token} ` };
+}
+async function matchNewPartEnter(roster, sessionId, line, envelope2, signal) {
   const parsed = parseNewPartLine(line);
   if (!parsed) return void 0;
   const attachments = envelope2?.attachments ?? 0;
   const quotes = envelope2?.quotes ?? 0;
-  if (argsOrAliasOnly && parsed.bare && !parsed.isAlias && attachments === 0 && quotes === 0) {
-    return void 0;
-  }
   const snap = readRoster2(roster)?.ready ? readRoster2(roster) : await whenRosterReady2(roster, signal);
   const resolved = resolveNewPartCommand(snap, sessionId, parsed, { attachments, quotes });
   if (resolved === void 0) return void 0;
@@ -95125,7 +95212,8 @@ function commandEntries({ roster, actions }) {
         kind: "action",
         run(session) {
           const target = entry(session?.sessionId);
-          if (target !== void 0) actions.openSettings("schedules", `${isRoom(session.sessionId) ? "room" : "bot"}:${target.id}`);
+          if (target !== void 0) return actions.openSettings("schedules", `${isRoom(session.sessionId) ? "room" : "bot"}:${target.id}`);
+          return void 0;
         }
       }
     }, {
@@ -95157,7 +95245,8 @@ function commandEntries({ roster, actions }) {
         kind: "action",
         run(session) {
           const room2 = roster.getSnapshot().roomsById?.[session?.sessionId];
-          if (room2 !== void 0) actions.composeGoal(room2.id);
+          if (room2 !== void 0) return actions.composeGoal(room2.id);
+          return void 0;
         }
       }
     }]
@@ -95192,7 +95281,7 @@ function installCommandActions(ctx, { roster, actions }) {
         };
       };
       const disposers = [
-        ...entries2.contributions.map((contribution) => scope.commandUi.register(wrap2(contribution))),
+        ...entries2.contributions.filter((contribution) => contribution.name !== NEW_PART).map((contribution) => scope.commandUi.register(wrap2(contribution))),
         ...entries2.decorations.map((decoration) => scope.commandUi.decorate(wrap2(decoration)))
       ];
       return () => {
@@ -95207,32 +95296,74 @@ function installCommandActions(ctx, { roster, actions }) {
   });
 }
 function newPartSource({ roster, actions }) {
-  const claimFor = (sessionId, line) => ({
-    name: NEW_PART,
-    token: `/${NEW_PART} `,
-    submit: (args, actx, attachments) => {
-      void actx;
-      return submitNewPart({
-        roster: roster.getSnapshot(),
-        sessionId,
-        ...line !== void 0 ? { line } : { args },
-        attachments,
-        actions
-      });
+  const canStartNewPart = (snap, sessionId) => {
+    const room2 = snap?.roomsById?.[sessionId];
+    if (room2 !== void 0) {
+      return typeof actions?.groupNewPart === "function" && currentPart(room2) === sessionId;
     }
-  });
+    if (typeof actions?.newPart !== "function") return false;
+    const bot = snap?.byId?.[sessionId];
+    return bot !== void 0 && currentPart(bot) === sessionId;
+  };
+  const hasActionFor = (kind) => kind === "group" ? typeof actions?.groupNewPart === "function" : typeof actions?.newPart === "function";
+  const claimFor = (sessionId, { token = `/${NEW_PART} `, line } = {}) => {
+    const isGroup2 = roster.getSnapshot()?.roomsById?.[sessionId] !== void 0;
+    return {
+      name: NEW_PART,
+      token,
+      ...isGroup2 ? { hint: "@Bot" } : {},
+      submit: (args, actx, attachments) => {
+        void actx;
+        return submitNewPart({
+          roster: roster.getSnapshot(),
+          sessionId,
+          ...line !== void 0 ? { line } : { args },
+          attachments,
+          actions
+        });
+      }
+    };
+  };
   return {
     trigger: "/",
     name: NEW_PART_SOURCE,
     order: -45,
     showGroupTitle: false,
-    async candidates() {
-      return [];
+    async candidates(session, req) {
+      if (req?.position === "inline") return [];
+      const snap = roster.getSnapshot();
+      if (!canStartNewPart(snap, session.sessionId)) return [];
+      if (!newPartQueryMatches(req?.query)) return [];
+      const isGroup2 = snap.roomsById?.[session.sessionId] !== void 0;
+      return [{
+        name: NEW_PART,
+        label: t("Start a new part"),
+        description: isGroup2 ? t("Start a clean part for idle Bots here, or add @Bot") : t("Start a clean conversation part; earlier messages stay searchable"),
+        icon: RefreshIcon,
+        ...isGroup2 ? { hint: "@Bot" } : {},
+        value: NEW_PART
+      }];
+    },
+    onPick(pick2) {
+      if (pick2?.action === "drill") return void 0;
+      if (!canStartNewPart(roster.getSnapshot(), pick2.session.sessionId)) return void 0;
+      return { claim: claimFor(pick2.session.sessionId) };
+    },
+    matchSpace(session, token) {
+      const outcome = matchNewPartSpace(roster.getSnapshot(), session.sessionId, token);
+      if (outcome === void 0 || !hasActionFor(outcome.surface)) return void 0;
+      return { claim: claimFor(session.sessionId, { token: outcome.token }) };
+    },
+    matchClaim(session, token, signal) {
+      return matchNewPartClaim(roster, session.sessionId, token, signal).then((outcome) => {
+        if (outcome === void 0 || !hasActionFor(outcome.surface)) return void 0;
+        return claimFor(session.sessionId, { token: outcome.token });
+      });
     },
     matchEnter(session, line, signal, envelope2) {
-      return matchNewPartEnter(roster, session.sessionId, line, envelope2, signal, { argsOrAliasOnly: true }).then((outcome) => {
-        if (outcome === void 0) return void 0;
-        return { claim: claimFor(session.sessionId, line) };
+      return matchNewPartEnter(roster, session.sessionId, line, envelope2, signal).then((outcome) => {
+        if (outcome === void 0 || !hasActionFor(outcome.resolved?.kind)) return void 0;
+        return { claim: claimFor(session.sessionId, { line }) };
       });
     }
   };

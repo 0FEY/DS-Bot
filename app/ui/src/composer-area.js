@@ -1773,8 +1773,67 @@ export const Composer = memo(function Composer({
     else if (triggerKey) setDismissedKey(triggerKey)
   }
 
+  // Unified `/new-part` execution shared by both `/` menu selection and `submit()` so menu picks
+  // preserve trailing `@Bot` args, refuse attachments/quotes, and keep the draft when Bots are busy.
+  const executeNewPart = async (effectiveLine) => {
+    const rawLine = String(effectiveLine ?? '').trim()
+    if (isAgentChat || parseNewPartLine(rawLine) === null) return false
+    const stagedQuotes = (quotesRef.current ?? []).slice()
+    const items = attachmentsRef.current.slice()
+    if (disabled) return true
+    if (submittingNewPartRef.current) return true
+    submittingNewPartRef.current = true
+    setError(null)
+    const originChatId = chatId
+    const originChatKey = chatKey
+    const originSessionId = sessionId
+    const submitEditSeq = draftEditSeqRef.current
+    const startDraftRev = originChatId ? (draftRevision(originChatId) ?? 0) : null
+    try {
+      const claim = await matchNewPartEnter(rosterRef.current, originSessionId, rawLine, {
+        attachments: items.length,
+        quotes: stagedQuotes.length,
+      })
+      if (claim === undefined) return false
+      await submitNewPart({
+        roster: rosterRef.current,
+        sessionId: originSessionId,
+        line: rawLine,
+        attachments: items,
+        quotes: stagedQuotes.length,
+        actions,
+      })
+      const untouchedLive = mountedRef.current
+        && chatKeyRef.current === originChatKey
+        && draftEditSeqRef.current === submitEditSeq
+      if (untouchedLive) {
+        textRef.current = ''
+        setText('')
+        setCaret(0)
+        if (originChatId) writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] })
+      } else if (originChatId && (draftRevision(originChatId) ?? 0) === startDraftRev) {
+        writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] })
+      }
+      return true
+    } catch (failure) {
+      if (mountedRef.current && chatKeyRef.current === originChatKey) {
+        setError(hostText(failure?.message ?? String(failure)))
+      }
+      return true
+    } finally {
+      submittingNewPartRef.current = false
+    }
+  }
+
   const selectMenuItem = (item, { via = 'click' } = {}) => {
     if (!item || !trigger) return
+    if (item.key === 'cmd:new-part') {
+      const { text: effectiveText } = applyTriggerText(text, trigger, '/new-part')
+      setReferenceTrigger(null)
+      if (triggerKey) setDismissedKey(triggerKey)
+      void executeNewPart(effectiveText)
+      return
+    }
     noteTextEdit()
     setReferenceTrigger(null)
     setDismissedKey(null)
@@ -1893,49 +1952,8 @@ export const Composer = memo(function Composer({
     // In Bot DM & group chats, intercept `/new-part` (and localized aliases, with or without
     // `@Bot` targets in groups) before generic bare-command or plain-message dispatch so
     // `/new-part @Bot` executes cleanly and validation/busy refusals preserve the draft.
-    if (!isAgentChat) {
-      const parsedNewPart = parseNewPartLine(rawValue)
-      if (parsedNewPart !== null) {
-        if (submittingNewPartRef.current) return
-        submittingNewPartRef.current = true
-        const submitEditSeq = draftEditSeqRef.current
-        const startDraftRev = originChatId ? (draftRevision(originChatId) ?? 0) : null
-        try {
-          const claim = await matchNewPartEnter(rosterRef.current, originSessionId, rawValue, {
-            attachments: items.length,
-            quotes: stagedQuotes.length,
-          })
-          if (claim !== undefined) {
-            await submitNewPart({
-              roster: rosterRef.current,
-              sessionId: originSessionId,
-              line: rawValue,
-              attachments: items,
-              quotes: stagedQuotes.length,
-              actions,
-            })
-            const untouchedLive = mountedRef.current
-              && chatKeyRef.current === originChatKey
-              && draftEditSeqRef.current === submitEditSeq
-            if (untouchedLive) {
-              textRef.current = ''
-              setText('')
-              setCaret(0)
-              if (originChatId) writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] })
-            } else if (originChatId && (draftRevision(originChatId) ?? 0) === startDraftRev) {
-              writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] })
-            }
-            return
-          }
-        } catch (failure) {
-          if (mountedRef.current && chatKeyRef.current === originChatKey) {
-            setError(hostText(failure?.message ?? String(failure)))
-          }
-          return
-        } finally {
-          submittingNewPartRef.current = false
-        }
-      }
+    if (!isAgentChat && parseNewPartLine(rawValue) !== null) {
+      if (await executeNewPart(rawValue)) return
     }
     // In Bot & group chats, submitting a bare local slash command (e.g. `/goal`,
     // `/new-part`, `/scheduled-task`, `/details`, `/shortcuts`) executes its action directly

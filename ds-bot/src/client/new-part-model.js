@@ -60,28 +60,40 @@ function stripSpans(text, spans) {
 
 // Resolves group `/new-part` arguments against the room's members using the canonical mention rules.
 // Empty args or `@all`/`@everyone`/`@所有人`/`@全体` target all idle members in the room.
+// Matches against all team Bots first (longest-match-first) so an outside Bot whose name includes
+// punctuation (e.g. `@Doc,`) is reported as an unknown group member instead of matching member `Doc`.
 export function parseGroupNewPartArgs(args, room, roster) {
   const trimmed = String(args ?? '').trim()
   if (trimmed === '') return { ok: true, botIds: undefined, all: true }
-  const members = (room?.members ?? []).map(id => roster?.byId?.[id]).filter(Boolean)
-  const spans = mentionSpans(trimmed, members)
+  const memberIds = new Set(room?.members ?? [])
+  const allBots = []
+  const seenBot = new Set()
+  for (const bot of [...(roster?.bots ?? []), ...(room?.members ?? []).map(id => roster?.byId?.[id])]) {
+    if (!bot || seenBot.has(bot.id)) continue
+    seenBot.add(bot.id)
+    allBots.push(bot)
+  }
+  const spans = mentionSpans(trimmed, allBots)
   const remainder = stripSpans(trimmed, spans)
   const leftover = remainder.replace(/[\s,，、;；]+/g, ' ').trim()
-  if (leftover !== '') {
-    // Recognize `@Name` of a Bot outside this group (including names with spaces) so we report
-    // an unknown group member instead of a generic syntax error.
-    const externalSpans = mentionSpans(leftover, roster?.bots ?? [])
-    const afterExternal = stripSpans(leftover, externalSpans).replace(/[\s,，、;；]+/g, ' ').trim()
-    const extraTokens = afterExternal === '' ? [] : afterExternal.split(/\s+/).filter(Boolean)
-    if (extraTokens.every(token => token.startsWith('@') && token.length > 1)) {
-      const unknown = [
-        ...externalSpans.map(span => span.bot?.name).filter(Boolean),
-        ...extraTokens.map(token => token.slice(1)),
-      ]
-      if (unknown.length > 0) return { ok: false, error: 'unknown-member', unknown }
-    }
-    return { ok: false, error: 'invalid-args' }
+  const unknown = []
+  const seenUnknown = new Set()
+  const addUnknown = (name) => {
+    if (!name || seenUnknown.has(name)) return
+    seenUnknown.add(name)
+    unknown.push(name)
   }
+  for (const span of spans) {
+    if (span.bot && !memberIds.has(span.bot.id)) addUnknown(span.bot.name)
+  }
+  if (leftover !== '') {
+    const extraTokens = leftover.split(/\s+/).filter(Boolean)
+    if (!extraTokens.every(token => token.startsWith('@') && token.length > 1)) {
+      return { ok: false, error: 'invalid-args' }
+    }
+    for (const token of extraTokens) addUnknown(token.slice(1))
+  }
+  if (unknown.length > 0) return { ok: false, error: 'unknown-member', unknown }
   if (spans.length === 0) return { ok: false, error: 'invalid-args' }
   if (spans.some(span => span.all === true)) return { ok: true, botIds: undefined, all: true }
   const botIds = []
@@ -109,6 +121,16 @@ export function formatGroupNewPartOutcome(result) {
     }
   }
   if (switched.length > 0 && skipped.length > 0) {
+    if (busySkipped.length > 0 && failedSkipped.length > 0) {
+      return {
+        tone: 'warn',
+        text: t('Started a clean part for {switched}; skipped busy: {busy}; could not switch: {failed}', {
+          switched: joinNames(switched),
+          busy: joinNames(busySkipped),
+          failed: joinNames(failedSkipped),
+        }),
+      }
+    }
     if (busySkipped.length === 0) {
       return {
         tone: 'warn',
@@ -127,6 +149,16 @@ export function formatGroupNewPartOutcome(result) {
     }
   }
   if (alreadyClean.length > 0 && skipped.length > 0) {
+    if (busySkipped.length > 0 && failedSkipped.length > 0) {
+      return {
+        tone: 'warn',
+        text: t('{clean} already in a clean part; skipped busy: {busy}; could not switch: {failed}', {
+          clean: joinNames(alreadyClean),
+          busy: joinNames(busySkipped),
+          failed: joinNames(failedSkipped),
+        }),
+      }
+    }
     if (busySkipped.length === 0) {
       return {
         tone: 'warn',
@@ -156,7 +188,16 @@ export function formatGroupNewPartOutcome(result) {
       text: t('{names} are already in a clean part', { names: joinNames(alreadyClean) }),
     }
   }
-  if (failedSkipped.length > 0 && busySkipped.length === 0) {
+  if (busySkipped.length > 0 && failedSkipped.length > 0) {
+    return {
+      tone: 'error',
+      text: t('Wait for busy Bots: {busy}; could not switch: {failed}', {
+        busy: joinNames(busySkipped),
+        failed: joinNames(failedSkipped),
+      }),
+    }
+  }
+  if (failedSkipped.length > 0) {
     return {
       tone: 'error',
       text: t('Could not start a new part for {names}', { names: joinNames(failedSkipped) }),
@@ -185,7 +226,9 @@ export async function runGroupNewPart({ room, actions, botIds }) {
   const result = await actions.groupNewPart(room.id, botIds === undefined ? undefined : { botIds })
   const outcome = formatGroupNewPartOutcome(result)
   if (outcome.tone === 'error') {
-    throw Object.assign(new Error(outcome.text), { code: 'bot/busy', result })
+    const skipped = Array.isArray(result?.skipped) ? result.skipped : []
+    const hasBusy = skipped.some(entry => entry?.reason !== 'failed')
+    throw Object.assign(new Error(outcome.text), { code: hasBusy ? 'bot/busy' : 'bot/unavailable', result })
   }
   actions.notice?.(outcome.text, { tone: outcome.tone })
   return { result, outcome }
@@ -266,17 +309,43 @@ export function resolveNewPartCommand(roster, sessionId, parsed, envelope = {}) 
   return { kind: 'group', room, sessionId, botIds: parsedArgs.botIds }
 }
 
+export function newPartQueryMatches(query) {
+  const needle = String(query ?? '').trim().toLowerCase()
+  if (needle === '') return true
+  if ('new-part'.includes(needle)) return true
+  if (t('Start a new part').toLowerCase().includes(needle)) return true
+  return NEW_PART_ALIASES.some(alias => alias.toLowerCase().includes(needle))
+}
+
+export function matchNewPartSpace(roster, sessionId, token) {
+  const parsed = parseNewPartLine(token)
+  if (!parsed || !parsed.bare) return undefined
+  const snap = readRoster(roster)
+  if (!snap?.ready) return undefined
+  const surface = newPartSurface(snap, sessionId)
+  if (surface !== 'bot' && surface !== 'group') return undefined
+  const entry = surface === 'group' ? snap.roomsById?.[sessionId] : snap.byId?.[sessionId]
+  if (!entry || currentPart(entry) !== sessionId) return undefined
+  return { claim: true, surface, token: `${parsed.token} ` }
+}
+
+export async function matchNewPartClaim(roster, sessionId, token, signal) {
+  const parsed = parseNewPartLine(token)
+  if (!parsed || !parsed.bare) return undefined
+  const snap = readRoster(roster)?.ready ? readRoster(roster) : await whenRosterReady(roster, signal)
+  const surface = newPartSurface(snap, sessionId)
+  if (surface !== 'bot' && surface !== 'group') return undefined
+  const entry = surface === 'group' ? snap.roomsById?.[sessionId] : snap.byId?.[sessionId]
+  if (!entry || currentPart(entry) !== sessionId) return undefined
+  return { surface, token: `${parsed.token} ` }
+}
+
 // Adjudicates Enter on `/new-part ...` (and localized aliases) for both Desktop App and DSH plugin.
-// When `argsOrAliasOnly` is true (DSH plugin `inputTriggers`), a bare canonical `/new-part`
-// without attachments yields `undefined` so DSH's `commandUi` action runs without double-claiming.
-export async function matchNewPartEnter(roster, sessionId, line, envelope, signal, { argsOrAliasOnly = false } = {}) {
+export async function matchNewPartEnter(roster, sessionId, line, envelope, signal) {
   const parsed = parseNewPartLine(line)
   if (!parsed) return undefined
   const attachments = envelope?.attachments ?? 0
   const quotes = envelope?.quotes ?? 0
-  if (argsOrAliasOnly && parsed.bare && !parsed.isAlias && attachments === 0 && quotes === 0) {
-    return undefined
-  }
   const snap = readRoster(roster)?.ready ? readRoster(roster) : await whenRosterReady(roster, signal)
   const resolved = resolveNewPartCommand(snap, sessionId, parsed, { attachments, quotes })
   if (resolved === undefined) return undefined

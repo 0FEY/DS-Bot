@@ -984,39 +984,64 @@ export function install(rt) {
   }
   rt.roomFolderNotice = roomFolderNotice
 
+  const activeGroupDeliveries = new Map()
+  const enterActiveGroupMember = (roomId, botId) => {
+    const key = `${roomId}:${botId}`
+    activeGroupDeliveries.set(key, (activeGroupDeliveries.get(key) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const next = (activeGroupDeliveries.get(key) ?? 1) - 1
+      if (next <= 0) activeGroupDeliveries.delete(key)
+      else activeGroupDeliveries.set(key, next)
+    }
+  }
+  async function withActiveGroupMember(roomId, botId, fn) {
+    const release = enterActiveGroupMember(roomId, botId)
+    try {
+      return await fn()
+    } finally {
+      release()
+    }
+  }
+
   async function groupSessionFor(room, member) {
-    if (rt.deletingRooms?.has(room.id)) return undefined
-    room.sessions ??= {}
-    const known = room.sessions[member.id]
-    if (known !== undefined) {
-      await rt.ensureCapabilities(known)
-      return { id: known, brief: undefined }
-    }
-    const dir = rt.workDirOf({ botId: member.id, roomId: room.id })
-    const id = await rt.createSession(`${member.name} · ${room.name}`, { dir, bot: member })
-    const gone = rt.roomOf(room.id) !== room || rt.deletingRooms?.has(room.id) || !room.members.includes(member.id) || rt.botOf(member.id) === undefined
-    if (gone || room.sessions?.[member.id] !== undefined) {
-      void ctx.workspaceRegistry.archiveSession(id, { stopActivity: true })
-        .catch(error => rt.warn('ds-bot: unused group Session of %s in %s not archived: %s', member.name, room.name, error))
-      return gone ? undefined : groupSessionFor(room, member)
-    }
-    room.sessions[member.id] = id
-    rt.groupOwners.set(id, { botId: member.id, roomId: room.id })
-    const hadAnchoredSeen = Number.isInteger(room.seen?.[member.id])
-    const ref = await rt.desiredModel(member)
-    if (ref !== undefined) {
-      const modelScope = await rt.sessionModelScope?.(id, { cwd: dir }, ref) ?? { cwd: dir }
-      const effort = await rt.desiredEffort(member, ref, modelScope)
-      await rt.selectSessionModel(id, { ...splitRef(ref), ...(effort === undefined ? {} : { reasoningEffort: effort }) }, { modelScope })
-        .catch(error => rt.warn('ds-bot: model for %s in %s not applied: %s', member.name, room.name, error))
-    }
-    await rt.applyPermission(member, id, room)
-      .catch(error => rt.warn('ds-bot: permission for %s in %s not applied: %s', member.name, room.name, error))
-    await rt.save()
-    await rt.resolveAgent(id)
-      .catch(error => rt.warn('ds-bot: scoped tools for %s in %s not applied: %s', member.name, room.name, error))
-    await rt.ensureCapabilities(id)
-    return { id, brief: hadAnchoredSeen ? undefined : await rt.ownChatBrief(member) }
+    return withActiveGroupMember(room.id, member.id, async () => {
+      await rt.waitForGroupNewPart?.(room.id, member.id)
+      if (rt.roomOf(room.id) !== room || rt.deletingRooms?.has(room.id) || !room.members.includes(member.id) || rt.botOf(member.id) === undefined) return undefined
+      room.sessions ??= {}
+      const known = room.sessions[member.id]
+      if (known !== undefined) {
+        await rt.ensureCapabilities(known)
+        return { id: known, brief: undefined }
+      }
+      const dir = rt.workDirOf({ botId: member.id, roomId: room.id })
+      const id = await rt.createSession(`${member.name} · ${room.name}`, { dir, bot: member })
+      const gone = rt.roomOf(room.id) !== room || rt.deletingRooms?.has(room.id) || !room.members.includes(member.id) || rt.botOf(member.id) === undefined
+      if (gone || room.sessions?.[member.id] !== undefined) {
+        void ctx.workspaceRegistry.archiveSession(id, { stopActivity: true })
+          .catch(error => rt.warn('ds-bot: unused group Session of %s in %s not archived: %s', member.name, room.name, error))
+        return gone ? undefined : groupSessionFor(room, member)
+      }
+      room.sessions[member.id] = id
+      rt.groupOwners.set(id, { botId: member.id, roomId: room.id })
+      const hadAnchoredSeen = Number.isInteger(room.seen?.[member.id])
+      const ref = await rt.desiredModel(member)
+      if (ref !== undefined) {
+        const modelScope = await rt.sessionModelScope?.(id, { cwd: dir }, ref) ?? { cwd: dir }
+        const effort = await rt.desiredEffort(member, ref, modelScope)
+        await rt.selectSessionModel(id, { ...splitRef(ref), ...(effort === undefined ? {} : { reasoningEffort: effort }) }, { modelScope })
+          .catch(error => rt.warn('ds-bot: model for %s in %s not applied: %s', member.name, room.name, error))
+      }
+      await rt.applyPermission(member, id, room)
+        .catch(error => rt.warn('ds-bot: permission for %s in %s not applied: %s', member.name, room.name, error))
+      await rt.save()
+      await rt.resolveAgent(id)
+        .catch(error => rt.warn('ds-bot: scoped tools for %s in %s not applied: %s', member.name, room.name, error))
+      await rt.ensureCapabilities(id)
+      return { id, brief: hadAnchoredSeen ? undefined : await rt.ownChatBrief(member) }
+    })
   }
 
   // ---------------------------------------------------------------------------
@@ -1069,6 +1094,7 @@ export function install(rt) {
     }
     let exchangeId = restartKey ?? key
     let answerAttempt
+    const releaseActiveMember = enterActiveGroupMember(room.id, member.id)
     try {
       const session = await groupSessionFor(room, member)
       if (session === undefined) return true
@@ -1140,6 +1166,8 @@ export function install(rt) {
     } catch (error) {
       if (answerAttempt && !error?.delivered && activeRoom() && currentRoomDelivery(handle, answerAttempt)) handle.parkWaiting(workId)
       rt.warn('ds-bot: group clarification for %s failed: %s', member.name, error)
+    } finally {
+      releaseActiveMember()
     }
     return true
   }
@@ -2303,6 +2331,10 @@ export function install(rt) {
   const isRoomMemberActive = (roomId, botId) => {
     const room = rt.roomOf(roomId)
     if (room === undefined || !room.members.includes(botId)) return false
+    if ((activeGroupDeliveries.get(`${room.id}:${botId}`) ?? 0) > 0) return true
+    if (finalizing.has(room.id)) return true
+    if ((rt.roomInbox?.get(room.id)?.length ?? 0) > 0 || (laterPosts.get(room.id)?.length ?? 0) > 0) return true
+    if ([...rt.roomProgress.values()].some(round => round.roomId === room.id && round.starting === true)) return true
     if (activeInRoom(room, botId)) return true
     for (const waiter of rt.roomWaiters.values()) {
       if (waiter.roomId === room.id && waiter.botId === botId) return true
@@ -2310,12 +2342,15 @@ export function install(rt) {
     const handle = existingDb()
     if (handle !== null) {
       try {
-        const works = handle.listWorks({ kind: 'room_work', roomId: room.id, activeOnly: true, limit: 500 })
-        if (works.some(work => work.botId === botId && isDelegationWork(work) && !isHeldRoomStatus(work.status))) {
+        const works = handle.listWorks({ botId, kind: 'room_work', roomId: room.id, activeOnly: true, limit: null })
+        if (works.some(work => isDelegationWork(work) && !isHeldRoomStatus(work.status))) {
           return true
         }
-      } catch {
-        // Best-effort read; fall back to live in-memory checks above.
+      } catch (error) {
+        // Fail closed on unexpected coordination DB errors so we never rotate a member
+        // whose active group work status could not be verified.
+        rt.warn('ds-bot: could not check active group work for %s in %s: %s', botId, room.id, error)
+        return true
       }
     }
     return false
@@ -3801,93 +3836,95 @@ export function install(rt) {
       await exitMemberRoomCalls(room, slot.id, { round, signal })
       return
     }
-    slot.status = 'speaking'
-    let session
+    const releaseActiveMember = enterActiveGroupMember(room.id, member.id)
     try {
-      session = await groupSessionFor(room, member)
-    } catch (error) {
-      rt.warn('ds-bot: group Session for %s in %s failed: %s', member.name, room.name, error)
-      slot.status = 'failed'
-      if (slot.workId !== undefined) {
-        await settleRoomCallWork(room, slot.workId, 'failed', { round, signal, member, error: { code: 'SESSION', message: String(error?.message ?? error).slice(0, 300) } })
-      }
-      round.failed.push(member.name)
-      noteFailure(room, member, { code: 'SESSION', message: String(error?.message ?? error).slice(0, 300) })
-      return
-    }
-    if (session === undefined) {
-      slot.status = 'left'
-      await exitMemberRoomCalls(room, member.id, { round, signal })
-      return
-    }
-    if (slot.resultOnly) slot.resultRef = `G${slot.finished?.results?.at(-1)?.seq ?? room.seq}`
-    // Bind consumption strictly to the generation presented in `slot.finished` (`slot.throughSeq`)
-    // so newer child results arriving after this slot started `speaking` are NEVER prematurely acked.
-    const isSynthesisSlot = slot.workId !== undefined && (slot.resumedUpstream === true || slot.finished !== undefined)
-    let consumedResultSeq = 0
-    if (isSynthesisSlot) {
-      if (Number.isInteger(slot.throughSeq) && slot.throughSeq > 0) {
-        consumedResultSeq = slot.throughSeq
-      } else {
-        const liveWake = wakeSnapshotOfParent(slot.workId)
-        if (liveWake !== undefined) mergeWakeIntoSlot(slot, liveWake)
-        consumedResultSeq = maxUnreadResultSeq(slot.workId)
-      }
-    }
-    const consumedFinished = slot.finished
-      ? { names: [...(slot.finished.names ?? [])], results: [...(slot.finished.results ?? [])] }
-      : undefined
-    const prompt = await roomPrompt(room, member, round, slot, await finishedLines(room, slot), session.id)
-    round.shown?.push(member.id)
-    const text = session.brief === undefined ? prompt.text : `${session.brief}\n\n${prompt.text}`
-    const said = []
-    const posted = []
-    const startedAt = Date.now()
-    const priorSecretRequests = new Set((rt.state.secretRequests?.[member.id] ?? []).map(request => request.id))
-    let worked = false
-    const onWork = () => {
-      worked = true
-      slot.worked = true
-    }
-    let finishedTurn
-    // Strictly zero-echo publishing: a Bot's speech body NEVER spawns new `call` edges
-    // from `@Name` text. Delegations only enter via explicit `delegate_work` / `post_to_group`.
-    const publish = (body, completedSession, changes, { interim = false, presented = [] } = {}) => {
-      const holdsResult = interim || hasPendingChildWork(slot.workId) || unreadChildResultsOf(slot.workId).length > 0
-      const route = holdsResult
-        ? roomVisible()
-        : classifyBotGroupSpeech({ resultRef: slot.resultRef, activeCallId: slot.workId, askedBy: slot.by })
-      const claims = body !== '' && completedSession ? claimsOf(completedSession, body, worked, (slot.explicitCalls?.size ?? 0) > 0) : undefined
-      posted.push(postInRound(room, member, body, Date.now() - startedAt, claims, changes, route, presented, slot.explicitCalls))
-    }
-    // Snapshot the invites THIS turn is taking up before it starts: exactly these entries
-    // retire when the turn ends. Invites posted during the turn arm the next turn, which
-    // has not consumed them yet, so they must keep their visibility until then.
-    const turnInvites = inviteSnapshot(room.id, member.id)
-    const reply = await roomTurn(
-      room, member, session.id, { text, images: prompt.images, files: prompt.files, meta: prompt.meta }, slot.note ?? 'your turn', signal, round, slot, said,
-      line => publish(line, undefined, undefined, { interim: true }),
-      onWork,
-      (turnNumber) => { finishedTurn = turnNumber },
-      () => {
-        slot.deliveredResultWake = true
-        consumeParentResults(slot.workId, consumedResultSeq, consumedFinished)
-        if (slot.workId !== undefined && consumedResultSeq > 0) {
-          rt.markWorkDeliveredPairs?.(slot.workId, consumedResultSeq, session.id)
+      slot.status = 'speaking'
+      let session
+      try {
+        session = await groupSessionFor(room, member)
+      } catch (error) {
+        rt.warn('ds-bot: group Session for %s in %s failed: %s', member.name, room.name, error)
+        slot.status = 'failed'
+        if (slot.workId !== undefined) {
+          await settleRoomCallWork(room, slot.workId, 'failed', { round, signal, member, error: { code: 'SESSION', message: String(error?.message ?? error).slice(0, 300) } })
         }
-        if (slot.resultWorkIds !== undefined) {
-          const handle = existingDb()
-          for (const rwId of slot.resultWorkIds) {
-            markResultWakeDelivered(rwId)
-            const maxSeq = handle && !handle.isClosed?.()
-              ? (handle.listInbox(rwId, { unreadOnly: false, includeNotes: false, limit: 500 }).at(-1)?.seq ?? 0)
-              : 0
-            if (maxSeq > 0) rt.markWorkDeliveredPairs?.(rwId, maxSeq, session.id)
+        round.failed.push(member.name)
+        noteFailure(room, member, { code: 'SESSION', message: String(error?.message ?? error).slice(0, 300) })
+        return
+      }
+      if (session === undefined) {
+        slot.status = 'left'
+        await exitMemberRoomCalls(room, member.id, { round, signal })
+        return
+      }
+      if (slot.resultOnly) slot.resultRef = `G${slot.finished?.results?.at(-1)?.seq ?? room.seq}`
+      // Bind consumption strictly to the generation presented in `slot.finished` (`slot.throughSeq`)
+      // so newer child results arriving after this slot started `speaking` are NEVER prematurely acked.
+      const isSynthesisSlot = slot.workId !== undefined && (slot.resumedUpstream === true || slot.finished !== undefined)
+      let consumedResultSeq = 0
+      if (isSynthesisSlot) {
+        if (Number.isInteger(slot.throughSeq) && slot.throughSeq > 0) {
+          consumedResultSeq = slot.throughSeq
+        } else {
+          const liveWake = wakeSnapshotOfParent(slot.workId)
+          if (liveWake !== undefined) mergeWakeIntoSlot(slot, liveWake)
+          consumedResultSeq = maxUnreadResultSeq(slot.workId)
+        }
+      }
+      const consumedFinished = slot.finished
+        ? { names: [...(slot.finished.names ?? [])], results: [...(slot.finished.results ?? [])] }
+        : undefined
+      const prompt = await roomPrompt(room, member, round, slot, await finishedLines(room, slot), session.id)
+      round.shown?.push(member.id)
+      const text = session.brief === undefined ? prompt.text : `${session.brief}\n\n${prompt.text}`
+      const said = []
+      const posted = []
+      const startedAt = Date.now()
+      const priorSecretRequests = new Set((rt.state.secretRequests?.[member.id] ?? []).map(request => request.id))
+      let worked = false
+      const onWork = () => {
+        worked = true
+        slot.worked = true
+      }
+      let finishedTurn
+      // Strictly zero-echo publishing: a Bot's speech body NEVER spawns new `call` edges
+      // from `@Name` text. Delegations only enter via explicit `delegate_work` / `post_to_group`.
+      const publish = (body, completedSession, changes, { interim = false, presented = [] } = {}) => {
+        const holdsResult = interim || hasPendingChildWork(slot.workId) || unreadChildResultsOf(slot.workId).length > 0
+        const route = holdsResult
+          ? roomVisible()
+          : classifyBotGroupSpeech({ resultRef: slot.resultRef, activeCallId: slot.workId, askedBy: slot.by })
+        const claims = body !== '' && completedSession ? claimsOf(completedSession, body, worked, (slot.explicitCalls?.size ?? 0) > 0) : undefined
+        posted.push(postInRound(room, member, body, Date.now() - startedAt, claims, changes, route, presented, slot.explicitCalls))
+      }
+      // Snapshot the invites THIS turn is taking up before it starts: exactly these entries
+      // retire when the turn ends. Invites posted during the turn arm the next turn, which
+      // has not consumed them yet, so they must keep their visibility until then.
+      const turnInvites = inviteSnapshot(room.id, member.id)
+      const reply = await roomTurn(
+        room, member, session.id, { text, images: prompt.images, files: prompt.files, meta: prompt.meta }, slot.note ?? 'your turn', signal, round, slot, said,
+        line => publish(line, undefined, undefined, { interim: true }),
+        onWork,
+        (turnNumber) => { finishedTurn = turnNumber },
+        () => {
+          slot.deliveredResultWake = true
+          consumeParentResults(slot.workId, consumedResultSeq, consumedFinished)
+          if (slot.workId !== undefined && consumedResultSeq > 0) {
+            rt.markWorkDeliveredPairs?.(slot.workId, consumedResultSeq, session.id)
           }
-        }
-        if (slot.pendingResultPosts !== undefined) slot.pendingResultPosts = []
-      },
-    )
+          if (slot.resultWorkIds !== undefined) {
+            const handle = existingDb()
+            for (const rwId of slot.resultWorkIds) {
+              markResultWakeDelivered(rwId)
+              const maxSeq = handle && !handle.isClosed?.()
+                ? (handle.listInbox(rwId, { unreadOnly: false, includeNotes: false, limit: 500 }).at(-1)?.seq ?? 0)
+                : 0
+              if (maxSeq > 0) rt.markWorkDeliveredPairs?.(rwId, maxSeq, session.id)
+            }
+          }
+          if (slot.pendingResultPosts !== undefined) slot.pendingResultPosts = []
+        },
+      )
     // The turn took up every input queued for it: the invites it consumed no longer count
     // as pending executions — BUT only once the turn actually finished. When the reply is
     // `{ working: true }` (the 15s work grace expired, the turn was steered onto a busy
@@ -4025,6 +4062,9 @@ export function install(rt) {
     } else if (slot.status === 'missed' && (!room.members.includes(member.id) || !activeInRoom(room, member.id))) {
       if (slot.exchangeId !== undefined) explicitCallsByExchange.delete(slot.exchangeId)
       if (slot.workId !== undefined) await settleRoomCallWork(room, slot.workId, 'stopped', { round, signal, member })
+    }
+    } finally {
+      releaseActiveMember()
     }
   }
 

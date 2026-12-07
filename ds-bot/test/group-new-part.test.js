@@ -279,8 +279,13 @@ test('group-new-part handles brand-new empty rooms and recovers missing group se
   assert.deepEqual(emptyRes.value.skipped, [])
   assert.deepEqual(emptyRes.value.alreadyClean.map(item => item.botId), ['b1', 'b2'])
   assert.deepEqual(empty.rt.roomOf('r1').sessions, {}, 'must not spawn unused sessions in an empty room')
+  assert.equal(empty.rt.roomOf('r1').seen?.b1, 0, 'empty room must anchor seen=0 so first turn skips ownChatBrief')
+  assert.equal(empty.rt.roomOf('r1').seen?.b2, 0, 'empty room must anchor seen=0 so first turn skips ownChatBrief')
+  const persistedEmpty = JSON.parse(readFileSync(join(empty.home, 'state.json'), 'utf8'))
+  assert.equal(persistedEmpty.rooms.r1.seen.b1, 0)
+  assert.equal(persistedEmpty.rooms.r1.seen.b2, 0)
 
-  // Missing session on disk is retired and anchored cleanly instead of failing.
+  // Missing session on disk is retired and anchored cleanly with post-commit teardown.
   const broken = openGroupHost(t)
   broken.agents.delete('g-b1-1')
   const recovered = await broken.rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b1'] })
@@ -290,6 +295,120 @@ test('group-new-part handles brand-new empty rooms and recovers missing group se
   assert.equal(recovered.value.switched[0].recovered, true)
   assert.equal(broken.rt.roomOf('r1').sessions.b1, undefined)
   assert.equal(broken.rt.roomOf('r1').seen.b1, 12)
+  assert.equal(broken.rt.groupOwners.has('g-b1-1'), false)
+  assert.ok(broken.lifecycle.some(([step, id]) => step === 'close' && id === 'g-b1-1'))
+  assert.ok(broken.lifecycle.some(([step, id]) => step === 'forget' && id === 'g-b1-1'))
+  assert.ok(broken.archived.includes('g-b1-1'))
+
+  // Corrupt session (`SessionFormatError` / `session/log_unreadable`) also recovers cleanly.
+  const corrupt = openGroupHost(t)
+  const origResolve = corrupt.ctx.sessionController.resolveAgent
+  corrupt.ctx.sessionController.resolveAgent = async (id) => {
+    if (id === 'g-b2-1') {
+      const err = new Error('session log truncated')
+      err.name = 'SessionFormatError'
+      err.code = 'session/log_unreadable'
+      throw err
+    }
+    return origResolve(id)
+  }
+  const corruptRes = await corrupt.rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b2'] })
+  assert.equal(corruptRes.ok, true)
+  assert.equal(corruptRes.value.switched.length, 1)
+  assert.equal(corruptRes.value.switched[0].botId, 'b2')
+  assert.equal(corruptRes.value.switched[0].recovered, true)
+  assert.equal(corrupt.rt.roomOf('r1').sessions.b2, undefined)
+  assert.equal(corrupt.rt.roomOf('r1').seen.b2, 12)
+  assert.ok(corrupt.lifecycle.some(([step, id]) => step === 'forget' && id === 'g-b2-1'))
+})
+
+test('group-new-part respects round starting/inbox/fail-closed DB concurrency boundaries and aborts mid-switch races', async (t) => {
+  const { ctx, rt, agents, archived } = openGroupHost(t)
+
+  // 1. Round in `starting: true` (before slots are populated) marks all members busy.
+  rt.roomProgress.set('starting-1', { roomId: 'r1', slots: [], starting: true })
+  const duringStart = await rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b1', 'b3'] })
+  assert.equal(duringStart.ok, true)
+  assert.deepEqual(duringStart.value.switched, [])
+  assert.deepEqual(duringStart.value.skipped.map(s => [s.botId, s.reason]), [['b1', 'busy'], ['b3', 'busy']])
+  rt.roomProgress.delete('starting-1')
+
+  // 2. Queued post in `rt.roomInbox` marks members busy.
+  rt.roomInbox.set('r1', [{ text: 'incoming post' }])
+  const duringInbox = await rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b1'] })
+  assert.equal(duringInbox.ok, true)
+  assert.deepEqual(duringInbox.value.skipped, [{ botId: 'b1', name: 'Chief', reason: 'busy' }])
+  rt.roomInbox.delete('r1')
+
+  // 3. Coordination DB query uses botId + limit: null and fails CLOSED on DB read error.
+  const listCalls = []
+  const origCoordDb = rt.coordDb
+  const origExisting = rt.existingCoordDb
+  const failingDb = {
+    isClosed: () => false,
+    listWorks: (opts) => {
+      listCalls.push(opts)
+      throw new Error('sqlite busy')
+    },
+  }
+  rt.coordDb = failingDb
+  rt.existingCoordDb = () => failingDb
+  const dbErrRes = await rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b1'] })
+  assert.equal(dbErrRes.ok, true)
+  assert.deepEqual(dbErrRes.value.skipped, [{ botId: 'b1', name: 'Chief', reason: 'busy' }])
+  assert.equal(listCalls[0].botId, 'b1')
+  assert.equal(listCalls[0].limit, null)
+  rt.coordDb = origCoordDb
+  rt.existingCoordDb = origExisting
+
+  // 4. Mid-switch race: a group round starts (`starting: true`) while `createSession` is awaiting.
+  // `isGoneOrStale()` must abort the switch, archive the unused fresh session, and report busy.
+  const origCreate = ctx.sessionController.create
+  let createdFreshId
+  ctx.sessionController.create = async (req) => {
+    const out = await origCreate(req)
+    createdFreshId = out.sessionId
+    rt.roomProgress.set('race-round', { roomId: 'r1', slots: [], starting: true })
+    return out
+  }
+  const raced = await rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b2'] })
+  rt.roomProgress.delete('race-round')
+  ctx.sessionController.create = origCreate
+  assert.equal(raced.ok, true)
+  assert.deepEqual(raced.value.switched, [])
+  assert.deepEqual(raced.value.skipped, [{ botId: 'b2', name: 'Writer', reason: 'busy' }])
+  assert.equal(rt.roomOf('r1').sessions.b2, 'g-b2-1', 'raced member must keep its original session')
+  assert.ok(archived.includes(createdFreshId), 'unused fresh session from aborted switch must be archived')
+  assert.equal(agents.get('g-b2-1').status, 'idle')
+})
+
+test('group-new-part rolls back lost-session recovery on required save failure and isolates per-member errors', async (t) => {
+  const { rt, agents, archived, lifecycle } = openGroupHost(t)
+  agents.delete('g-b1-1')
+  const origSave = rt.save
+  let failNextSave = true
+  rt.save = async (opts) => {
+    if (failNextSave && opts?.required === true) {
+      failNextSave = false
+      const undo = opts.stage?.()
+      undo?.()
+      throw new Error('disk full')
+    }
+    return origSave(opts)
+  }
+
+  // b1's lost-session save fails and rolls back without tearing down b1; b2 still succeeds in the same batch!
+  const res = await rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b1', 'b2'] })
+  rt.save = origSave
+  assert.equal(res.ok, true)
+  assert.deepEqual(res.value.skipped, [{ botId: 'b1', name: 'Chief', reason: 'failed' }])
+  assert.equal(res.value.switched.length, 1)
+  assert.equal(res.value.switched[0].botId, 'b2')
+  // b1 state was rolled back and teardown did NOT run.
+  assert.equal(rt.roomOf('r1').sessions.b1, 'g-b1-1')
+  assert.equal(rt.botOf('b1').failures?.['g-b1-1']?.code, 'SERVER')
+  assert.equal(archived.includes('g-b1-1'), false, 'must not archive retired session when save failed')
+  assert.equal(lifecycle.some(([, id]) => id === 'g-b1-1'), false, 'must not tear down local agent when save failed')
 })
 
 test('group-new-part enforces read-only window and input validation, and recoverNewPart accepts idle group member sessions', async (t) => {

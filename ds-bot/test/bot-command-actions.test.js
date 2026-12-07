@@ -137,8 +137,34 @@ test('newPartSource handles /new-part @Bot targeting, aliases, and validation in
     alreadyClean: [],
     skipped: [],
   }
+  const rosterWithPunct = () => ({
+    getSnapshot: () => ({
+      ready: true,
+      bots: [
+        { id: 'a', name: 'A', sessionId: 'a-current' },
+        { id: 'b', name: 'Code Reviewer', sessionId: 'b-current' },
+        { id: 'c', name: 'Outside Bot', sessionId: 'c-current' },
+        { id: 'd', name: 'Doc', sessionId: 'd-current' },
+        { id: 'e', name: 'Doc,', sessionId: 'e-current' },
+      ],
+      byId: {
+        a: { id: 'a', name: 'A', sessionId: 'a-current', parts: ['a-part'] },
+        'a-current': { id: 'a', name: 'A', sessionId: 'a-current', parts: ['a-part'] },
+        'a-part': { id: 'a', name: 'A', sessionId: 'a-current', parts: ['a-part'] },
+        b: { id: 'b', name: 'Code Reviewer', sessionId: 'b-current', parts: [] },
+        'b-current': { id: 'b', name: 'Code Reviewer', sessionId: 'b-current', parts: [] },
+        c: { id: 'c', name: 'Outside Bot', sessionId: 'c-current', parts: [] },
+        d: { id: 'd', name: 'Doc', sessionId: 'd-current', parts: [] },
+        e: { id: 'e', name: 'Doc,', sessionId: 'e-current', parts: [] },
+      },
+      roomsById: {
+        r1: { id: 'r1', sessionId: 'r1', name: 'Team', members: ['a', 'b', 'd'], parts: ['r1-part'] },
+        'r1-part': { id: 'r1', sessionId: 'r1', name: 'Team', members: ['a', 'b', 'd'], parts: ['r1-part'] },
+      },
+    }),
+  })
   const source = newPartSource({
-    roster: rosterOf(),
+    roster: rosterWithPunct(),
     actions: {
       notice: (text, options) => localNotices.push([text, options]),
       newPart: async (...args) => { localCalls.push(['newPart', ...args]); return { sessionId: 'a-next' } },
@@ -149,10 +175,36 @@ test('newPartSource handles /new-part @Bot targeting, aliases, and validation in
     },
   })
 
-  // Never duplicates the commandUi `/` menu row.
-  assert.deepEqual(plain(await source.candidates({ sessionId: 'r1' }, { query: 'new' })), [])
-  // Bare canonical `/new-part` without attachments yields to commandUi.
-  assert.equal(await source.matchEnter({ sessionId: 'r1' }, '/new-part', undefined, { attachments: 0 }), undefined)
+  // Offers `/new-part` in DSH `/` menu with group-specific description and `@Bot` hint (hidden inline & on older parts).
+  const groupCandidates = plain(await source.candidates({ sessionId: 'r1' }, { query: 'new', position: 'leading' }))
+  assert.equal(groupCandidates.length, 1)
+  assert.equal(groupCandidates[0].name, NEW_PART)
+  assert.equal(groupCandidates[0].hint, '@Bot')
+  assert.match(groupCandidates[0].description, /@Bot/)
+  assert.equal((await source.candidates({ sessionId: 'r1' }, { query: '换段', position: 'leading' })).length, 1)
+  assert.deepEqual(plain(await source.candidates({ sessionId: 'r1' }, { query: 'new', position: 'inline' })), [])
+  assert.deepEqual(plain(await source.candidates({ sessionId: 'r1-part' }, { query: 'new', position: 'leading' })), [])
+
+  // onPick and matchSpace/matchClaim enter CommandClaim mode so users can press Enter or add @Bot.
+  const picked = source.onPick({ session: { sessionId: 'r1' }, action: 'pick', candidate: { name: NEW_PART } })
+  assert.equal(picked?.claim?.name, NEW_PART)
+  assert.equal(picked?.claim?.hint, '@Bot')
+  const spaced = source.matchSpace({ sessionId: 'r1' }, '/换段')
+  assert.equal(spaced?.claim?.token, '/换段 ')
+  const restored = await source.matchClaim({ sessionId: 'r1' }, '/new-part')
+  assert.equal(restored?.token, '/new-part ')
+
+  // Bare canonical `/new-part` claims through inputTriggers (never bypassing attachment check or draft retention).
+  const claimBare = await source.matchEnter({ sessionId: 'r1' }, '/new-part', undefined, { attachments: 0 })
+  assert.ok(claimBare?.claim)
+  await claimBare.claim.submit('', null, [])
+  assert.deepEqual(plain(localCalls.at(-1)), ['groupNewPart', 'r1', null])
+
+  // Bare `/new-part` in DM also routes through the awaitable claim path.
+  const claimDm = await source.matchEnter({ sessionId: 'a-current' }, '/new-part', undefined, { attachments: 0 })
+  assert.ok(claimDm?.claim)
+  await claimDm.claim.submit('', null, [])
+  assert.deepEqual(plain(localCalls.at(-1)), ['newPart', 'a', 'a-current', { manual: true, clean: true }])
 
   // `/new-part @Code Reviewer` (name with space) claims and targets only b.
   const claimSingle = await source.matchEnter({ sessionId: 'r1' }, '/new-part @Code Reviewer', undefined, { attachments: 0 })
@@ -173,10 +225,50 @@ test('newPartSource handles /new-part @Bot targeting, aliases, and validation in
   await claimAll.claim.submit('@everyone', null, [])
   assert.deepEqual(plain(localCalls.at(-1)), ['groupNewPart', 'r1', null])
 
-  // All-busy outcome throws so composer keeps draft and surfaces the busy reason.
+  // All-busy outcome throws `bot/busy` so composer keeps draft and surfaces the busy reason.
   nextResponse = { roomId: 'r1', explicit: true, switched: [], alreadyClean: [], skipped: [{ botId: 'a', name: 'A', reason: 'busy' }] }
   const claimBusy = await source.matchEnter({ sessionId: 'r1' }, '/new-part @A', undefined, { attachments: 0 })
-  await assert.rejects(claimBusy.claim.submit('@A', null, []), /Wait for A to finish/)
+  await assert.rejects(claimBusy.claim.submit('@A', null, []), err => err?.code === 'bot/busy' && /Wait for A to finish/.test(err.message))
+
+  // All-failed outcome throws `bot/unavailable` (not `bot/busy`).
+  nextResponse = { roomId: 'r1', explicit: true, switched: [], alreadyClean: [], skipped: [{ botId: 'a', name: 'A', reason: 'failed' }] }
+  const claimFailed = await source.matchEnter({ sessionId: 'r1' }, '/new-part @A', undefined, { attachments: 0 })
+  await assert.rejects(claimFailed.claim.submit('@A', null, []), err => err?.code === 'bot/unavailable' && /Could not start a new part for A/.test(err.message))
+
+  // Mixed switched + busy + failed surfaces BOTH busy and failed names.
+  nextResponse = {
+    roomId: 'r1',
+    explicit: false,
+    switched: [{ botId: 'a', name: 'A', sessionId: 'ga-2' }],
+    alreadyClean: [],
+    skipped: [
+      { botId: 'b', name: 'Code Reviewer', reason: 'busy' },
+      { botId: 'd', name: 'Doc', reason: 'failed' },
+    ],
+  }
+  const claimMixed = await source.matchEnter({ sessionId: 'r1' }, '/new-part', undefined, { attachments: 0 })
+  await claimMixed.claim.submit('', null, [])
+  assert.deepEqual(plain(localNotices.at(-1)), [
+    'Started a clean part for A; skipped busy: Code Reviewer; could not switch: Doc',
+    { tone: 'warn' },
+  ])
+
+  // Mixed busy + failed (with 0 switched) surfaces BOTH reasons and throws.
+  nextResponse = {
+    roomId: 'r1',
+    explicit: false,
+    switched: [],
+    alreadyClean: [],
+    skipped: [
+      { botId: 'b', name: 'Code Reviewer', reason: 'busy' },
+      { botId: 'd', name: 'Doc', reason: 'failed' },
+    ],
+  }
+  const claimMixedErr = await source.matchEnter({ sessionId: 'r1' }, '/new-part', undefined, { attachments: 0 })
+  await assert.rejects(claimMixedErr.claim.submit('', null, []), /Wait for busy Bots: Code Reviewer; could not switch: Doc/)
+
+  // Outside Bot named `Doc,` must NOT silently resolve to room member `Doc` + comma separator.
+  await assert.rejects(source.matchEnter({ sessionId: 'r1' }, '/new-part @Doc,', undefined, { attachments: 0 }), /Unknown group member: Doc,/)
 
   // Invalid member, Bot outside the group, arbitrary extra text, and attachments reject cleanly.
   await assert.rejects(source.matchEnter({ sessionId: 'r1' }, '/new-part @Outside Bot', undefined, { attachments: 0 }), /Unknown group member: Outside Bot/)
@@ -220,15 +312,16 @@ test('the install registers contributions and decoration with the command surfac
   const failingActions = {
     ...actions,
     notice: message => notices.push(message),
-    newPart: async () => { throw new Error('Wait for the current turn to finish before starting a new part') },
+    openSettings: async () => { throw new Error('Settings unavailable') },
   }
   installCommandActions(ctx, { roster: rosterOf(), actions: failingActions })
-  assert.deepEqual(registrations, [['register', 'scheduled-task'], ['register', 'new-part'], ['decorate', 'goal']])
-  assert.equal('aliases' in registeredEntries.get('new-part'), false, 'plugin commandUi.register must not receive desktop-only aliases field')
+  // `/new-part` is intentionally owned by `newPartSource` on `inputTriggers`, not `commandUi`.
+  assert.deepEqual(registrations, [['register', 'scheduled-task'], ['decorate', 'goal']])
+  assert.equal(registeredEntries.has('new-part'), false)
   // Calling the wrapped plugin action surfaces the host error via actions.notice and swallows async rejection cleanly.
-  registeredEntries.get('new-part').ui.run({ sessionId: 'a-current' })
+  registeredEntries.get('scheduled-task').ui.run({ sessionId: 'a-current' })
   await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(notices, ['Wait for the current turn to finish before starting a new part'])
+  assert.deepEqual(notices, ['Settings unavailable'])
 })
 
 test('both READMEs document every DS Bot action in the `/` menu', async () => {

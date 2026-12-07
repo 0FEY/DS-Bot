@@ -1199,6 +1199,48 @@ test('group chat composer intercepts /new-part @Bot and preserves draft on valid
     assert.equal(composerInput(tree).props.value, '/new-part @Chief', 'draft must stay when all targets are busy')
     assert.match(textOf(tree), /Wait for Chief to finish before starting a new part/)
     assert.deepEqual(sent, [])
+
+    // 4. Selecting `/new-part` from the `/` menu with trailing `@Writer` after caret preserves args and targets only b2.
+    nextOutcome = { roomId: 'r1', explicit: true, switched: [{ botId: 'b2', name: 'Writer', sessionId: 'g-b2-next-2' }], alreadyClean: [], skipped: [] }
+    composerInput(inst.render()).props.onChange({ target: { value: '/new @Writer', selectionStart: 4 } })
+    tree = inst.render()
+    const newPartOption = all(tree, n => n.props?.role === 'option' && /\/new-part/.test(textOf(n)))[0]
+    assert.ok(newPartOption, 'slash menu must offer /new-part when caret is on /new before @Writer')
+    newPartOption.props.onClick()
+    await tick()
+    await tick()
+    assert.deepEqual(plain(groupCalls.at(-1)), ['r1', { botIds: ['b2'] }])
+    assert.equal(composerInput(inst.render()).props.value, '')
+
+    // 5. Selecting `/new-part` from the `/` menu when all targets are busy preserves the draft and shows error.
+    nextOutcome = { roomId: 'r1', explicit: false, switched: [], alreadyClean: [], skipped: [{ botId: 'b1', name: 'Chief', reason: 'busy' }] }
+    composerInput(inst.render()).props.onChange({ target: { value: '/new', selectionStart: 4 } })
+    tree = inst.render()
+    const menuOptionBusy = all(tree, n => n.props?.role === 'option' && /\/new-part/.test(textOf(n)))[0]
+    assert.ok(menuOptionBusy)
+    menuOptionBusy.props.onClick()
+    await tick()
+    await tick()
+    tree = inst.render()
+    assert.equal(composerInput(tree).props.value, '/new', 'menu selection must preserve draft when all Bots are busy')
+    assert.match(textOf(tree), /Wait for Chief to finish before starting a new part/)
+
+    // 6. Selecting `/new-part` from the `/` menu while a file is attached refuses without calling host or clearing draft.
+    const callsBeforeAttach = groupCalls.length
+    const fileInput = all(inst.render(), n => n.type === 'input' && n.props?.type === 'file')[0]
+    assert.ok(fileInput)
+    fileInput.props.onChange({ target: { files: [{ name: 'note.txt', size: 12, type: 'text/plain' }], value: '' } })
+    composerInput(inst.render()).props.onChange({ target: { value: '/new-part', selectionStart: 9 } })
+    tree = inst.render()
+    const menuOptionAttach = all(tree, n => n.props?.role === 'option' && /\/new-part/.test(textOf(n)))[0]
+    assert.ok(menuOptionAttach)
+    menuOptionAttach.props.onClick()
+    await tick()
+    await tick()
+    tree = inst.render()
+    assert.equal(groupCalls.length, callsBeforeAttach, 'menu /new-part with attachment must not call groupNewPart')
+    assert.equal(composerInput(tree).props.value, '/new-part', 'draft must stay on attachment refusal from menu')
+    assert.match(textOf(tree), /attachments/)
   } finally {
     inst.unmount()
     storageMap.clear()

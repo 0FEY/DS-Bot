@@ -47,7 +47,7 @@ import { pageThinkingMs } from './thinking.js'
 import { viaOf } from '../shared/im-platforms.js'
 import { foregroundAddress, isMissingSessionError, ownChatSessions, pushThreadPart, roomMemberAddress, successorOfMovedPart, taskAddress, threadCurrent, threadCurrentOfPart, threadOf, threadOfPart } from './threads.js'
 import { isScheduleChangeNotice } from './schedules.js'
-import { findMalformedToolHistory } from './session-log-repair.js'
+import { findMalformedToolHistory, isCorruptSessionError } from './session-log-repair.js'
 import { checkShownView, normalizeView, readViewReply, viewCardText, viewReply, viewReplyText } from 'deep-view/core'
 
 export { findMalformedToolHistory }
@@ -4157,8 +4157,9 @@ export function install(rt) {
     if (idle && !isAgentIdle(agent)) return false
     if (idle && (!hard || manualClean)) {
       const liveSignals = activeWorkSignals(agent)
-      if (liveSignals.hasLiveActivity) {
-        ctx.logger.info('ds-bot: deferring idle part switch for %s while live activity is active (%s)', agent.id, liveSignals.reasons.join(', '))
+      const roomActive = manualClean && place.roomId !== undefined && rt.isRoomMemberActive?.(place.roomId, place.botId) === true
+      if (liveSignals.hasLiveActivity || roomActive) {
+        ctx.logger.info('ds-bot: deferring idle part switch for %s while live activity is active (%s)', agent.id, [...liveSignals.reasons, ...(roomActive ? ['room-active'] : [])].join(', '))
         return false
       }
     }
@@ -4606,7 +4607,9 @@ export function install(rt) {
         ? (rt.roomOf(room.id) !== room || rt.deletingRooms?.has(room.id) === true)
         : rt.botOf(bot.id) === undefined || (effectiveRoom !== undefined
           && (rt.roomOf(effectiveRoom.id) !== effectiveRoom || rt.deletingRooms?.has(effectiveRoom.id) === true || !effectiveRoom.members.includes(bot.id)))
-      return gone || current !== agent.id
+      const manualRoomBusy = job.manualClean === true && room !== undefined && bot !== undefined
+        && rt.isRoomMemberActive?.(room.id, bot.id) === true
+      return gone || current !== agent.id || manualRoomBusy
     }
     const archiveUnusedFresh = async () => {
       try {
@@ -4687,6 +4690,11 @@ export function install(rt) {
         ...(job.resumeOrigin !== undefined ? { resumeOrigin: job.resumeOrigin } : {}),
       }
     }
+    // Freeze the group cursor anchor once before stage/commit so both phases write the exact
+    // same `room.seen[bot.id]` even if another line were appended concurrently.
+    const manualCleanAnchorSeq = job.manualClean === true && room !== undefined && Number.isSafeInteger(room.seq)
+      ? room.seq
+      : undefined
     const publishMove = () => {
       if (bot === undefined) {
         ;(room.parts ??= []).push(segment)
@@ -4700,7 +4708,9 @@ export function install(rt) {
           // manual /new-part) does not immediately re-ingest earlier group lines.
           const anchorSeq = job.contentBlocked === true && Number.isSafeInteger(job.blockedRoomSeq)
             ? Math.min(room.seq, job.blockedRoomSeq)
-            : room.seq
+            : job.manualClean === true && Number.isSafeInteger(manualCleanAnchorSeq)
+              ? manualCleanAnchorSeq
+              : room.seq
           room.seen ??= {}
           room.seen[bot.id] = Math.max(room.seen[bot.id] ?? 0, anchorSeq)
         }
@@ -7048,9 +7058,62 @@ export function install(rt) {
   // Starts clean parts for idle members in a group chat (`/new-part` or `/new-part @Bot`),
   // anchoring `room.seen[botId]` to `room.seq` so rotated or never-spoken members do not
   // re-ingest pre-reset group messages while keeping `room.log`, notice, todos, and memory intact.
-  const groupNewPartLocks = new Set()
+  const groupNewPartLocks = new Map()
+  const waitForGroupNewPart = async (roomId, botId) => {
+    const lockKey = `${roomId}:${botId}`
+    while (groupNewPartLocks.has(lockKey)) {
+      await groupNewPartLocks.get(lockKey)
+    }
+  }
   const isLostGroupSessionError = error => isMissingSessionError(error)
-    || /\bis corrupt\b|\bcorrupt session log\b/i.test(String(error?.message ?? ''))
+    || error?.code === 'SESSION_QUERY_CORRUPT_SESSION'
+    || isCorruptSessionError(error)
+    || rt.isCorruptSessionError?.(error) === true
+
+  async function persistGroupNewPartMutation({ isStale, snapshot, apply, syncRename = false }) {
+    if (isStale()) return { committed: false, stale: true }
+    let commitCalled = false
+    let staleOnCommit = false
+    const commit = () => {
+      if (commitCalled) return
+      commitCalled = true
+      if (isStale()) {
+        staleOnCommit = true
+        return
+      }
+      apply()
+    }
+    try {
+      await rt.save({
+        required: true,
+        ...(syncRename ? { syncRename: true } : {}),
+        beforeCommit() {
+          if (isStale()) throw Object.assign(new Error('Group member state changed before save'), { code: 'bot/stale' })
+        },
+        stage() {
+          if (isStale()) throw Object.assign(new Error('Group member state changed before save'), { code: 'bot/stale' })
+          const undo = snapshot()
+          try {
+            apply()
+          } catch (error) {
+            undo()
+            throw error
+          }
+          return undo
+        },
+        commit,
+      })
+    } catch (error) {
+      if (error?.code === 'bot/stale') return { committed: false, stale: true }
+      throw error
+    }
+    if (!commitCalled) commit()
+    if (staleOnCommit) {
+      await rt.save({ required: true }).catch(() => {})
+      return { committed: false, stale: true }
+    }
+    return { committed: true, stale: false }
+  }
 
   async function recoverGroupNewPart(roomId, { botIds } = {}) {
     await rt.load()
@@ -7088,19 +7151,28 @@ export function install(rt) {
     const switched = []
     const alreadyClean = []
     const skipped = []
-    let seenDirty = false
+
+    const memberGone = (botId) => rt.roomOf(room.id) !== room || rt.deletingRooms?.has(room.id) === true || !room.members.includes(botId) || rt.botOf(botId) === undefined
 
     for (const botId of targets) {
-      if (rt.roomOf(room.id) !== room || rt.deletingRooms?.has(room.id) || !room.members.includes(botId)) continue
+      if (memberGone(botId)) continue
       const bot = rt.botOf(botId)
-      if (bot === undefined) continue
       const lockKey = `${room.id}:${botId}`
       if (groupNewPartLocks.has(lockKey)) {
         skipped.push({ botId, name: bot.name, reason: 'switching' })
         continue
       }
-      groupNewPartLocks.add(lockKey)
+      let releaseLock
+      const lockPromise = new Promise((resolve) => { releaseLock = resolve })
+      groupNewPartLocks.set(lockKey, lockPromise)
       try {
+        if (readOnly()) {
+          if (switched.length === 0 && alreadyClean.length === 0 && skipped.length === 0) {
+            throw Object.assign(new Error('DS Bot is read-only in this window'), { code: 'bot/read-only' })
+          }
+          skipped.push({ botId, name: bot.name, reason: 'failed' })
+          continue
+        }
         const targetSid = room.sessions?.[botId]
         if (targetSid !== undefined && switches.has(targetSid)) {
           skipped.push({ botId, name: bot.name, reason: 'switching' })
@@ -7112,12 +7184,49 @@ export function install(rt) {
         }
         if (targetSid === undefined) {
           const roomSeq = Number.isSafeInteger(room.seq) ? room.seq : 0
-          const currentSeen = Number.isInteger(room.seen?.[botId]) ? room.seen[botId] : -1
-          if (roomSeq > 0 && currentSeen < roomSeq) {
-            room.seen ??= {}
-            room.seen[botId] = roomSeq
-            seenDirty = true
-            switched.push({ botId, name: bot.name, sessionId: null, anchored: true })
+          const hadSeen = room.seen != null && Object.hasOwn(room.seen, botId) && Number.isInteger(room.seen[botId])
+          const currentSeen = hadSeen ? room.seen[botId] : -1
+          if ((roomSeq > 0 && currentSeen < roomSeq) || !hadSeen) {
+            const anchorSeq = roomSeq
+            const outcome = await persistGroupNewPartMutation({
+              isStale: () => readOnly() || memberGone(botId) || room.sessions?.[botId] !== undefined || rt.isRoomMemberActive?.(room.id, botId) === true,
+              snapshot: () => {
+                const hadSeenObj = Object.hasOwn(room, 'seen')
+                const prevSeenObj = room.seen
+                const hadBotSeen = prevSeenObj != null && Object.hasOwn(prevSeenObj, botId)
+                const prevBotSeen = prevSeenObj?.[botId]
+                return () => {
+                  if (!hadSeenObj) {
+                    delete room.seen
+                    return
+                  }
+                  room.seen = prevSeenObj
+                  if (prevSeenObj != null) {
+                    if (hadBotSeen) prevSeenObj[botId] = prevBotSeen
+                    else delete prevSeenObj[botId]
+                  }
+                }
+              },
+              apply: () => {
+                room.seen ??= {}
+                const liveSeen = Number.isInteger(room.seen[botId]) ? room.seen[botId] : 0
+                room.seen[botId] = Math.max(liveSeen, anchorSeq)
+              },
+            })
+            if (!outcome.committed) {
+              if (memberGone(botId)) continue
+              if (rt.isRoomMemberActive?.(room.id, botId) === true || room.sessions?.[botId] !== undefined) {
+                skipped.push({ botId, name: bot.name, reason: 'busy' })
+              } else {
+                skipped.push({ botId, name: bot.name, reason: 'failed' })
+              }
+              continue
+            }
+            if (roomSeq > 0 && currentSeen < roomSeq) {
+              switched.push({ botId, name: bot.name, sessionId: null, anchored: true })
+            } else {
+              alreadyClean.push({ botId, name: bot.name })
+            }
           } else {
             alreadyClean.push({ botId, name: bot.name })
           }
@@ -7128,26 +7237,97 @@ export function install(rt) {
           agent = await rt.resolveAgent(targetSid)
         } catch (error) {
           if (!isLostGroupSessionError(error)) throw error
-          if (rt.roomOf(room.id) !== room || rt.deletingRooms?.has(room.id) || !room.members.includes(botId) || room.sessions?.[botId] !== targetSid) continue
+          if (memberGone(botId) || room.sessions?.[botId] !== targetSid) continue
+          if (switches.has(targetSid)) {
+            skipped.push({ botId, name: bot.name, reason: 'switching' })
+            continue
+          }
           if (rt.isRoomMemberActive?.(room.id, botId) === true) {
             skipped.push({ botId, name: bot.name, reason: 'busy' })
             continue
           }
-          rt.retireGroupSession?.(room, botId)
-          const roomSeq = Number.isSafeInteger(room.seq) ? room.seq : 0
-          if (roomSeq > 0) {
-            room.seen ??= {}
-            room.seen[botId] = Math.max(room.seen[botId] ?? 0, roomSeq)
+          const anchorSeq = Number.isSafeInteger(room.seq) ? room.seq : 0
+          const outcome = await persistGroupNewPartMutation({
+            syncRename: true,
+            isStale: () => readOnly() || memberGone(botId) || room.sessions?.[botId] !== targetSid || switches.has(targetSid) || rt.isRoomMemberActive?.(room.id, botId) === true,
+            snapshot: () => {
+              const hadSessionsObj = Object.hasOwn(room, 'sessions')
+              const prevSessionsObj = room.sessions
+              const hadBotSession = prevSessionsObj != null && Object.hasOwn(prevSessionsObj, botId)
+              const prevBotSession = prevSessionsObj?.[botId]
+              const hadSeenObj = Object.hasOwn(room, 'seen')
+              const prevSeenObj = room.seen
+              const hadBotSeen = prevSeenObj != null && Object.hasOwn(prevSeenObj, botId)
+              const prevBotSeen = prevSeenObj?.[botId]
+              const hadFailuresObj = Object.hasOwn(bot, 'failures')
+              const prevFailuresObj = bot.failures
+              const hadSidFailure = prevFailuresObj != null && Object.hasOwn(prevFailuresObj, targetSid)
+              const prevSidFailure = prevFailuresObj?.[targetSid]
+              return () => {
+                if (!hadSessionsObj) delete room.sessions
+                else {
+                  room.sessions = prevSessionsObj
+                  if (prevSessionsObj != null) {
+                    if (hadBotSession) prevSessionsObj[botId] = prevBotSession
+                    else delete prevSessionsObj[botId]
+                  }
+                }
+                if (!hadSeenObj) delete room.seen
+                else {
+                  room.seen = prevSeenObj
+                  if (prevSeenObj != null) {
+                    if (hadBotSeen) prevSeenObj[botId] = prevBotSeen
+                    else delete prevSeenObj[botId]
+                  }
+                }
+                if (!hadFailuresObj) delete bot.failures
+                else {
+                  bot.failures = prevFailuresObj
+                  if (prevFailuresObj != null) {
+                    if (hadSidFailure) prevFailuresObj[targetSid] = prevSidFailure
+                    else delete prevFailuresObj[targetSid]
+                  }
+                }
+              }
+            },
+            apply: () => {
+              if (room.sessions) delete room.sessions[botId]
+              room.seen ??= {}
+              const liveSeen = Number.isInteger(room.seen[botId]) ? room.seen[botId] : 0
+              room.seen[botId] = Math.max(liveSeen, anchorSeq)
+              if (bot.failures?.[targetSid] !== undefined) {
+                delete bot.failures[targetSid]
+                if (Object.keys(bot.failures).length === 0) delete bot.failures
+              }
+            },
+          })
+          if (!outcome.committed) {
+            if (memberGone(botId)) continue
+            const reason = switches.has(targetSid)
+              ? 'switching'
+              : rt.isRoomMemberActive?.(room.id, botId) === true
+                ? 'busy'
+                : 'failed'
+            skipped.push({ botId, name: bot.name, reason })
+            continue
           }
-          if (bot.failures?.[targetSid] !== undefined) {
-            delete bot.failures[targetSid]
-            if (Object.keys(bot.failures).length === 0) delete bot.failures
-          }
-          seenDirty = true
+          // Tear down local/in-memory state only after the retired session pointer is durable on disk.
+          rt.groupOwners?.delete(targetSid)
+          rt.cancelGroupSecretRequests?.(room.id, botId, [targetSid, ...(room.segments?.[botId] ?? []).map(part => part.sessionId)])
+          rt.cancelApprovals?.(targetSid)
+          rt.renewMemory?.(targetSid)
+          await rt.closeLocalAgentSession?.(targetSid)?.catch(closeError => rt.warn('ds-bot: the local agent of retired group part %s did not stop: %s', targetSid, closeError))
+          rt.forgetLocalAgentSession?.(targetSid)
+          forgetSessionParts(targetSid)
+          rt.forgetSessionTurn?.(targetSid)
+          rt.forgetSessionModel?.(targetSid)
+          rt.forgetSessionChanges?.(targetSid)
+          rt.releaseSession?.(targetSid, { reason: 'group-new-part' })
+          void ctx.workspaceRegistry.archiveSession(targetSid, { stopActivity: true }).catch(() => {})
           switched.push({ botId, name: bot.name, previousSessionId: targetSid, sessionId: null, recovered: true })
           continue
         }
-        if (rt.roomOf(room.id) !== room || rt.deletingRooms?.has(room.id) || !room.members.includes(botId) || room.sessions?.[botId] !== targetSid) continue
+        if (memberGone(botId) || room.sessions?.[botId] !== targetSid) continue
         if (switches.has(targetSid)) {
           skipped.push({ botId, name: bot.name, reason: 'switching' })
           continue
@@ -7170,16 +7350,20 @@ export function install(rt) {
         if (bot.failures?.[targetSid] !== undefined) {
           delete bot.failures[targetSid]
           if (Object.keys(bot.failures).length === 0) delete bot.failures
-          seenDirty = true
+          await rt.save().catch(saveError => rt.warn('ds-bot: clearing failure record for %s failed: %s', targetSid, saveError))
         }
         const nextId = rt.roomOf(room.id)?.sessions?.[botId] ?? null
         switched.push({ botId, name: bot.name, previousSessionId: targetSid, sessionId: nextId })
+      } catch (error) {
+        if (error?.code === 'bot/read-only') throw error
+        rt.warn('ds-bot: group /new-part for %s in %s failed: %s', bot.name, room.name, error)
+        skipped.push({ botId, name: bot.name, reason: 'failed' })
       } finally {
-        groupNewPartLocks.delete(lockKey)
+        if (groupNewPartLocks.get(lockKey) === lockPromise) groupNewPartLocks.delete(lockKey)
+        releaseLock()
       }
     }
 
-    if (seenDirty) await rt.save()
     if (switched.length > 0) rt.notifyLive?.()
     return { roomId: room.id, explicit, switched, alreadyClean, skipped }
   }
@@ -7300,7 +7484,7 @@ export function install(rt) {
     }
   }
 
-  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, hasHeldPartDelivery, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverGroupNewPart, recoverMissingSession, redriveInbox, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearToolHistoryRecovery })
+  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, hasHeldPartDelivery, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverGroupNewPart, waitForGroupNewPart, recoverMissingSession, redriveInbox, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearToolHistoryRecovery })
 }
 
 export function partsRoutes(rt) {

@@ -1744,6 +1744,8 @@ export interface HostRuntime {
   userQuestionsView: any
   /** @owner src/host/roster.js */
   userWrote: any
+  /** @owner src/host/parts.js */
+  waitForGroupNewPart: any
   /** @owner src/host/models.js */
   waitForModel: any
   /** @owner src/host/store.js */
