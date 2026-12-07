@@ -56451,17 +56451,28 @@ function TechnicalDetails({ facts: facts2 }) {
     (0, import_react48.createElement)("button", { type: "button", className: "bt-mini bt-fail-copy", onClick: copy2 }, copied ? (0, import_react48.createElement)(CheckIcon) : (0, import_react48.createElement)(CopyIcon), copied ? t("Copied") : t("Copy"))
   );
 }
-var FAILURE_ROSTER_FIELDS = ["byId", "bots", "models", "defaultModel", "exchangeTurns"];
+var FAILURE_ROSTER_FIELDS = ["byId", "rooms", "models", "defaultModel", "exchangeTurns"];
 function blockedForFailure(bot, code, sessionId) {
   const blocked = bot?.blocked;
   return blocked != null && blocked.code === code && (blocked.sessionId === void 0 || blocked.sessionId === sessionId) ? blocked : void 0;
+}
+function retryShownForFailure(bot, code, sessionId) {
+  const blocked = CREDENTIAL_CODES.has(code) && bot?.blocked?.code === code ? bot.blocked : blockedForFailure(bot, code, sessionId);
+  return retryShown(code, blocked);
+}
+function groupFailureOwner(roster, sessionId) {
+  for (const room2 of roster.rooms ?? []) {
+    const member = Object.entries(room2.memberSessions ?? {}).find(([, current2]) => current2 === sessionId);
+    if (member !== void 0) return { bot: roster.byId?.[member[0]], roomId: room2.id };
+  }
+  return void 0;
 }
 function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
   const roster = useRosterPick(useRoster, FAILURE_ROSTER_FIELDS);
   const failRow = node?.data ?? {};
   const chatBot = roster.byId?.[sessionId];
-  const groupBot = chatBot === void 0 ? roster.bots?.find((bot2) => bot2.blocked?.roomId !== void 0 && bot2.blocked.sessionId === sessionId) : void 0;
-  const bot = chatBot ?? groupBot;
+  const groupOwner = chatBot === void 0 ? groupFailureOwner(roster, sessionId) : void 0;
+  const bot = chatBot ?? groupOwner?.bot;
   const host = bot?.failures?.[sessionId];
   const data = host !== void 0 && host.turn === failRow.turn ? { ...failRow, ...host } : failRow;
   const later = useTurnClock((state) => Object.keys(state[sessionId] ?? {}).some((turn) => Number(turn) > data.turn));
@@ -56479,7 +56490,7 @@ function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
   const text = failureText(data.code, { name: bot?.name ?? t("This Bot"), provider: providerName(roster, provider), status });
   const reason = shouldShowProviderReason(data.code, status) ? extractProviderReason(data.message, data.code, status) : "";
   const facts2 = failureFacts(data, blocked);
-  const current2 = bot !== void 0 && (currentPart(bot) === sessionId || groupBot === bot) && !later;
+  const current2 = bot !== void 0 && (currentPart(bot) === sessionId || groupOwner !== void 0) && !later;
   const moveToAccount = () => {
     const model = accountModel(roster);
     if (model === void 0) {
@@ -56552,12 +56563,12 @@ function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
   const repeatedCount = Number.isInteger(data.consecutive) ? data.consecutive : 1;
   const repeatedCleanPart = !fixes.includes("new-part") && repeatedCount >= 2 && isConsecutiveRecoverableCode(data.code, status) && typeof actions.newPart === "function";
   const asked = isHiddenTurn(roster, sessionId, data.turn);
-  const retrying = !asked && typeof actions.resume === "function" && retryShown(data.code, blocked);
+  const retrying = !asked && typeof actions.resume === "function" && retryShownForFailure(bot, data.code, sessionId);
   const retryFirst = retrying && (fixes.length === 0 || CREDENTIAL_CODES.has(data.code));
   const resume = () => {
     setRetry("busy");
     setError("");
-    void Promise.resolve(actions.resume(bot.id, { sessionId, roomId: groupBot?.blocked.roomId })).then(() => setRetry("sent"), (failure) => {
+    void Promise.resolve(actions.resume(bot.id, { sessionId, roomId: groupOwner?.roomId })).then(() => setRetry("sent"), (failure) => {
       setRetry("idle");
       setError(hostText(failure?.message ?? String(failure)));
     });

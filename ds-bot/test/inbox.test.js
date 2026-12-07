@@ -3,6 +3,25 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { openHost, team } from './inbox-team.js'
 
+test('the roster maps current group member sessions independently of credential blocks', async (t) => {
+  const state = team()
+  state.rooms.desk.segments = { writer: [{ sessionId: 'desk-writer-old' }] }
+  state.rooms.desk.sessions.former = 'desk-former'
+  const { call, ctx, rt } = openHost(t, state)
+  ctx.workspaceRegistry = { archiveSession: async () => {} }
+  const roster = await call('state')
+  assert.equal(roster.ok, true)
+  const desk = roster.value.rooms.find(room => room.id === 'desk')
+  assert.equal(desk.memberSessions?.writer, 'desk-writer')
+  assert.equal(desk.memberSessions?.former, undefined)
+  assert.ok(!Object.values(desk.memberSessions).includes('desk-writer-old'))
+
+  rt.retireGroupSession(rt.roomOf('desk'), 'writer')
+  await rt.save()
+  const next = await call('state')
+  assert.equal(next.value.rooms.find(room => room.id === 'desk').memberSessions?.writer, undefined)
+})
+
 test('concurrent group Retries share the cold Session window and release it after delivery', { timeout: 3000 }, async (t) => {
   const state = team()
   const target = { roomId: 'desk', sessionId: 'desk-writer' }

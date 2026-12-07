@@ -707,7 +707,7 @@ export function Chat({ sessionId, team, registry, classic = false, sessionContro
     if (botId && typeof actions.resume === 'function') return () => actions.resume(botId, { sessionId: activeSessionId })
     if (isAgent) return () => send(t('Continue'))
     return null
-  }, [readOnly, isRoom, botId, isAgent, actions, send])
+  }, [readOnly, isRoom, botId, isAgent, activeSessionId, actions, send])
 
   const activeChatId = hooks.useRoster(r => chatOfSession(r, composerSessionId)?.id ?? null)
   const activeChatKey = activeChatId ?? composerSessionId
