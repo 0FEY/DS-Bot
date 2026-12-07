@@ -495,3 +495,71 @@ test('a group chat header mounts the approval bar in the top island and answers 
   const taskCards = findAll(withBackground, node => node.props?.className === 'bt-task-focus-card')
   assert.ok(taskCards.every(card => !JSON.stringify(card).includes('ap-front')), 'the foreground request is not duplicated in the task deck')
 })
+
+test('the header island carries member work with the capsule jumps, merged with approvals', () => {
+  const room = { id: 'r1', name: 'Ops', members: ['a', 'b'] }
+  const groupRoster = {
+    byId: { a: { id: 'a', name: 'Chief', sessionId: 'a' }, b: { id: 'b', name: 'Scout', sessionId: 'b' } },
+    roomsById: { r1: room }, bots: [], exchangeTurns: {}, questions: {},
+  }
+  const expand = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return node
+    if (Array.isArray(node)) return node.map(expand)
+    if (typeof node.type === 'function') return expand(node.type({ ...node.props, children: node.children }))
+    return { ...node, children: (node.children ?? []).map(expand) }
+  }
+  const findAll = (node, match, out = []) => {
+    if (node === null || node === undefined || typeof node !== 'object') return out
+    if (Array.isArray(node)) { node.forEach(item => findAll(item, match, out)); return out }
+    if (match(node)) out.push(node)
+    for (const child of node.children ?? []) findAll(child, match, out)
+    return out
+  }
+  const textOf = (node) => {
+    if (node === null || node === undefined || typeof node === 'boolean') return ''
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    return (node.children ?? []).map(textOf).join('')
+  }
+  const render = (sessionId, work, ui = {}, computer = { asks: {} }, actions = {}) => expand(HeaderPill({
+    sessionId,
+    useRoster: hook(groupRoster),
+    useSessions: hook({ byId: {} }),
+    useSessionStatus: hook(new Map()),
+    useSession: hook({}),
+    useActivity: hook({}),
+    useMemoryNews: hook({}),
+    useTurnClock: hook({}),
+    useUi: hook(ui),
+    useLive: hook({}),
+    useWork: hook(work),
+    useComputer: hook(computer),
+    actions: { beginVisit() {}, endVisit() {}, ...actions },
+  }))
+  const memberBars = tree => findAll(tree, node => node.props?.['data-member-work'] !== undefined)
+
+  const activityCalls = []
+  const working = { bots: {}, rooms: { r1: [{ botId: 'a', since: 10, tool: 'pwsh' }] }, approvals: [] }
+  const groupTree = render('r1', working, {}, undefined, { openGroupActivity: (...args) => activityCalls.push(args) })
+  assert.equal(memberBars(groupTree).length, 1)
+  assert.ok(textOf(memberBars(groupTree)[0]).includes('Chief · Running shell commands…'))
+  memberBars(groupTree)[0].props.onClick()
+  assert.deepEqual(activityCalls, [['r1', 'a', 10, false]])
+
+  const sessionCalls = []
+  const botTree = render('a', { bots: { a: { since: 10, roomId: 'r1', tool: 'pwsh' } }, rooms: working.rooms, approvals: [] }, {}, undefined, { openSession: id => sessionCalls.push(id) })
+  assert.equal(memberBars(botTree).length, 1)
+  assert.ok(textOf(memberBars(botTree)[0]).includes('in Ops · Running shell commands…'))
+  memberBars(botTree)[0].props.onClick()
+  assert.deepEqual(sessionCalls, ['r1'])
+
+  const approvalOnly = render('r1', { bots: {}, rooms: {}, approvals: [{ id: 'ap1', botId: 'a', roomId: 'r1', answerable: true, at: 1 }] })
+  assert.equal(findAll(approvalOnly, node => node.props?.className === 'bt-apv-bar').length, 1)
+  assert.equal(memberBars(approvalOnly).length, 0, 'the approval pod already carries waiting members')
+
+  const both = render('r1', { bots: {}, rooms: working.rooms, approvals: [{ id: 'ap1', botId: 'b', roomId: 'r1', answerable: true, at: 1 }] })
+  assert.equal(findAll(both, node => node.props?.className === 'bt-apv-bar').length, 1)
+  assert.equal(memberBars(both).length, 1)
+  assert.equal(textOf(memberBars(both)[0]).includes('waiting for your approval'), false, 'waiting text is merged into the approval pod')
+  assert.ok(textOf(memberBars(both)[0]).includes('Chief · Running shell commands…'))
+})

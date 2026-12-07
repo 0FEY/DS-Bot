@@ -8,7 +8,7 @@ import { ActivityIndicator } from './activity-row.js'
 import { clockLabel, EarlierParts, newDividerIn, openingTurn, unseenSince } from './cells.js'
 import { GoalIsland, goalView } from './goal.js'
 import { LearningIslandPod, usePendingLearning } from './learning-card.js'
-import { ApprovalIslandPod, roomApprovals } from './member-status.js'
+import { ApprovalIslandPod, MemberWorkIslandPod, memberWorkModel, roomApprovals } from './member-status.js'
 import { Modal } from './dsh-primitives.js'
 import { OverlayBoundary } from './overlay-boundary.js'
 import { hasActiveTodos, TodoIslandPod } from './todo-island.js'
@@ -209,7 +209,38 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
     }
     return []
   }, [room, bot, workApprovalsKey, computerAsksKey, roster, shownCardsSession, shownCardsPart])
+  // The member-work pod needs only the slices of work that belong here: this room's
+  // entries and approvals, or the groups this Bot works in. Selecting them as JSON
+  // keeps unrelated group work from redrawing the header.
+  const memberWorkKey = useWork?.((work) => {
+    if (room) {
+      return JSON.stringify({
+        rooms: { [room.id]: work?.rooms?.[room.id] ?? [] },
+        approvals: (work?.approvals ?? []).filter(entry => entry.roomId === undefined || entry.roomId === room.id),
+      })
+    }
+    if (bot) {
+      const rooms = {}
+      for (const [roomId, entries] of Object.entries(work?.rooms ?? {})) {
+        const mine = (entries ?? []).filter(entry => entry.botId === bot.id)
+        if (mine.length > 0) rooms[roomId] = mine
+      }
+      return JSON.stringify({
+        bots: work?.bots?.[bot.id] === undefined ? {} : { [bot.id]: work.bots[bot.id] },
+        rooms,
+        approvals: [],
+      })
+    }
+    return ''
+  }) ?? ''
+  const memberWork = useMemo(() => (memberWorkKey ? JSON.parse(memberWorkKey) : null), [memberWorkKey])
+  const memberComputer = useMemo(() => ({ asks: computerAsksKey ? JSON.parse(computerAsksKey) : {} }), [computerAsksKey])
   const view = goal ? goalView(goal, { roster, roomWork }) : null
+  const memberModel = !away && memberWork ? memberWorkModel(sessionId, roster, memberWork, memberComputer, {
+    approvalsMerged: room !== undefined && approvals.length > 0,
+    coveredFaces: room !== undefined ? (view?.faces ?? []).map(face => face.bot?.id).filter(Boolean) : [],
+  }) : null
+  const showMemberWork = memberModel !== null
   const goalShown = room !== undefined && !away && goal !== undefined
   const subjectId = bot?.id ?? room?.id ?? sessionId
   const detailsOpen = useUi(state => Boolean(state.details) && (state.details === sessionId || (roster.byId[state.details]?.id ?? roster.roomsById[state.details]?.id ?? state.details) === subjectId))
@@ -290,6 +321,11 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
   const todoOpen = openExtraPod === 'todo' && showTodos
   const extraPods = [
     connStatus ? { id: 'connection', node: h(ConnectionIslandPod, { status: connStatus, onReconnect }), open: false } : null,
+    showMemberWork ? {
+      id: 'member-work',
+      node: h(MemberWorkIslandPod, { model: memberModel, roster, actions }),
+      open: false,
+    } : null,
     showLearning ? {
       id: 'learning',
       node: h(LearningIslandPod, {
