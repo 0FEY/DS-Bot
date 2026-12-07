@@ -2019,7 +2019,12 @@ export function install(rt) {
     }
     const assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
     const finish = assembler.finish
-    if (finish.kind === 'error' || finish.kind === 'aborted') throw new Error(finish.failure?.message ?? finish.kind)
+    if (finish.kind === 'error' || finish.kind === 'aborted') {
+      const err = new Error(finish.failure?.message ?? finish.kind)
+      if (finish.failure?.code !== undefined) err.code = finish.failure.code
+      if (finish.failure?.status !== undefined) err.status = finish.failure.status
+      throw err
+    }
     return parseDecision(assembler.blocks().filter(block => block.type === 'text').map(block => block.text).join('\n'))
   }
 
@@ -3739,24 +3744,40 @@ export function install(rt) {
         const orphanPending = await retireOrphanFresh(sessionId, owner)
         if (orphanPending) retryNeeded = true
         let wokeNow = false
-        if (owner.contentBlocked !== true && owner.woken !== true) {
-          const agent = await rt.resolveAgent(sessionId, partActivationOptions())
-          if (switches.has(sessionId)) continue
-          if (owner.toolHistoryRepair === true) {
-            const pending = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
-            const currentTurn = Math.max(lastTurnEnd(agent)?.data?.turn ?? 0, rt.live?.get(sessionId)?.turn ?? 0)
-            armToolHistoryRecovery(sessionId, {
-              minReleaseTurn: currentTurn + 1,
-              messages: pending,
-            })
-          }
+        if (owner.contentBlocked !== true && owner.woken !== true && owner.missing !== true) {
+          let agent
+          let sourceMissing = false
           try {
-            wake(agent)
+            agent = await rt.resolveAgent(sessionId, partActivationOptions())
+          } catch (error) {
+            if (isMissingSessionError(error)) sourceMissing = true
+            else throw error
+          }
+          if (sourceMissing) {
+            noteInfo('ds-bot: retiring missing switching part %s without wake', sessionId)
             if (orphanPending) {
+              owner.missing = true
               owner.woken = true
               wokeNow = true
             }
-          } catch (error) { rt.warn('ds-bot: part %s could not be woken for its kept input: %s', sessionId, error) }
+          } else {
+            if (switches.has(sessionId)) continue
+            if (owner.toolHistoryRepair === true) {
+              const pending = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
+              const currentTurn = Math.max(lastTurnEnd(agent)?.data?.turn ?? 0, rt.live?.get(sessionId)?.turn ?? 0)
+              armToolHistoryRecovery(sessionId, {
+                minReleaseTurn: currentTurn + 1,
+                messages: pending,
+              })
+            }
+            try {
+              wake(agent)
+              if (orphanPending) {
+                owner.woken = true
+                wokeNow = true
+              }
+            } catch (error) { rt.warn('ds-bot: part %s could not be woken for its kept input: %s', sessionId, error) }
+          }
         }
         if (!orphanPending) {
           delete state.switching[sessionId]
@@ -3801,6 +3822,13 @@ export function install(rt) {
           if (entry.owner.handoffPending === true
             && (error?.code === 'SESSION_QUERY_CORRUPT_SESSION' || rt.isCorruptSessionError?.(error))) {
             entry.sourceCorrupt = true
+            entry.held = []
+            continue
+          }
+          // A source session that no longer exists in the engine cannot be opened or archived
+          // on retries; treat it as missing so handoff/cleanup finishes instead of looping forever.
+          if (isMissingSessionError(error)) {
+            entry.sourceMissing = true
             entry.held = []
             continue
           }
@@ -3936,7 +3964,7 @@ export function install(rt) {
         for (const entry of locked) activeHeldSources.delete(entry.sessionId)
       }
 
-      for (const { sessionId, owner } of ready) {
+      for (const { sessionId, owner, sourceMissing } of ready) {
         try {
           // If the destination switched or started switching while handoff/forward ran,
           // defer silent-note/schedule migration and archive rather than moving reminders
@@ -3946,13 +3974,18 @@ export function install(rt) {
             retryNeeded = true
             continue
           }
-          if (owner.missing === true) {
+          if (owner.missing === true || sourceMissing === true) {
+            if (sourceMissing === true && owner.missing !== true) {
+              noteInfo('ds-bot: settled switching part %s whose source session is missing; moved to %s', sessionId, target)
+            }
             if (target !== undefined && rt.botOf(owner.botId) !== undefined) {
               await rt.moveSilentNotes?.(sessionId, target, { awaitFlush: true, rethrow: true })
               await rt.moveSchedules?.(sessionId, target, {
                 resolveTarget: () => threadTargetOf(sessionId, owner),
               })
             }
+            rt.forgetLocalAgentSession?.(sessionId)
+            rt.releaseSession?.(sessionId, { reason: 'part-switched' })
             delete state.switching[sessionId]
             await rt.save()
             continue

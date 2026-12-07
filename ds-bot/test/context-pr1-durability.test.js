@@ -2517,3 +2517,47 @@ test('immediate handoff claim during moveOn still forwards parked prompts ahead 
     assert.deepEqual(second.archived, [['b', { stopActivity: true }]])
   }
 })
+
+test('held recovery clears missing source sessions (byTarget and samePart) without infinite session/not-found retry loops', async (t) => {
+  const host = makeSwitchFixture()
+  t.after(host.stop)
+  await host.rt.load()
+
+  const warnings = []
+  host.rt.warn = (...args) => warnings.push(args)
+  let movedSilentNotes = 0
+  let movedSchedules = 0
+  let released = []
+  host.rt.moveSilentNotes = async () => { movedSilentNotes += 1 }
+  host.rt.moveSchedules = async () => { movedSchedules += 1 }
+  host.rt.releaseSession = (sid, info) => released.push([sid, info])
+
+  // 1. byTarget: old part 'b' has moved to 's1', but 'b' no longer exists in DSH.
+  host.rt.state.bots.b.sessionId = 's1'
+  host.rt.state.bots.b.segments = [{ number: 1, sessionId: 'b', note: 'Saved handoff note.' }, { number: 2, sessionId: 's1' }]
+  host.rt.state.switching.b = { botId: 'b', handoffPending: true, handoffMeta: { resume: false } }
+  const origResolve = host.rt.resolveAgent
+  host.rt.resolveAgent = async (sid, opts) => {
+    if (sid === 'b' || sid === 'ghost-same') {
+      throw Object.assign(new Error(`session "${sid}" not found`), { code: 'session/not-found' })
+    }
+    return origResolve(sid, opts)
+  }
+  await host.rt.save()
+  await host.rt.heldBack()
+
+  assert.equal(host.state().switching.b, undefined, 'missing byTarget source should settle and clear state.switching')
+  assert.equal(movedSilentNotes, 1)
+  assert.equal(movedSchedules, 1)
+  assert.deepEqual(released, [['b', { reason: 'part-switched' }]])
+  assert.equal(warnings.length, 0, 'missing source must not emit repeated handOnHeld warnings')
+
+  // 2. samePart: switching entry points to itself, and that session is already gone.
+  host.rt.state.bots.ghost = { id: 'ghost', name: 'Ghost', sessionId: 'ghost-same', segments: [{ number: 1, sessionId: 'ghost-same' }] }
+  host.rt.state.switching['ghost-same'] = { botId: 'ghost' }
+  await host.rt.save()
+  await host.rt.heldBack()
+
+  assert.equal(host.state().switching['ghost-same'], undefined, 'missing samePart source should clear state.switching')
+  assert.equal(warnings.length, 0, 'missing samePart source must not emit repeated handOnHeld warnings')
+})
