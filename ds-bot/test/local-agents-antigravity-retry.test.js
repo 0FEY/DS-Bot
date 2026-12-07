@@ -98,6 +98,21 @@ async function rmrf(path) {
   }
 }
 
+async function teardown(dispose, dir) {
+  let firstError
+  try {
+    await dispose()
+  } catch (error) {
+    firstError = error
+  }
+  try {
+    await rmrf(dir)
+  } catch (error) {
+    firstError ??= error
+  }
+  if (firstError !== undefined) throw firstError
+}
+
 // Delivering one injected CLI line to live.push() is a chain of promise
 // continuations in the session pump; flushing the microtask queue a few times
 // is a deterministic hand-off.
@@ -146,10 +161,7 @@ function wireAdapter(t, { turnIdleGraceMs } = {}) {
     acpArgs: ['--record', join(dir, 'requests.jsonl')],
     cwdFor: async () => dir,
   })
-  t.after(async () => {
-    await adapter.dispose()
-    await rmrf(dir)
-  })
+  t.after(() => teardown(() => adapter.dispose(), dir))
   return { clock, dir, adapter }
 }
 
@@ -259,10 +271,7 @@ test('an injected idleCloseMs drops the spec grace unless turnIdleGraceMs is inj
       acpArgs: ['--record', join(dir, 'requests.jsonl')],
       cwdFor: async () => dir,
     })
-    t.after(async () => {
-      await adapter.dispose()
-      await rmrf(dir)
-    })
+    t.after(() => teardown(() => adapter.dispose(), dir))
     const { pending } = await startHangingTurn(adapter, { dir })
     const live = adapter.live.get('s1')
     const deadline = 400 + (turnIdleGraceMs ?? 0)
@@ -291,10 +300,7 @@ test('invalid injected turnIdleGraceMs values fall back instead of corrupting th
       acpArgs: ['--record', join(dir, 'requests.jsonl')],
       cwdFor: async () => dir,
     })
-    t.after(async () => {
-      await adapter.dispose()
-      await rmrf(dir)
-    })
+    t.after(() => teardown(() => adapter.dispose(), dir))
     const { pending } = await startHangingTurn(adapter, { dir })
     const live = adapter.live.get('s1')
     // An invalid value validates out, so no grace applies over the injected

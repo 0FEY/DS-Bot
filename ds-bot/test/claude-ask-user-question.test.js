@@ -171,6 +171,23 @@ async function rmrf(path) {
   }
 }
 
+async function teardown(disposers, dir) {
+  let firstError
+  for (const dispose of disposers) {
+    try {
+      await dispose()
+    } catch (error) {
+      firstError ??= error
+    }
+  }
+  try {
+    await rmrf(dir)
+  } catch (error) {
+    firstError ??= error
+  }
+  if (firstError !== undefined) throw firstError
+}
+
 test('claude: spawn argv includes --disallowedTools AskUserQuestion with and without MCP (#3315)', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-claude-askuser-argv-'))
   const scriptPath = writeFakeClaude(dir)
@@ -179,10 +196,7 @@ test('claude: spawn argv includes --disallowedTools AskUserQuestion with and wit
     { name: 'Claude Code', kind: 'claude', command: process.execPath, args: [scriptPath] },
     { findExecutable: path => path },
   )
-  t.after(async () => {
-    await engine.close()
-    await rmrf(dir)
-  })
+  t.after(() => teardown([() => engine.close()], dir))
 
   // Case 1: with MCP configured
   const sWithMcp = await engine.open('s-with-mcp', {
@@ -225,10 +239,7 @@ test('claude: older CLI rejecting --disallowedTools falls back cleanly once with
     env: { REJECT_DISALLOWED_TOOLS: '1', FAKE_CLAUDE_LOG: logPath },
   })
   const fallbackDisposers = [() => adapter.dispose()]
-  t.after(async () => {
-    for (const dispose of fallbackDisposers) await dispose()
-    await rmrf(dir)
-  })
+  t.after(() => teardown(fallbackDisposers, dir))
 
   const out = await collect(adapter.stream({
     provider: 'local-claude-code',
@@ -281,10 +292,7 @@ test('claude: can_use_tool for AskUserQuestion is denied immediately without an 
     { name: 'Claude Code', kind: 'claude', command: process.execPath, args: [scriptPath] },
     { findExecutable: path => path },
   )
-  t.after(async () => {
-    await engine.close()
-    await rmrf(dir)
-  })
+  t.after(() => teardown([() => engine.close()], dir))
 
   // Case 1: MCP active — denies with guidance to use ask_user (mcp__dsbot__ask_user)
   const sMcp = await engine.open('s-mcp', {
@@ -333,10 +341,7 @@ test('claude: adapter denies AskUserQuestion even under workspace-write and full
   // FIRST and the directory is removed LAST, inside this one hook, so Windows
   // never sees a live CLI child pinning the directory during the delete.
   const disposers = []
-  t.after(async () => {
-    for (const dispose of disposers) await dispose()
-    await rmrf(dir)
-  })
+  t.after(() => teardown(disposers, dir))
 
   for (const preset of ['workspace-write', 'full-access']) {
     const { adapter } = makeClaudeAdapter({
@@ -367,10 +372,7 @@ test('claude: normal tool can_use_tool requests (Bash, Edit) still emit permissi
   const dir = mkdtempSync(join(tmpdir(), 'dsb-claude-askuser-normal-'))
   const scriptPath = writeFakeClaude(dir)
   const { adapter } = makeClaudeAdapter({ scriptPath, cwd: dir, preset: 'workspace-write' })
-  t.after(async () => {
-    await adapter.dispose()
-    await rmrf(dir)
-  })
+  t.after(() => teardown([() => adapter.dispose()], dir))
 
   // Bash -> approve_agent_action -> allow
   const bashAsk = await collect(adapter.stream({
