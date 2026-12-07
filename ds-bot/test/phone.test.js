@@ -89,6 +89,8 @@ test('a phone pairs with the QR code and calls the same endpoints as the window'
   assert.equal(refused.error.code, 'bot/refused')
   const quota = await link.client.rpc('bot', { endpoint: 'local-agent-quota', payload: { route: 'local-antigravity' } })
   assert.equal(quota.error.code, 'bot/refused')
+  const quotas = await link.client.rpc('bot', { endpoint: 'local-agent-quotas', payload: {} })
+  assert.equal(quotas.error.code, 'bot/refused')
   // Migrated domain routes stay subject to the same remote boundary over the live link.
   const diag = await link.client.rpc('bot', { endpoint: 'diagnostics', payload: {} })
   assert.equal(diag.ok, true)
@@ -129,6 +131,9 @@ test('local agent quota is readable in a read-only computer window', async t => 
   const quota = await call('local-agent-quota', { route: 'local-claude-code', refresh: true })
   assert.equal(quota.ok, true)
   assert.equal(quota.value.status, 'unsupported')
+  const quotas = await call('local-agent-quotas', { cachedOnly: true })
+  assert.equal(quotas.ok, true)
+  assert.equal(typeof quotas.value.quotas, 'object')
 })
 
 test('a browser pairs with its own code and is listed by authenticated kind', async (t) => {
@@ -263,7 +268,7 @@ test('the host enforces a default-deny browser allowlist across every channel ro
     'secret-encrypt', 'secret-decrypt', 'secret-unlock', 'secret-store',
     'provider-models', 'provider-save', 'provider-detail', 'provider-add', 'provider-key', 'provider-remove',
     'im-add', 'im-update', 'im-remove', 'im-pair', 'im-unpair', 'im-chat', 'im-retry', 'im-login-start', 'im-login-wait',
-    'local-agents', 'local-agent-models', 'local-agent-quota', 'local-agent-refresh', 'local-agent-add', 'local-agent-update', 'local-agent-remove',
+    'local-agents', 'local-agent-models', 'local-agent-quota', 'local-agent-quotas', 'local-agent-refresh', 'local-agent-add', 'local-agent-update', 'local-agent-remove',
     'mail-account-add', 'mail-account-remove', 'mail-rule-set', 'mail-send-answer', 'mail-sign-in-code',
     ...computerRoutes,
     'future-unlisted-endpoint',
