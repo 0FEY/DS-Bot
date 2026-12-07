@@ -3,7 +3,7 @@ import { BotAvatar } from './mark.js'
 import { useDockHold } from './card-hold.js'
 import { heldCardKey } from './sources.js'
 import { CellEmpty } from './cell-empty.js'
-import { ViewCard } from './ui/card.js'
+import { DeepView } from './ui/deep-view.js'
 import { AppAccessCard } from './approval-card.js'
 import { lookOf } from './characters.js'
 import { inkFill } from './inks.js'
@@ -257,7 +257,7 @@ export function PendingComputerHandoff({ sessionId, bot, hold, actions, inline }
     await actions.computerTakeover(bot.id)
     actions.showDetails?.(sessionId, 'computer')
   }, false)
-  return h(ViewCard, {
+  return h(DeepView, {
     mode: inline ? 'inline' : 'dock',
     className: 'bt-handoff',
     titleId,
@@ -300,7 +300,7 @@ export function SettledComputerHandoff({ handoff }) {
   const skipped = handoff.outcome === 'skipped'
   const returned = handoff.outcome === 'returned'
   const title = t(HANDOFF_TITLES[handoff.reason] ?? HANDOFF_TITLES.other)
-  return h(ViewCard, {
+  return h(DeepView, {
     settled: true,
     title,
     dismissed: skipped,

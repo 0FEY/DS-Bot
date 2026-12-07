@@ -1,19 +1,19 @@
-// ViewCard: DS Bot's ONE card, plus `CardShell` (collapsible tool/status row) and
+// DeepView: DS Bot's ONE card, plus `DeepViewRow` (collapsible tool/status row) and
 // `CardDock` (the stack above the composer).
 //
-// Every request card renders through ViewCard — a show_view blueprint and every host
+// Every request card renders through DeepView — a show_view blueprint and every host
 // card (ask_user, approvals, secrets, connectors, handoffs, app access, work-pause,
 // learning proposals, classic plan/questions, the model key card) alike — pending or
 // settled, inline in the transcript or raised in the composer dock:
 //
-//   h(ViewCard, { title, buttons, raised }, body)                // a host card
-//   h(ViewCard, { settled: true, title, badge, ... }, detail)    // its settled form
-//   h(ViewCard, { title, view, onSubmit, onDismiss, raised })    // a show_view blueprint
+//   h(DeepView, { title, buttons, raised }, body)                // a host card
+//   h(DeepView, { settled: true, title, badge, ... }, detail)    // its settled form
+//   h(DeepView, { title, view, onSubmit, onDismiss, raised })    // a show_view blueprint
 //
-// A blueprint draws its body with deep-view inside this same frame; `../view-card.js`
-// plugs that renderer in (and re-exports ViewCard), so a host-only card never loads
+// A blueprint draws its body with deep-view inside this same frame; `../deep-view-blueprint.js`
+// plugs that renderer in (and re-exports DeepView), so a host-only card never loads
 // deep-view. Never build a card container of your own (`.bt-q` markup, a private
-// `*-card` shell, a new composer dock): extend ViewCard. ui-architecture-guard enforces it.
+// `*-card` shell, a new composer dock): extend DeepView. ui-architecture-guard enforces it.
 import { createElement as h, useId } from 'react'
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CloseIcon } from '../icons.js'
 import { t } from '../i18n.js'
@@ -230,13 +230,13 @@ function SettledFrame({
   return inline ? h('div', { className: 'bt-q-inline' }, body) : body
 }
 
-// show_view blueprints draw through the renderer view-card.js registers.
+// show_view blueprints draw through the renderer deep-view-blueprint.js registers.
 let blueprintCard = null
 export function setBlueprintCard(component) { blueprintCard = component }
 
-export function ViewCard(props) {
+export function DeepView(props) {
   if (props.view !== undefined) {
-    if (blueprintCard === null) throw new Error('ViewCard: import view-card.js to draw a show_view blueprint')
+    if (blueprintCard === null) throw new Error('DeepView: import deep-view-blueprint.js to draw a show_view blueprint')
     return h(blueprintCard, props)
   }
   const { settled = false, children, ...rest } = props
@@ -245,7 +245,7 @@ export function ViewCard(props) {
 }
 
 // Unified collapsible read-only / tool / status card shell.
-export function CardShell({
+export function DeepViewRow({
   icon = null,
   label,
   summary = null,

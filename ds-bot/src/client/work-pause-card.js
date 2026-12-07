@@ -1,6 +1,6 @@
 import { createElement as h, useId, useRef, useState } from 'react'
 import { t } from './i18n.js'
-import { ViewCard } from './ui/card.js'
+import { DeepView } from './ui/deep-view.js'
 
 // -------------------------------------------------------------------------
 // Paused Bot-to-Bot work card: shown above the composer (and inside the Bot
@@ -48,7 +48,7 @@ export function WorkPauseCard({ work, roster, actions, inline = false, showViewC
     }).finally(() => { busyRef.current = false })
   }
 
-  return h(ViewCard, {
+  return h(DeepView, {
     mode: inline ? 'inline' : 'dock',
     className: 'bt-work-pause',
     titleId,

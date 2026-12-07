@@ -438,7 +438,7 @@ test('WidgetDock isolates a throwing pending view internally and clears cleanly 
   const useHeldCards = sel => sel({})
 
   // Before transcript mounts (`drawn === false`), WidgetDock isolates the throwing view inside its own boundary
-  // using the real ViewCard shell without crashing or trapping an outer dock boundary.
+  // using the real DeepView shell without crashing or trapping an outer dock boundary.
   const beforeHandoff = render(react.createElement(WidgetDock, {
     sessionId: 's1',
     useRoster,
@@ -448,7 +448,7 @@ test('WidgetDock isolates a throwing pending view internally and clears cleanly 
   }))
   const fallbacks = collect(beforeHandoff, isCardErrorRoot)
   assert.equal(fallbacks.length, 1, 'WidgetDock isolates throwing view internally')
-  assert.ok(collect(beforeHandoff, n => typeof n.props?.className === 'string' && n.props.className.includes('dv-view')).length >= 1, 'fallback renders through real ViewCard')
+  assert.ok(collect(beforeHandoff, n => typeof n.props?.className === 'string' && n.props.className.includes('dv-view')).length >= 1, 'fallback renders through real DeepView')
 
   // Once the transcript mounts and ToolCell claims the callId (`drawn === true`), WidgetDock unmounts cleanly to null
   // instead of leaving a ghost error card floating above the composer.

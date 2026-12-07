@@ -40804,7 +40804,7 @@ function OverviewIcon() {
   );
 }
 
-// src/client/ui/card.js
+// src/client/ui/deep-view.js
 var import_react4 = require("react");
 var ACTION_CLASS = {
   primary: "bt-q-submit",
@@ -41021,16 +41021,16 @@ var blueprintCard = null;
 function setBlueprintCard(component) {
   blueprintCard = component;
 }
-function ViewCard(props) {
+function DeepView(props) {
   if (props.view !== void 0) {
-    if (blueprintCard === null) throw new Error("ViewCard: import view-card.js to draw a show_view blueprint");
+    if (blueprintCard === null) throw new Error("DeepView: import deep-view-blueprint.js to draw a show_view blueprint");
     return (0, import_react4.createElement)(blueprintCard, props);
   }
   const { settled = false, children, ...rest } = props;
   const kids = children === void 0 ? [] : Array.isArray(children) ? children : [children];
   return (0, import_react4.createElement)(settled ? SettledFrame : CardFrame, rest, ...kids);
 }
-function CardShell({
+function DeepViewRow({
   icon: icon3 = null,
   label,
   summary = null,
@@ -46883,7 +46883,7 @@ function useDockHold(sessionId, kind, requestId, actions, inline) {
   };
 }
 
-// src/client/view-card.js
+// src/client/deep-view-blueprint.js
 var import_react23 = require("react");
 var viewT = (key, params) => key === "Send" ? t("Send to Bot") : t(key, params);
 var VIEW_UI = { t: viewT, Markdown: import_dsh_client_ui_primitives.MarkdownText };
@@ -46964,9 +46964,9 @@ function BlueprintCard({ title, icon: icon3, footStart, view, onSubmit, onDismis
   const menu = viewHasCharts(view) ? (0, import_react23.createElement)(ChartMenu, { charts }) : null;
   const ariaLabel = title ? void 0 : t("View");
   if (settled) {
-    return (0, import_react23.createElement)(ViewCard, { settled: true, inline: false, className: classes, title: title || null, icon: icon3, badge: menu, answered: true, ariaLabel, summary: body });
+    return (0, import_react23.createElement)(DeepView, { settled: true, inline: false, className: classes, title: title || null, icon: icon3, badge: menu, answered: true, ariaLabel, summary: body });
   }
-  return (0, import_react23.createElement)(ViewCard, {
+  return (0, import_react23.createElement)(DeepView, {
     wrap: false,
     raised,
     className: classes,
@@ -46997,7 +46997,7 @@ var SafeViewCardHost = class extends BaseComponent {
     return { failed: true };
   }
   componentDidCatch(error) {
-    console.error("ds-bot: card error fallback ViewCard failed", error);
+    console.error("ds-bot: card error fallback DeepView failed", error);
   }
   render() {
     if (this.state?.failed) {
@@ -47028,7 +47028,7 @@ function renderCardErrorFallback({
     ]
   };
   const wrapClass = [raised ? "bt-q-dock" : "bt-q-inline", "bt-card-error", className].filter(Boolean).join(" ");
-  const card = (0, import_react25.createElement)(ViewCard, {
+  const card = (0, import_react25.createElement)(DeepView, {
     title: title || t("View"),
     view,
     raised,
@@ -47233,7 +47233,7 @@ function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, 
     raised && multi ? (0, import_react26.createElement)("div", { key: "multi", className: "bt-q-detail" }, t("Choose all that apply")) : null
   ].filter(Boolean);
   return (0, import_react26.createElement)(
-    ViewCard,
+    DeepView,
     {
       mode: raised ? "dock" : "inline",
       as: "form",
@@ -47366,7 +47366,7 @@ function SettledQuestion({ question, answer, closed }) {
   const fold = useFoldCard(cardRef, bodyRef, hasDetail);
   const badge = answered ? null : (0, import_react26.createElement)("span", { className: "bt-q-badge" }, closedLabel(closed));
   return (0, import_react26.createElement)(
-    ViewCard,
+    DeepView,
     {
       settled: true,
       inline: false,
@@ -47659,7 +47659,7 @@ function PendingHandoff({ sessionId, bot, hold, hooks, actions, inline }) {
     await actions.browserTakeover(bot.id);
     actions.openBrowser?.(bot.id);
   }, false);
-  return (0, import_react28.createElement)(ViewCard, {
+  return (0, import_react28.createElement)(DeepView, {
     mode: inline ? "inline" : "dock",
     className: "bt-handoff",
     titleId,
@@ -47711,7 +47711,7 @@ function SettledHandoff({ handoff }) {
   const skipped = handoff.outcome === "skipped";
   const returned = handoff.outcome === "returned";
   const title = titleOf(handoff.reason);
-  return (0, import_react28.createElement)(ViewCard, {
+  return (0, import_react28.createElement)(DeepView, {
     settled: true,
     title,
     dismissed: skipped,
@@ -47923,7 +47923,7 @@ function ToolApprovalCard({
   const taskBadge = textOf(approval.taskTitle);
   const off = busy || readOnly;
   return (0, import_react29.createElement)(
-    ViewCard,
+    DeepView,
     {
       raised,
       as: "div",
@@ -48007,7 +48007,7 @@ function AppAccessCard({ ask, botName, actions, readOnly = false, onAnswer = nul
   const send = (0, import_react29.useCallback)((choice) => onAnswer ? onAnswer(choice) : actions?.computerAppAnswer?.(ask.id, choice), [onAnswer, actions, ask.id]);
   const { busy, error, answer } = useAnswer(send, readOnly);
   const off = busy || readOnly;
-  return (0, import_react29.createElement)(ViewCard, {
+  return (0, import_react29.createElement)(DeepView, {
     ...frame3,
     className: ["bt-approval", className].filter(Boolean).join(" "),
     icon: icon3,
@@ -48348,7 +48348,7 @@ function PendingComputerHandoff({ sessionId, bot, hold, actions, inline }) {
     await actions.computerTakeover(bot.id);
     actions.showDetails?.(sessionId, "computer");
   }, false);
-  return (0, import_react30.createElement)(ViewCard, {
+  return (0, import_react30.createElement)(DeepView, {
     mode: inline ? "inline" : "dock",
     className: "bt-handoff",
     titleId,
@@ -48390,7 +48390,7 @@ function SettledComputerHandoff({ handoff }) {
   const skipped = handoff.outcome === "skipped";
   const returned = handoff.outcome === "returned";
   const title = t(HANDOFF_TITLES[handoff.reason] ?? HANDOFF_TITLES.other);
-  return (0, import_react30.createElement)(ViewCard, {
+  return (0, import_react30.createElement)(DeepView, {
     settled: true,
     title,
     dismissed: skipped,
@@ -48606,7 +48606,7 @@ Answer: ${actionSummary(answer, view.view)}`;
 
 // src/client/widget-cell.js
 var import_react31 = require("react");
-var Card = ViewCard;
+var Card = DeepView;
 function walkView(node, visit) {
   if (node === null || typeof node !== "object") return;
   visit(node);
@@ -48709,7 +48709,7 @@ function SettledView({ id, title, view, answer = null, closed }) {
   const fold = useFoldCard(cardRef, bodyRef, hasDetail);
   const badge = summary.badge ? (0, import_react31.createElement)("span", { className: "bt-q-badge", "data-accent": summary.badge.accent ? "" : void 0 }, summary.badge.text) : null;
   const hasSummary = summary.options.length > 0 || summary.kvRows.length > 0;
-  return (0, import_react31.createElement)(ViewCard, {
+  return (0, import_react31.createElement)(DeepView, {
     settled: true,
     inline: false,
     className: "bt-view-settled",
@@ -48911,7 +48911,7 @@ body{
 --dv-ink-violet:var(--bt-ink-violet);--dv-ink-sky:var(--bt-ink-sky);
 --dv-ink-rose:var(--bt-ink-rose);--dv-ink-yellow:var(--bt-ink-yellow);
 --dv-ink-cyan:var(--bt-ink-cyan);--dv-ink-magenta:var(--bt-ink-magenta)}
-/* A show_view blueprint wears the card frame (.bt-q, ui/card.js) like every other
+/* A show_view blueprint wears the card frame (.bt-q, ui/deep-view.js) like every other
    request card. A view that only shows (charts, tables, a status board) reads in the
    wider message column; in the flat layout every inline card follows the column. */
 .bt-q-inline .bt-q.bt-view-display{max-width:min(100%,max(calc(var(--bt-msg-w,.8) * 100%),560px))}
@@ -49174,7 +49174,7 @@ function SecretCard({ sessionId, bot, request: request2, roster, actions, inline
     (0, import_react33.createElement)("span", { className: "bt-secret-note-text" }, ...note)
   );
   return (0, import_react33.createElement)(
-    ViewCard,
+    DeepView,
     {
       as: "div",
       wrap: false,
@@ -49247,7 +49247,7 @@ function SettledSecret({ bot, request: request2, roster }) {
   const canceled = request2.status === "canceled";
   const delivery = request2.delivery ?? "vault";
   const text = canceled ? t("{bot} asked for {name}", { bot: bot.name, name: request2.name }) : request2.status === "allowed" ? t("Allowed {bot} to use {name}", { bot: bot.name, name: request2.name }) : delivery === "ref" ? t("Provided {name} once", { name: request2.name }) : delivery === "file" ? t("Saved {name} to temp file", { name: request2.name }) : t("Saved {name}", { name: request2.name });
-  return (0, import_react33.createElement)(ViewCard, {
+  return (0, import_react33.createElement)(DeepView, {
     settled: true,
     inline: false,
     className: "bt-secret bt-secret-done",
@@ -50435,7 +50435,7 @@ function ModelKeyCard({ model, actions, onSaved }) {
   };
   const official = model.provider === "deepseek-official";
   return (0, import_react34.createElement)(
-    ViewCard,
+    DeepView,
     {
       wrap: false,
       className: "bt-model-key",
@@ -56211,7 +56211,7 @@ function RequestView2({ sessionId, kind, request: request2, actions, inline, tit
   return (0, import_react47.createElement)(
     "div",
     { style: { display: "contents" }, onFocusCapture: hold, onPointerDownCapture: hold },
-    (0, import_react47.createElement)(ViewCard, {
+    (0, import_react47.createElement)(DeepView, {
       title,
       icon: icon3,
       footStart,
@@ -56253,7 +56253,7 @@ function ConnectorCard({ sessionId, bot, request: request2, actions, inline = fa
   });
 }
 function SettledConnector({ bot, request: request2 }) {
-  return (0, import_react47.createElement)(ViewCard, {
+  return (0, import_react47.createElement)(DeepView, {
     title: t("{bot} needs {name}", { bot: bot.name, name: request2.name ?? request2.connectorId }),
     view: connectorView(request2, true),
     settled: true,
@@ -56408,7 +56408,7 @@ function MailSendCard({ sessionId, bot, request: request2, roster, actions, inli
 function SettledMail({ request: request2, roster }) {
   const from = mailFrom(request2, roster);
   const sent = request2.status === "sent" || request2.status === "failed";
-  return (0, import_react47.createElement)(ViewCard, {
+  return (0, import_react47.createElement)(DeepView, {
     title: t("Mail"),
     icon: (0, import_react47.createElement)(MailIcon),
     view: mailView(request2, roster, true),
@@ -84944,7 +84944,7 @@ function ProposalCard({ proposal, initialError = "", onFailure, onResolved, acti
   const kind = t(agents ? "AGENTS.md update" : update ? "Skill update" : "New skill");
   if (outcome) {
     const what = agents ? proposal.folder : proposal.name;
-    return (0, import_react98.createElement)(ViewCard, {
+    return (0, import_react98.createElement)(DeepView, {
       settled: true,
       inline: false,
       className: "bt-learning-card bt-learning-settled",
@@ -84961,7 +84961,7 @@ function ProposalCard({ proposal, initialError = "", onFailure, onResolved, acti
   }
   const oldDetail = update && typeof proposal.previous?.description === "string" && proposal.previous.description !== proposal.description ? proposal.previous.description : void 0;
   return (0, import_react98.createElement)(
-    ViewCard,
+    DeepView,
     {
       wrap: false,
       className: "bt-learning-card",
@@ -87864,7 +87864,7 @@ function WorkPauseCard({ work, roster, actions, inline = false, showViewChat = f
       busyRef.current = false;
     });
   };
-  return (0, import_react105.createElement)(ViewCard, {
+  return (0, import_react105.createElement)(DeepView, {
     mode: inline ? "inline" : "dock",
     className: "bt-work-pause",
     titleId,

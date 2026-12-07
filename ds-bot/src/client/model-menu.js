@@ -9,7 +9,7 @@ import { hostText, t } from './i18n.js'
 import { isLocalRoute, modelsFor, routeOf } from './agent-routes.js'
 import { lruGet, lruSet } from './memo.js'
 import { Slider } from './ui/slider.js'
-import { ViewCard } from './ui/card.js'
+import { DeepView } from './ui/deep-view.js'
 import { Collapse, useAnchoredMenu, useInlineMenu } from './ui/popover.js'
 
 export { Collapse, useAnchoredMenu, useInlineMenu }
@@ -566,7 +566,7 @@ export function ModelKeyCard({ model, actions, onSaved }) {
       .finally(() => setBusy(false))
   }
   const official = model.provider === 'deepseek-official'
-  return h(ViewCard, {
+  return h(DeepView, {
     wrap: false,
     className: 'bt-model-key',
     ariaLabel: label,

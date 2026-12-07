@@ -76,7 +76,7 @@ runInNewContext(outputFiles[0].text, {
   URL,
 })
 const { useDockHold, PendingQuestion, SettledQuestion, SecretCard, PendingView, AnsweredReply, SettledView, AnsweredCell, HandoffCall, HandoffDock, PendingHandoff, SettledHandoff, CellEmpty } = module.exports
-const UI_CARRIERS = new Set(['ViewCard', 'CardFrame', 'SettledFrame'])
+const UI_CARRIERS = new Set(['DeepView', 'CardFrame', 'SettledFrame'])
 const expand = (node) => {
   if (Array.isArray(node)) return node.map(expand)
   if (!node || typeof node !== 'object') return node

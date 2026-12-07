@@ -839,7 +839,7 @@ export function evaluateComposerSlots(allowlist, scanned) {
         }
         continue
       }
-      violations.push(`${surface}: unapproved slot "${slot}" (${count} found) — persistent status belongs in DynamicIsland, request cards in ViewCard; do NOT expand composer-slot-allowlist.json without explicit maintainer approval`)
+      violations.push(`${surface}: unapproved slot "${slot}" (${count} found) — persistent status belongs in DynamicIsland, request cards in DeepView; do NOT expand composer-slot-allowlist.json without explicit maintainer approval`)
     }
   }
 

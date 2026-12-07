@@ -1,7 +1,7 @@
 // The one tool-approval and app-access card. Every surface that asks the user to
 // allow something — inline at the tool call in Bot DM or Classic chat, the fallback
 // composer dock, the group island, member details, Inbox, and the background task
-// deck — renders through ViewCard with the exact same clean layout and button bar
+// deck — renders through DeepView with the exact same clean layout and button bar
 // as the Computer Use app-access card (AppAccessCard).
 import { createElement as h, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { alwaysAllowScopeLabel, cleanApprovalReason } from './approval-helpers.js'
@@ -9,7 +9,7 @@ import { approvalCardKey } from './approval-match.js'
 import { isImeComposing } from './enter-key.js'
 import { hostText, t } from './i18n.js'
 import { hasEscapeLayer } from './overlay-hooks.js'
-import { ViewCard } from './ui/card.js'
+import { DeepView } from './ui/deep-view.js'
 
 const SHELL_TOOLS = new Set(['bash', 'pwsh', 'vault_shell', 'shell'])
 const FILE_EDIT_TOOLS = new Set(['write', 'edit', 'apply_patch'])
@@ -131,7 +131,7 @@ export function approvalQuestionTitle(approval, botName = '') {
 }
 
 /**
- * A pending tool approval rendered in the exact same ViewCard + button-row style
+ * A pending tool approval rendered in the exact same DeepView + button-row style
  * as Computer Use's AppAccessCard. Supports inline transcript placement (at its
  * tool call), fallback dock, group island, member details, Inbox, and task deck.
  */
@@ -187,7 +187,7 @@ export function ToolApprovalCard({
   const taskBadge = textOf(approval.taskTitle)
   const off = busy || readOnly
 
-  return h(ViewCard, {
+  return h(DeepView, {
     raised,
     as: 'div',
     wrap: false,
@@ -257,7 +257,7 @@ export function InlineToolApprovals({
 }
 
 /**
- * A pending computer app-access ask. Uses the exact same clean ViewCard frame
+ * A pending computer app-access ask. Uses the exact same clean DeepView frame
  * and button row as ToolApprovalCard (no orange dot, no extra chrome).
  */
 export function AppAccessCard({ ask, botName, actions, readOnly = false, onAnswer = null, icon = null, headMeta = null, className = '', ...frame }) {
@@ -265,7 +265,7 @@ export function AppAccessCard({ ask, botName, actions, readOnly = false, onAnswe
   const send = useCallback(choice => (onAnswer ? onAnswer(choice) : actions?.computerAppAnswer?.(ask.id, choice)), [onAnswer, actions, ask.id])
   const { busy, error, answer } = useAnswer(send, readOnly)
   const off = busy || readOnly
-  return h(ViewCard, {
+  return h(DeepView, {
     ...frame,
     className: ['bt-approval', className].filter(Boolean).join(' '),
     icon,

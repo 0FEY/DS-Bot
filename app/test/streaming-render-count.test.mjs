@@ -131,7 +131,7 @@ const stubs = {
     export const WidgetCell = () => null
     export const WidgetDock = () => null
     export const AnsweredReply = () => null
-    export const ViewCard = () => null
+    export const DeepView = () => null
   `,
   'model-menu.js': `
     export const ModelChoiceDock = () => null

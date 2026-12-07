@@ -40,14 +40,14 @@ test('centered modals compose from ui/dialog.js', () => {
   check('dialogs', 'Use Dialog from ds-bot/src/client/ui/dialog.js instead of a new hand-rolled role="dialog".')
 })
 
-test('interactive and settled cards compose from ViewCard', () => {
-  check('cards', 'Use ViewCard from ds-bot/src/client/ui/card.js (raised / settled props) instead of a bare bt-q-raised/dock/settled shell.')
+test('interactive and settled cards compose from DeepView', () => {
+  check('cards', 'Use DeepView from ds-bot/src/client/ui/deep-view.js (raised / settled props) instead of a bare bt-q-raised/dock/settled shell.')
 })
 
-test('DS Bot has one card component: ViewCard', () => {
-  check('cardComponents', 'Render every request card through ViewCard (ds-bot/src/client/ui/card.js; view-card.js adds show_view blueprints). Do not add ActionCard, SettledCard, deep-view WidgetCard or a second frame anywhere else; extend ViewCard instead.')
+test('DS Bot has one card component: DeepView', () => {
+  check('cardComponents', 'Render every request card through DeepView (ds-bot/src/client/ui/deep-view.js; deep-view-blueprint.js adds show_view blueprints). Do not add ActionCard, SettledCard, deep-view WidgetCard or a second frame anywhere else; extend DeepView instead.')
   check('approvalCards', 'Draw tool approvals and app-access asks with ToolApprovalCard / AppAccessCard (ds-bot/src/client/approval-card.js) on every surface; do not hand-roll Allow once / Always allow / This time buttons.')
-  check('cardFrames', "Do not draw the .bt-q card frame by hand; render ViewCard (ds-bot/src/client/ui/card.js) and put your content inside it.")
+  check('cardFrames', "Do not draw the .bt-q card frame by hand; render DeepView (ds-bot/src/client/ui/deep-view.js) and put your content inside it.")
 })
 
 test('top notices and banners live inside DynamicIsland', () => {
@@ -60,18 +60,18 @@ test('no new ad-hoc cubic-bezier curves outside motion.js', () => {
 })
 
 test('guard detectors catch disallowed patterns and allow canonical carriers', () => {
-  assert.deepEqual(checks.cardComponents('ds-bot/src/client/foo.js', "import { ActionCard } from './ui/card.js'"), ['ActionCard'])
+  assert.deepEqual(checks.cardComponents('ds-bot/src/client/foo.js', "import { ActionCard } from './ui/deep-view.js'"), ['ActionCard'])
   assert.deepEqual(checks.cardComponents('app/ui/src/foo.js', "h(WidgetCard, { view })"), ['WidgetCard'])
-  assert.deepEqual(checks.cardComponents('ds-bot/src/client/foo.js', "import { CardFrame } from './ui/card.js'"), ['CardFrame'])
-  assert.deepEqual(checks.cardComponents('ds-bot/src/client/view-card.js', "import { CardFrame } from './ui/card.js'"), ['CardFrame'])
-  assert.deepEqual(checks.cardComponents('ds-bot/src/client/ui/card.js', "function CardFrame() {}"), [])
-  assert.deepEqual(checks.cardComponents('ds-bot/src/client/foo.js', "h(ViewCard, { title })"), [])
+  assert.deepEqual(checks.cardComponents('ds-bot/src/client/foo.js', "import { CardFrame } from './ui/deep-view.js'"), ['CardFrame'])
+  assert.deepEqual(checks.cardComponents('ds-bot/src/client/deep-view-blueprint.js', "import { CardFrame } from './ui/deep-view.js'"), ['CardFrame'])
+  assert.deepEqual(checks.cardComponents('ds-bot/src/client/ui/deep-view.js', "function CardFrame() {}"), [])
+  assert.deepEqual(checks.cardComponents('ds-bot/src/client/foo.js', "h(DeepView, { title })"), [])
   assert.deepEqual(checks.cardFrames('ds-bot/src/client/foo.js', "h('div', { className: 'bt-q bt-model-key' })"), ["className:'bt-q'"])
   assert.deepEqual(checks.cardFrames('ds-bot/src/client/foo.js', "h('div', { className: 'bt-q-list' })"), [])
   assert.deepEqual(checks.cardFrames('ds-bot/src/client/foo.js', "h('div', { className: 'bt-mw-card' })"), ["className:'bt-mw-card'"])
   assert.deepEqual(checks.cardFrames('app/ui/src/foo.js', "h('div', { className: 'dv-q dv-view' })"), ["className:'dv-q'"])
   assert.deepEqual(checks.cardFrames('app/ui/src/foo.js', "h('div', { className: 'dsb-approval-dock' })"), [])
-  assert.deepEqual(checks.cardFrames('ds-bot/src/client/ui/card.js', "h('div', { className: 'bt-q' })"), [])
+  assert.deepEqual(checks.cardFrames('ds-bot/src/client/ui/deep-view.js', "h('div', { className: 'bt-q' })"), [])
   assert.deepEqual(checks.approvalCards('ds-bot/src/client/bot-tasks.js', "h('button', null, t('Allow once'))"), ['Allow once'])
   assert.deepEqual(checks.approvalCards('ds-bot/src/client/approval-card.js', "label: t('Allow once')"), [])
   assert.deepEqual(checks.switches('ds-bot/src/client/foo.js', "h('button', { role: 'switch' })"), ["role:'switch'"])
@@ -87,7 +87,7 @@ test('guard detectors catch disallowed patterns and allow canonical carriers', (
   assert.deepEqual(checks.dialogs('ds-bot/src/client/ui/dialog.js', "h('div', { role: 'dialog' })"), [])
   assert.deepEqual(checks.cards('app/ui/src/foo.js', "h('div', { className: 'bt-q bt-q-raised' })"), ['bt-q-raised'])
   assert.deepEqual(checks.cards('app/ui/src/foo.js', "h('div', { className: inline ? 'bt-q-inline' : 'bt-q-dock' })"), ['bt-q-dock'])
-  assert.deepEqual(checks.cards('ds-bot/src/client/ui/card.js', "h('div', { className: 'bt-q bt-q-raised' })"), [])
+  assert.deepEqual(checks.cards('ds-bot/src/client/ui/deep-view.js', "h('div', { className: 'bt-q bt-q-raised' })"), [])
   assert.deepEqual(checks.sliders('app/ui/src/foo.js', "el.closest('[role=\"slider\"]')"), [])
   assert.equal(stripComments("const url = 'https://example.com' /* inline */ + 1 // tail\n/* multi\nline */const x = 2"), "const url = 'https://example.com'   + 1 \n\n const x = 2")
   assert.deepEqual(checks.topBanners('app/ui/src/app.css', '.dsb-conn-banner{top:0}'), ['dsb-conn-banner'])

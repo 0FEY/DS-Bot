@@ -4,7 +4,7 @@ import { t } from './i18n.js'
 import { useDockHold } from './card-hold.js'
 import { heldCardKey } from './sources.js'
 import { CellEmpty } from './cell-empty.js'
-import { ViewCard } from './ui/card.js'
+import { DeepView } from './ui/deep-view.js'
 
 // -------------------------------------------------------------------------
 // Browser handoff: a Bot's browser reached a step only the user can do (a sign-in,
@@ -61,7 +61,7 @@ export function PendingHandoff({ sessionId, bot, hold, hooks, actions, inline })
     await actions.browserTakeover(bot.id)
     actions.openBrowser?.(bot.id)
   }, false)
-  return h(ViewCard, {
+  return h(DeepView, {
     mode: inline ? 'inline' : 'dock',
     className: 'bt-handoff',
     titleId,
@@ -114,7 +114,7 @@ export function SettledHandoff({ handoff }) {
   const skipped = handoff.outcome === 'skipped'
   const returned = handoff.outcome === 'returned'
   const title = titleOf(handoff.reason)
-  return h(ViewCard, {
+  return h(DeepView, {
     settled: true,
     title,
     dismissed: skipped,

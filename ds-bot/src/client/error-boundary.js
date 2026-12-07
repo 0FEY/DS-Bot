@@ -1,12 +1,12 @@
 import { Component as ReactComponent, Fragment, createElement as h } from 'react'
 import { noteClientError } from './diagnostics.js'
 import { t } from './i18n.js'
-import { ViewCard } from './view-card.js'
+import { DeepView } from './deep-view-blueprint.js'
 
 const HAS_COMPONENT = typeof ReactComponent === 'function'
 const BaseComponent = HAS_COMPONENT ? ReactComponent : class {}
 
-// Last-resort inner guard so a secondary failure inside `ViewCard` itself
+// Last-resort inner guard so a secondary failure inside `DeepView` itself
 // (e.g. broken Markdown renderer) still renders a minimal inline notice
 // instead of escalating out of the ErrorBoundary.
 class SafeViewCardHost extends BaseComponent {
@@ -20,7 +20,7 @@ class SafeViewCardHost extends BaseComponent {
   }
 
   componentDidCatch(error) {
-    console.error('ds-bot: card error fallback ViewCard failed', error)
+    console.error('ds-bot: card error fallback DeepView failed', error)
   }
 
   render() {
@@ -55,7 +55,7 @@ export function renderCardErrorFallback({
     ],
   }
   const wrapClass = [raised ? 'bt-q-dock' : 'bt-q-inline', 'bt-card-error', className].filter(Boolean).join(' ')
-  const card = h(ViewCard, {
+  const card = h(DeepView, {
     title: title || t('View'),
     view,
     raised,

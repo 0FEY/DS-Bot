@@ -4,7 +4,7 @@ import { loadClientBundle, makeStatefulReact } from './stateful-react.js'
 
 const code = await loadClientBundle(`
   export * from './src/client/ui/index.js'
-  export { ViewCard } from './src/client/view-card.js'
+  export { DeepView } from './src/client/deep-view-blueprint.js'
 `)
 
 function loadUi(extraGlobals = {}) {
@@ -48,11 +48,11 @@ test('UI_CSS bundles all canonical carrier stylesheets', () => {
   assert.match(ui.UI_CSS, /\.bt-ui-search/)
 })
 
-test('ViewCard renders one card anatomy for host cards, settled cards and show_view blueprints', () => {
+test('DeepView renders one card anatomy for host cards, settled cards and show_view blueprints', () => {
   const { ui, render } = loadUi()
   const clicks = []
   let dismissed = 0
-  const tree = render(ui.ViewCard, {
+  const tree = render(ui.DeepView, {
     raised: true,
     title: 'Confirm action',
     detail: 'Runs a command',
@@ -74,7 +74,7 @@ test('ViewCard renders one card anatomy for host cards, settled cards and show_v
   allowBtn.props.onClick()
   assert.deepEqual(clicks, ['allow'])
 
-  const settled = render(ui.ViewCard, {
+  const settled = render(ui.DeepView, {
     settled: true,
     title: 'Action approved',
     checked: true,
@@ -85,7 +85,7 @@ test('ViewCard renders one card anatomy for host cards, settled cards and show_v
 
   // A show_view blueprint wears the very same frame: same title, same dismiss, raised the same way.
   let viewDismissed = 0
-  const blueprint = render(ui.ViewCard, {
+  const blueprint = render(ui.DeepView, {
     raised: true,
     title: 'Pick a lane',
     view: { type: 'options', id: 'lane', options: ['Fast', 'Careful'] },

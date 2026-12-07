@@ -44,7 +44,7 @@ const run = (code, sandbox) => {
   return module.exports
 }
 const mod = run(outputFiles[0].text)
-const unwrapCard = tree => (tree && typeof tree.type === 'function' && ['AppAccessCard', 'ViewCard', 'CardFrame'].includes(tree.type.name) ? unwrapCard(tree.type(tree.props)) : tree)
+const unwrapCard = tree => (tree && typeof tree.type === 'function' && ['AppAccessCard', 'DeepView', 'CardFrame'].includes(tree.type.name) ? unwrapCard(tree.type(tree.props)) : tree)
 const render = (component, props) => {
   current = { index: 0, slots: [], effects: [] }
   const tree = mod[component](props)

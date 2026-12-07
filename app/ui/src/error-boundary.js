@@ -157,7 +157,7 @@ export class ChatErrorBoundary extends Component {
 /**
  * Per-card / per-dock ErrorBoundary that isolates a single failing card
  * (such as `show_view`, `ask_user`, or tool cards) by rendering through DS Bot's
- * real `show_view` component (`ViewCard`) without interrupting surrounding
+ * real `show_view` component (`DeepView`) without interrupting surrounding
  * messages, sibling cards, or the composer.
  */
 export class CardErrorBoundary extends ChatErrorBoundary {

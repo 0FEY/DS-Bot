@@ -280,7 +280,7 @@ test('ApprovalDock keeps Allow once primary, scopes shortcuts to card focus with
     assert.match(text, /Allow once/)
     assert.match(text, /Always allow/)
 
-    // Unified ViewCard button bar (matching AppAccessCard): Reject (secondary), Allow once (primary), Always allow (secondary, NO keycap!).
+    // Unified DeepView button bar (matching AppAccessCard): Reject (secondary), Allow once (primary), Always allow (secondary, NO keycap!).
     const buttons = all(tree, n => n.type === 'button')
     assert.deepEqual(buttons.map(b => b.props.className), ['bt-q-btn', 'bt-q-submit', 'bt-q-btn'])
     assert.match(textOf(buttons[0]), /Reject/)

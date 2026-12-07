@@ -57,7 +57,7 @@ const SCOPED_LAZY_ALIASES = new Map([
   ['avatar/live.js', resolve(lazyClientDir, 'avatar-live-lazy.js')],
   ['agent-badge.js', resolve(lazyClientDir, 'agent-badge-lazy.js')],
   ['overlays.js', resolve(here, 'ui/src/overlays-lazy.js')],
-  ['view-card.js', resolve(lazyClientDir, 'view-card-lazy.js')],
+  ['deep-view-blueprint.js', resolve(lazyClientDir, 'deep-view-lazy.js')],
   ['widget-cell.js', resolve(lazyClientDir, 'widget-cell-lazy.js')],
   ['connectors.js', resolve(lazyClientDir, 'connectors-lazy.js')],
   ['secret-card.js', resolve(lazyClientDir, 'secret-card-lazy.js')],
@@ -271,7 +271,7 @@ export default defineConfig({
             { name: 'vendor-deep-view', test: /node_modules[\\/]deep-view[\\/]/, priority: 23 },
             {
               name: 'ds-bot-core',
-              test: /ds-bot[\\/]src[\\/](?:client[\\/](?:api|sources|storage|enter-key|draft-keep|open-window|diagnostics|i18n|text|icons|inks|motion|effects|overlay-hooks|popup-ownership|shortcuts-model|sidebar-order|style-install|css-scale|frame-layout|chat-room|cell-empty|memo|lru|reaction-key|message-jump|fold|reading|turn-reasoning|session-mentions|select-menu|characters|mark-states|mark|reload-action|image-cache|card-hold|ui[\\/](?:card|dialog|index)|avatar[\\/]stage)|shared[\\/](?:mentions|assistant-text|conversation-order|appearance|secret-mask|group-replies|meta-tools|inks|lru|characters|mark-states))\.js$/,
+              test: /ds-bot[\\/]src[\\/](?:client[\\/](?:api|sources|storage|enter-key|draft-keep|open-window|diagnostics|i18n|text|icons|inks|motion|effects|overlay-hooks|popup-ownership|shortcuts-model|sidebar-order|style-install|css-scale|frame-layout|chat-room|cell-empty|memo|lru|reaction-key|message-jump|fold|reading|turn-reasoning|session-mentions|select-menu|characters|mark-states|mark|reload-action|image-cache|card-hold|ui[\\/](?:deep-view|dialog|index)|avatar[\\/]stage)|shared[\\/](?:mentions|assistant-text|conversation-order|appearance|secret-mask|group-replies|meta-tools|inks|lru|characters|mark-states))\.js$/,
               priority: 15,
             },
             {

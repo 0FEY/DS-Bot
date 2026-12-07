@@ -13,7 +13,7 @@ import { CellEmpty } from './cell-empty.js'
 import { hostText, t } from './i18n.js'
 import { CheckIcon, ChevronDownIcon } from './icons.js'
 import { useEscape } from './overlay-hooks.js'
-import { ViewCard } from './widget-cell.js'
+import { DeepView } from './widget-cell.js'
 import { lruSet } from './memo.js'
 import { clientFacts } from './diagnostics.js'
 
@@ -497,7 +497,7 @@ const MailIcon = () => h('svg', { width: 14, height: 14, viewBox: '0 0 20 20', f
 function RequestView({ sessionId, kind, request, actions, inline, title, icon, footStart, view, onAnswer, busy = false }) {
   const hold = useDockHold(sessionId, kind, request.id, actions, inline)
   return h('div', { style: { display: 'contents' }, onFocusCapture: hold, onPointerDownCapture: hold },
-    h(ViewCard, {
+    h(DeepView, {
       title, icon, footStart, view, busy, raised: !inline,
       onSubmit: (_, values) => { hold(); onAnswer(values) },
       onDismiss: () => { hold(); onAnswer({ canceled: true }) },
@@ -523,7 +523,7 @@ export function ConnectorCard({ sessionId, bot, request, actions, inline = false
 }
 
 function SettledConnector({ bot, request }) {
-  return h(ViewCard, {
+  return h(DeepView, {
     title: t('{bot} needs {name}', { bot: bot.name, name: request.name ?? request.connectorId }),
     view: connectorView(request, true),
     settled: true,
@@ -663,7 +663,7 @@ export function MailSendCard({ sessionId, bot, request, roster, actions, inline 
 function SettledMail({ request, roster }) {
   const from = mailFrom(request, roster)
   const sent = request.status === 'sent' || request.status === 'failed'
-  return h(ViewCard, {
+  return h(DeepView, {
     title: t('Mail'),
     icon: h(MailIcon),
     view: mailView(request, roster, true),

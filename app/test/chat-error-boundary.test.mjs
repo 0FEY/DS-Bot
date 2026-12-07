@@ -217,12 +217,12 @@ test('CardErrorBoundary and ToolCallCard isolate a single throwing card while si
           React.createElement(GoodCard))))
     })
     const cardFallback = container.querySelector('.dsb-card-error')
-    assert.ok(cardFallback, 'throwing card shows ViewCard fallback')
+    assert.ok(cardFallback, 'throwing card shows DeepView fallback')
     const viewCardEl = cardFallback.querySelector('.bt-view-card')
-    assert.ok(viewCardEl && String(viewCardEl.className).split(' ').includes('bt-q') && cardFallback.querySelector('.dv-view-body'), 'card fallback renders the real ViewCard with a deep-view body')
+    assert.ok(viewCardEl && String(viewCardEl.className).split(' ').includes('bt-q') && cardFallback.querySelector('.dv-view-body'), 'card fallback renders the real DeepView with a deep-view body')
     const calloutEl = cardFallback.querySelector('.dv-view-callout')
-    assert.equal(calloutEl?.getAttribute('data-tone'), 'bad', 'card fallback renders real ViewCard bad callout')
-    assert.ok(cardFallback.querySelector('.dv-q-submit'), 'card fallback renders real ViewCard submit button')
+    assert.equal(calloutEl?.getAttribute('data-tone'), 'bad', 'card fallback renders real DeepView bad callout')
+    assert.ok(cardFallback.querySelector('.dv-q-submit'), 'card fallback renders real DeepView submit button')
     assert.equal(container.querySelector('.card-2-ok')?.textContent, 'Card 2 healthy', 'sibling card keeps rendering')
 
     // Retry recovers BadCard without unmounting GoodCard.

@@ -10,10 +10,10 @@ import { heldCardKey } from './sources.js'
 import { DEEP_VIEW_CSS } from 'deep-view/react'
 import { asText, checkShownView, choiceValue, inputDefault, resolve, viewInputs, viewScope } from 'deep-view/core'
 import { wrapCellBoundary } from './error-boundary.js'
-import { SettledViewBody, ViewCard, ViewMenuList, WidgetView } from './view-card.js'
+import { SettledViewBody, DeepView, ViewMenuList, WidgetView } from './deep-view-blueprint.js'
 
-const Card = ViewCard
-export { ViewCard, ViewMenuList, WidgetView }
+const Card = DeepView
+export { DeepView, ViewMenuList, WidgetView }
 
 function walkView(node, visit) {
   if (node === null || typeof node !== 'object') return
@@ -129,7 +129,7 @@ export function SettledView({ id, title, view, answer = null, closed }) {
     ? h('span', { className: 'bt-q-badge', 'data-accent': summary.badge.accent ? '' : undefined }, summary.badge.text)
     : null
   const hasSummary = summary.options.length > 0 || summary.kvRows.length > 0
-  return h(ViewCard, {
+  return h(DeepView, {
     settled: true,
     inline: false,
     className: 'bt-view-settled',
@@ -329,7 +329,7 @@ body{
 --dv-ink-violet:var(--bt-ink-violet);--dv-ink-sky:var(--bt-ink-sky);
 --dv-ink-rose:var(--bt-ink-rose);--dv-ink-yellow:var(--bt-ink-yellow);
 --dv-ink-cyan:var(--bt-ink-cyan);--dv-ink-magenta:var(--bt-ink-magenta)}
-/* A show_view blueprint wears the card frame (.bt-q, ui/card.js) like every other
+/* A show_view blueprint wears the card frame (.bt-q, ui/deep-view.js) like every other
    request card. A view that only shows (charts, tables, a status board) reads in the
    wider message column; in the flat layout every inline card follows the column. */
 .bt-q-inline .bt-q.bt-view-display{max-width:min(100%,max(calc(var(--bt-msg-w,.8) * 100%),560px))}

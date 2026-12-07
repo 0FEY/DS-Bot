@@ -3,13 +3,13 @@ import { ViewMenuList as CoreViewMenuList, WidgetView as CoreWidgetView, ViewUi 
 import { MarkdownText } from './dsh-primitives.js'
 import { DotsIcon } from './icons.js'
 import { t } from './i18n.js'
-import { ViewCard, setBlueprintCard } from './ui/card.js'
+import { DeepView, setBlueprintCard } from './ui/deep-view.js'
 
 // -------------------------------------------------------------------------
-// show_view blueprints in DS Bot's one card. ViewCard itself lives in `ui/card.js`;
+// show_view blueprints in DS Bot's one card. DeepView itself lives in `ui/deep-view.js`;
 // this module plugs in the blueprint renderer (deep-view's WidgetView inside the
-// same frame every host card wears) and re-exports ViewCard, so
-// `h(ViewCard, { title, view, onSubmit, onDismiss, raised })` draws a show_view card
+// same frame every host card wears) and re-exports DeepView, so
+// `h(DeepView, { title, view, onSubmit, onDismiss, raised })` draws a show_view card
 // that is the same card as a question or an approval, with different content.
 
 // The core components draw with the host's labels: the submit keeps ds-bot's
@@ -91,9 +91,9 @@ function BlueprintCard({ title, icon, footStart, view, onSubmit, onDismiss, busy
   const menu = viewHasCharts(view) ? h(ChartMenu, { charts }) : null
   const ariaLabel = title ? undefined : t('View')
   if (settled) {
-    return h(ViewCard, { settled: true, inline: false, className: classes, title: title || null, icon, badge: menu, answered: true, ariaLabel, summary: body })
+    return h(DeepView, { settled: true, inline: false, className: classes, title: title || null, icon, badge: menu, answered: true, ariaLabel, summary: body })
   }
-  return h(ViewCard, {
+  return h(DeepView, {
     wrap: false,
     raised,
     className: classes,
@@ -110,4 +110,4 @@ function BlueprintCard({ title, icon, footStart, view, onSubmit, onDismiss, busy
 }
 
 setBlueprintCard(BlueprintCard)
-export { ViewCard }
+export { DeepView }
