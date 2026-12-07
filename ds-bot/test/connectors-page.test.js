@@ -213,7 +213,7 @@ test('the mail send card is an editable show_view form card with the approval ru
   assert.equal(ccInput.props.value, '')
   assert.equal(bodyArea.props.value, body, 'body stays literal in textarea')
   const texts = collect(n => typeof n.props?.text === 'string' && n.props?.variant === 'compact').map(n => n.props.text)
-  assert.ok(texts.some(text => text.includes('report\\.pdf \\(2 KB\\)')), 'attachments')
+  assert.ok(texts.some(text => text.includes('report\\.pdf (2 KB)')), 'attachments')
   // Approval menu defaults to Needs approval.
   const ruleBtn = collect(n => n.type === 'button' && n.props?.className === 'bt-mail-rule-btn')[0]
   assert.equal(flatten(ruleBtn).join(''), 'Needs approval')

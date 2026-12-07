@@ -486,8 +486,10 @@ export function AddMenu({ actions, run, initialKind = null, onCancel = null, rea
 // and a confirm row. Answered requests settle into the same card, read-only.
 
 // Bot-written text shows exactly as written: Markdown is escaped so nothing in
-// it renders, links, or hides.
-const literal = text => String(text ?? '').replace(/[\\`*_{}[\]()#+\-.!|<>~&@:]/g, '\\$&')
+// it renders, links, or hides. `\(` and `\[` open math, so brackets become character
+// references and parentheses, harmless without them, stay as they are.
+const literal = text => String(text ?? '').replace(/[\\`*_{}#+\-.!|<>~&@:$]/g, '\\$&')
+  .replaceAll('[', '&#91;').replaceAll(']', '&#93;')
 
 const MailIcon = () => h('svg', { width: 14, height: 14, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
   h('rect', { x: 2.5, y: 4.5, width: 15, height: 11, rx: 2 }),
