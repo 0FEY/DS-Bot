@@ -3740,6 +3740,30 @@ export function install(rt) {
     let insertionIndex = 0
     for (const [sessionId, owner] of Object.entries(state.switching ?? {})) {
       if (unit?.key !== undefined && heldBackKeyOf(sessionId, owner) !== unit.key) continue
+      if (owner?.archiveOnly === true) {
+        if (switches.has(sessionId) || activeHeldSources.has(sessionId)) {
+          if (activeHeldSources.has(sessionId)) retryNeeded = true
+          continue
+        }
+        activeHeldSources.add(sessionId)
+        try {
+          try {
+            await ctx.workspaceRegistry.archiveSession(sessionId, { stopActivity: true })
+          } catch (archiveError) {
+            if (!isSessionArchiveTerminal(sessionId, archiveError)) throw archiveError
+          }
+          rt.forgetLocalAgentSession?.(sessionId)
+          rt.releaseSession?.(sessionId, { reason: 'group-new-part' })
+          delete state.switching[sessionId]
+          await rt.save()
+        } catch (error) {
+          retryNeeded = true
+          rt.warn('ds-bot: retired group part %s was not archived yet: %s', sessionId, error)
+        } finally {
+          activeHeldSources.delete(sessionId)
+        }
+        continue
+      }
       const target = threadTargetOf(sessionId, owner)
       if (unit?.kind === 'same' && sessionId !== unit.sessionId) continue
       if (unit?.kind === 'target' && (target === sessionId || target !== unit.target)) continue
@@ -4690,8 +4714,11 @@ export function install(rt) {
         ...(job.resumeOrigin !== undefined ? { resumeOrigin: job.resumeOrigin } : {}),
       }
     }
+    // Reconcile the group ledger before freezing the clean-part cursor so cold starts
+    // where disk ledger lines lead `room.seq` never leak pre-reset messages into the new part.
+    if (job.manualClean === true && room !== undefined) rt.ensureRoomLog?.(room)
     // Freeze the group cursor anchor once before stage/commit so both phases write the exact
-    // same `room.seen[bot.id]` even if another line were appended concurrently.
+    // same `room.seen[bot.id]` and `room.cleanFloor[bot.id]` even if a line were appended concurrently.
     const manualCleanAnchorSeq = job.manualClean === true && room !== undefined && Number.isSafeInteger(room.seq)
       ? room.seq
       : undefined
@@ -4713,6 +4740,10 @@ export function install(rt) {
               : room.seq
           room.seen ??= {}
           room.seen[bot.id] = Math.max(room.seen[bot.id] ?? 0, anchorSeq)
+          if (job.manualClean === true) {
+            room.cleanFloor ??= {}
+            room.cleanFloor[bot.id] = Math.max(room.cleanFloor[bot.id] ?? 0, anchorSeq)
+          }
         }
       } else if (!foregroundRecovery) {
         pushThreadPart(bot, agent.id, freshId, segment)
@@ -4767,6 +4798,10 @@ export function install(rt) {
         if (job.contentBlocked === true || job.manualClean === true) {
           snap(room.seen, bot.id)
           snap(room, 'seen')
+          if (job.manualClean === true) {
+            snap(room.cleanFloor, bot.id)
+            snap(room, 'cleanFloor')
+          }
         }
       } else if (!foregroundRecovery) {
         // Re-resolve live thread here: an earlier await may have moved foreground
@@ -7070,7 +7105,7 @@ export function install(rt) {
     || isCorruptSessionError(error)
     || rt.isCorruptSessionError?.(error) === true
 
-  async function persistGroupNewPartMutation({ isStale, snapshot, apply, syncRename = false }) {
+  async function persistGroupNewPartMutation({ isStale, snapshot, apply }) {
     if (isStale()) return { committed: false, stale: true }
     let commitCalled = false
     let staleOnCommit = false
@@ -7084,9 +7119,11 @@ export function install(rt) {
       apply()
     }
     try {
+      // Always use `syncRename: true` so no async yield separates the final staleness check,
+      // atomic rename on disk, and in-memory commit.
       await rt.save({
         required: true,
-        ...(syncRename ? { syncRename: true } : {}),
+        syncRename: true,
         beforeCommit() {
           if (isStale()) throw Object.assign(new Error('Group member state changed before save'), { code: 'bot/stale' })
         },
@@ -7109,7 +7146,8 @@ export function install(rt) {
     }
     if (!commitCalled) commit()
     if (staleOnCommit) {
-      await rt.save({ required: true }).catch(() => {})
+      // Never swallow a failed corrective overwrite: disk already received the staged snapshot.
+      await rt.save({ required: true, syncRename: true })
       return { committed: false, stale: true }
     }
     return { committed: true, stale: false }
@@ -7122,6 +7160,7 @@ export function install(rt) {
     if (room === undefined || rt.deletingRooms?.has(room.id)) {
       throw Object.assign(new Error('Unknown group chat'), { code: 'bot/not-found' })
     }
+    rt.ensureRoomLog?.(room)
     const explicit = botIds !== undefined
     let targets
     if (explicit) {
@@ -7148,6 +7187,7 @@ export function install(rt) {
       throw Object.assign(new Error('This group has no members'), { code: 'bot/invalid' })
     }
 
+    const targetNames = new Map(targets.map(id => [id, rt.botOf(id)?.name ?? id]))
     const switched = []
     const alreadyClean = []
     const skipped = []
@@ -7155,7 +7195,11 @@ export function install(rt) {
     const memberGone = (botId) => rt.roomOf(room.id) !== room || rt.deletingRooms?.has(room.id) === true || !room.members.includes(botId) || rt.botOf(botId) === undefined
 
     for (const botId of targets) {
-      if (memberGone(botId)) continue
+      const botName = rt.botOf(botId)?.name ?? targetNames.get(botId) ?? botId
+      if (memberGone(botId)) {
+        skipped.push({ botId, name: botName, reason: 'failed' })
+        continue
+      }
       const bot = rt.botOf(botId)
       const lockKey = `${room.id}:${botId}`
       if (groupNewPartLocks.has(lockKey)) {
@@ -7183,10 +7227,13 @@ export function install(rt) {
           continue
         }
         if (targetSid === undefined) {
+          rt.ensureRoomLog?.(room)
           const roomSeq = Number.isSafeInteger(room.seq) ? room.seq : 0
           const hadSeen = room.seen != null && Object.hasOwn(room.seen, botId) && Number.isInteger(room.seen[botId])
-          const currentSeen = hadSeen ? room.seen[botId] : -1
-          if ((roomSeq > 0 && currentSeen < roomSeq) || !hadSeen) {
+          const hadFloor = room.cleanFloor != null && Object.hasOwn(room.cleanFloor, botId) && Number.isInteger(room.cleanFloor[botId])
+          const currentAnchor = Math.max(hadSeen ? room.seen[botId] : -1, hadFloor ? room.cleanFloor[botId] : -1)
+          const needsAdvance = roomSeq > 0 && currentAnchor < roomSeq
+          if (needsAdvance || !hadSeen || !hadFloor) {
             const anchorSeq = roomSeq
             const outcome = await persistGroupNewPartMutation({
               isStale: () => readOnly() || memberGone(botId) || room.sessions?.[botId] !== undefined || rt.isRoomMemberActive?.(room.id, botId) === true,
@@ -7195,15 +7242,26 @@ export function install(rt) {
                 const prevSeenObj = room.seen
                 const hadBotSeen = prevSeenObj != null && Object.hasOwn(prevSeenObj, botId)
                 const prevBotSeen = prevSeenObj?.[botId]
+                const hadFloorObj = Object.hasOwn(room, 'cleanFloor')
+                const prevFloorObj = room.cleanFloor
+                const hadBotFloor = prevFloorObj != null && Object.hasOwn(prevFloorObj, botId)
+                const prevBotFloor = prevFloorObj?.[botId]
                 return () => {
-                  if (!hadSeenObj) {
-                    delete room.seen
-                    return
+                  if (!hadSeenObj) delete room.seen
+                  else {
+                    room.seen = prevSeenObj
+                    if (prevSeenObj != null) {
+                      if (hadBotSeen) prevSeenObj[botId] = prevBotSeen
+                      else delete prevSeenObj[botId]
+                    }
                   }
-                  room.seen = prevSeenObj
-                  if (prevSeenObj != null) {
-                    if (hadBotSeen) prevSeenObj[botId] = prevBotSeen
-                    else delete prevSeenObj[botId]
+                  if (!hadFloorObj) delete room.cleanFloor
+                  else {
+                    room.cleanFloor = prevFloorObj
+                    if (prevFloorObj != null) {
+                      if (hadBotFloor) prevFloorObj[botId] = prevBotFloor
+                      else delete prevFloorObj[botId]
+                    }
                   }
                 }
               },
@@ -7211,18 +7269,20 @@ export function install(rt) {
                 room.seen ??= {}
                 const liveSeen = Number.isInteger(room.seen[botId]) ? room.seen[botId] : 0
                 room.seen[botId] = Math.max(liveSeen, anchorSeq)
+                room.cleanFloor ??= {}
+                const liveFloor = Number.isInteger(room.cleanFloor[botId]) ? room.cleanFloor[botId] : 0
+                room.cleanFloor[botId] = Math.max(liveFloor, anchorSeq)
               },
             })
             if (!outcome.committed) {
-              if (memberGone(botId)) continue
-              if (rt.isRoomMemberActive?.(room.id, botId) === true || room.sessions?.[botId] !== undefined) {
+              if (!memberGone(botId) && (rt.isRoomMemberActive?.(room.id, botId) === true || room.sessions?.[botId] !== undefined)) {
                 skipped.push({ botId, name: bot.name, reason: 'busy' })
               } else {
                 skipped.push({ botId, name: bot.name, reason: 'failed' })
               }
               continue
             }
-            if (roomSeq > 0 && currentSeen < roomSeq) {
+            if (needsAdvance) {
               switched.push({ botId, name: bot.name, sessionId: null, anchored: true })
             } else {
               alreadyClean.push({ botId, name: bot.name })
@@ -7237,7 +7297,10 @@ export function install(rt) {
           agent = await rt.resolveAgent(targetSid)
         } catch (error) {
           if (!isLostGroupSessionError(error)) throw error
-          if (memberGone(botId) || room.sessions?.[botId] !== targetSid) continue
+          if (memberGone(botId) || room.sessions?.[botId] !== targetSid) {
+            skipped.push({ botId, name: bot.name, reason: 'failed' })
+            continue
+          }
           if (switches.has(targetSid)) {
             skipped.push({ botId, name: bot.name, reason: 'switching' })
             continue
@@ -7246,23 +7309,43 @@ export function install(rt) {
             skipped.push({ botId, name: bot.name, reason: 'busy' })
             continue
           }
+          rt.ensureRoomLog?.(room)
           const anchorSeq = Number.isSafeInteger(room.seq) ? room.seq : 0
+          const isCorrupt = error?.code === 'SESSION_QUERY_CORRUPT_SESSION'
+            || isCorruptSessionError(error)
+            || rt.isCorruptSessionError?.(error) === true
+          const retiredSegment = {
+            sessionId: targetSid,
+            endedAt: Date.now(),
+            cleanPart: true,
+            ...(isCorrupt ? { corrupt: true } : { missing: true }),
+          }
           const outcome = await persistGroupNewPartMutation({
-            syncRename: true,
             isStale: () => readOnly() || memberGone(botId) || room.sessions?.[botId] !== targetSid || switches.has(targetSid) || rt.isRoomMemberActive?.(room.id, botId) === true,
             snapshot: () => {
               const hadSessionsObj = Object.hasOwn(room, 'sessions')
               const prevSessionsObj = room.sessions
               const hadBotSession = prevSessionsObj != null && Object.hasOwn(prevSessionsObj, botId)
               const prevBotSession = prevSessionsObj?.[botId]
+              const hadSegmentsObj = Object.hasOwn(room, 'segments')
+              const prevSegmentsObj = room.segments
+              const hadBotSegments = prevSegmentsObj != null && Object.hasOwn(prevSegmentsObj, botId)
+              const prevBotSegments = prevSegmentsObj?.[botId]
+              const prevBotSegmentsCopy = Array.isArray(prevBotSegments) ? [...prevBotSegments] : undefined
               const hadSeenObj = Object.hasOwn(room, 'seen')
               const prevSeenObj = room.seen
               const hadBotSeen = prevSeenObj != null && Object.hasOwn(prevSeenObj, botId)
               const prevBotSeen = prevSeenObj?.[botId]
+              const hadFloorObj = Object.hasOwn(room, 'cleanFloor')
+              const prevFloorObj = room.cleanFloor
+              const hadBotFloor = prevFloorObj != null && Object.hasOwn(prevFloorObj, botId)
+              const prevBotFloor = prevFloorObj?.[botId]
               const hadFailuresObj = Object.hasOwn(bot, 'failures')
               const prevFailuresObj = bot.failures
               const hadSidFailure = prevFailuresObj != null && Object.hasOwn(prevFailuresObj, targetSid)
               const prevSidFailure = prevFailuresObj?.[targetSid]
+              const hadSwitching = Object.hasOwn(state.switching, targetSid)
+              const prevSwitching = state.switching[targetSid]
               return () => {
                 if (!hadSessionsObj) delete room.sessions
                 else {
@@ -7270,6 +7353,19 @@ export function install(rt) {
                   if (prevSessionsObj != null) {
                     if (hadBotSession) prevSessionsObj[botId] = prevBotSession
                     else delete prevSessionsObj[botId]
+                  }
+                }
+                if (!hadSegmentsObj) delete room.segments
+                else {
+                  room.segments = prevSegmentsObj
+                  if (prevSegmentsObj != null) {
+                    if (hadBotSegments) {
+                      prevSegmentsObj[botId] = prevBotSegments
+                      if (prevBotSegmentsCopy !== undefined && Array.isArray(prevBotSegments)) {
+                        prevBotSegments.length = 0
+                        prevBotSegments.push(...prevBotSegmentsCopy)
+                      }
+                    } else delete prevSegmentsObj[botId]
                   }
                 }
                 if (!hadSeenObj) delete room.seen
@@ -7280,6 +7376,14 @@ export function install(rt) {
                     else delete prevSeenObj[botId]
                   }
                 }
+                if (!hadFloorObj) delete room.cleanFloor
+                else {
+                  room.cleanFloor = prevFloorObj
+                  if (prevFloorObj != null) {
+                    if (hadBotFloor) prevFloorObj[botId] = prevBotFloor
+                    else delete prevFloorObj[botId]
+                  }
+                }
                 if (!hadFailuresObj) delete bot.failures
                 else {
                   bot.failures = prevFailuresObj
@@ -7288,30 +7392,49 @@ export function install(rt) {
                     else delete prevFailuresObj[targetSid]
                   }
                 }
+                if (hadSwitching) state.switching[targetSid] = prevSwitching
+                else delete state.switching[targetSid]
               }
             },
             apply: () => {
+              // Keep team & group vault ownership durable by recording the retired session in
+              // `room.segments[botId]` and retaining a retryable archive record in `state.switching`.
+              room.segments ??= {}
+              const list = (room.segments[botId] ??= [])
+              if (!list.some(item => item?.sessionId === targetSid)) list.push(retiredSegment)
               if (room.sessions) delete room.sessions[botId]
               room.seen ??= {}
               const liveSeen = Number.isInteger(room.seen[botId]) ? room.seen[botId] : 0
               room.seen[botId] = Math.max(liveSeen, anchorSeq)
+              room.cleanFloor ??= {}
+              const liveFloor = Number.isInteger(room.cleanFloor[botId]) ? room.cleanFloor[botId] : 0
+              room.cleanFloor[botId] = Math.max(liveFloor, anchorSeq)
               if (bot.failures?.[targetSid] !== undefined) {
                 delete bot.failures[targetSid]
                 if (Object.keys(bot.failures).length === 0) delete bot.failures
               }
+              state.switching[targetSid] = {
+                botId: bot.id,
+                roomId: room.id,
+                archiveOnly: true,
+                ...(isCorrupt ? { sourceCorrupt: true } : { missing: true }),
+              }
             },
           })
           if (!outcome.committed) {
-            if (memberGone(botId)) continue
-            const reason = switches.has(targetSid)
-              ? 'switching'
-              : rt.isRoomMemberActive?.(room.id, botId) === true
-                ? 'busy'
-                : 'failed'
+            const reason = memberGone(botId)
+              ? 'failed'
+              : switches.has(targetSid)
+                ? 'switching'
+                : rt.isRoomMemberActive?.(room.id, botId) === true
+                  ? 'busy'
+                  : 'failed'
             skipped.push({ botId, name: bot.name, reason })
             continue
           }
-          // Tear down local/in-memory state only after the retired session pointer is durable on disk.
+          // Move ownership to `pastOwners` BEFORE dropping `groupOwners` so `isTeamSession`
+          // and `groupVaultMask` never experience an unowned gap.
+          rt.pastOwners?.set(targetSid, { botId: bot.id, roomId: room.id })
           rt.groupOwners?.delete(targetSid)
           rt.cancelGroupSecretRequests?.(room.id, botId, [targetSid, ...(room.segments?.[botId] ?? []).map(part => part.sessionId)])
           rt.cancelApprovals?.(targetSid)
@@ -7322,12 +7445,28 @@ export function install(rt) {
           rt.forgetSessionTurn?.(targetSid)
           rt.forgetSessionModel?.(targetSid)
           rt.forgetSessionChanges?.(targetSid)
-          rt.releaseSession?.(targetSid, { reason: 'group-new-part' })
-          void ctx.workspaceRegistry.archiveSession(targetSid, { stopActivity: true }).catch(() => {})
+          try {
+            await ctx.workspaceRegistry.archiveSession(targetSid, { stopActivity: true })
+            rt.releaseSession?.(targetSid, { reason: 'group-new-part' })
+            delete state.switching[targetSid]
+            await rt.save().catch(saveError => rt.warn('ds-bot: clearing archived switching record for %s failed: %s', targetSid, saveError))
+          } catch (archiveError) {
+            if (isSessionArchiveTerminal(targetSid, archiveError)) {
+              rt.releaseSession?.(targetSid, { reason: 'group-new-part' })
+              delete state.switching[targetSid]
+              await rt.save().catch(saveError => rt.warn('ds-bot: clearing archived switching record for %s failed: %s', targetSid, saveError))
+            } else {
+              rt.warn('ds-bot: retired group part %s could not be archived yet: %s', targetSid, archiveError)
+              scheduleHeldBackRetry()
+            }
+          }
           switched.push({ botId, name: bot.name, previousSessionId: targetSid, sessionId: null, recovered: true })
           continue
         }
-        if (memberGone(botId) || room.sessions?.[botId] !== targetSid) continue
+        if (memberGone(botId) || room.sessions?.[botId] !== targetSid) {
+          skipped.push({ botId, name: bot.name, reason: 'failed' })
+          continue
+        }
         if (switches.has(targetSid)) {
           skipped.push({ botId, name: bot.name, reason: 'switching' })
           continue

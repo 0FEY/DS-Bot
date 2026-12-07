@@ -502,6 +502,8 @@ export interface HostRuntime {
   ensureForegroundWorkForBot: any
   /** @owner src/host/local-agents/index.js */
   ensureLocalAgentForkCapability: any
+  /** @owner src/host/groups.js */
+  ensureRoomLog: any
   /** @owner src/host/roster.js */
   ensureWorkspace: any
   /** @owner src/host/chat-index.js */

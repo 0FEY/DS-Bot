@@ -1962,7 +1962,8 @@ var init_zh = __esm({
       "{names} are already in a clean part": "{names} 均已处于干净新段",
       "Wait for {name} to finish before starting a new part": "请等 {name} 完成当前工作后再换段",
       "Wait for busy Bots to finish before starting a new part: {names}": "以下成员忙碌中，请等它们完成后再换段：{names}",
-      "No Bots needed a new part": "没有需要换段的 Bot",
+      "This chat is no longer available.": "该对话已不存在。",
+      "Could not start a new part right now": "暂时无法开启新段",
       "Choose at least one group member": "请至少指定一位群成员",
       "Unknown group member": "未找到该群成员",
       "This group has no members": "这个群聊里没有成员",
@@ -5804,7 +5805,8 @@ var init_ja = __esm({
       "{names} are already in a clean part": "{names} はすでに新しいパートです",
       "Wait for {name} to finish before starting a new part": "{name} の処理が終わってから新しいパートを開始してください",
       "Wait for busy Bots to finish before starting a new part: {names}": "処理中の Bot が終わってから新しいパートを開始してください: {names}",
-      "No Bots needed a new part": "新しいパートへの切り替えが必要な Bot はありません",
+      "This chat is no longer available.": "このチャットは利用できなくなりました。",
+      "Could not start a new part right now": "今は新しいパートを開始できません",
       "Choose at least one group member": "グループメンバーを1人以上指定してください",
       "Unknown group member": "グループメンバーが見つかりません",
       "This group has no members": "このグループにはメンバーがいません",
@@ -10226,7 +10228,8 @@ var init_ko = __esm({
       "{names} are already in a clean part": "{names}은(는) 이미 새 파트 상태입니다",
       "Wait for {name} to finish before starting a new part": "{name}의 현재 작업이 끝난 뒤 새 파트를 시작해 주세요",
       "Wait for busy Bots to finish before starting a new part: {names}": "작업 중인 Bot이 끝난 뒤 새 파트를 시작해 주세요: {names}",
-      "No Bots needed a new part": "새 파트가 필요한 Bot이 없습니다",
+      "This chat is no longer available.": "이 채팅은 더 이상 사용할 수 없습니다.",
+      "Could not start a new part right now": "지금은 새 파트를 시작할 수 없습니다",
       "Choose at least one group member": "그룹 멤버를 한 명 이상 지정해 주세요",
       "Unknown group member": "알 수 없는 그룹 멤버입니다",
       "This group has no members": "이 그룹에는 멤버가 없습니다",
@@ -14654,7 +14657,8 @@ var init_es = __esm({
       "{names} are already in a clean part": "{names} ya están en una parte nueva",
       "Wait for {name} to finish before starting a new part": "Espera a que {name} termine antes de iniciar una parte nueva",
       "Wait for busy Bots to finish before starting a new part: {names}": "Espera a que los Bots ocupados terminen antes de iniciar una parte nueva: {names}",
-      "No Bots needed a new part": "Ningún Bot necesitaba una parte nueva",
+      "This chat is no longer available.": "Este chat ya no está disponible.",
+      "Could not start a new part right now": "No se pudo iniciar una parte nueva en este momento",
       "Choose at least one group member": "Elige al menos un miembro del grupo",
       "Unknown group member": "Miembro del grupo desconocido",
       "This group has no members": "Este grupo no tiene miembros",
@@ -19043,7 +19047,8 @@ var init_fr = __esm({
       "{names} are already in a clean part": "{names} sont déjà dans une partie vierge",
       "Wait for {name} to finish before starting a new part": "Attendez que {name} ait terminé avant de démarrer une nouvelle partie",
       "Wait for busy Bots to finish before starting a new part: {names}": "Attendez que les Bots occupés aient terminé avant de démarrer une nouvelle partie : {names}",
-      "No Bots needed a new part": "Aucun Bot n’avait besoin d’une nouvelle partie",
+      "This chat is no longer available.": "Cette discussion n’est plus disponible.",
+      "Could not start a new part right now": "Impossible de démarrer une nouvelle partie pour le moment",
       "Choose at least one group member": "Choisissez au moins un membre du groupe",
       "Unknown group member": "Membre du groupe introuvable",
       "This group has no members": "Ce groupe n’a aucun membre",
@@ -23465,7 +23470,8 @@ var init_de = __esm({
       "{names} are already in a clean part": "{names} sind bereits in einem leeren Abschnitt",
       "Wait for {name} to finish before starting a new part": "Warte, bis {name} fertig ist, bevor du einen neuen Abschnitt startest",
       "Wait for busy Bots to finish before starting a new part: {names}": "Warte, bis beschäftigte Bots fertig sind, bevor du einen neuen Abschnitt startest: {names}",
-      "No Bots needed a new part": "Kein Bot benötigte einen neuen Abschnitt",
+      "This chat is no longer available.": "Dieser Chat ist nicht mehr verfügbar.",
+      "Could not start a new part right now": "Konnte gerade keinen neuen Abschnitt starten",
       "Choose at least one group member": "Wähle mindestens ein Gruppenmitglied aus",
       "Unknown group member": "Unbekanntes Gruppenmitglied",
       "This group has no members": "Diese Gruppe hat keine Mitglieder",
@@ -94848,6 +94854,8 @@ var ATTACHMENT_REFUSAL2 = "/new-part does not take attachments.";
 var OLDER_PART_REFUSAL = "Open the current part to start a new part.";
 var DM_ARGS_REFUSAL = "Use /new-part with no arguments in a direct chat.";
 var GROUP_ARGS_REFUSAL = "Use /new-part for all idle Bots, or /new-part @Bot to pick specific members.";
+var CHAT_GONE_REFUSAL = "This chat is no longer available.";
+var UNAVAILABLE_REFUSAL = "Could not start a new part right now";
 var CJK_LIST_LOCALES = /* @__PURE__ */ new Set(["zh", "zh-TW", "ja"]);
 function joinNames2(entries2) {
   const names = entries2.map((entry) => typeof entry === "string" ? entry : entry?.name).filter(Boolean);
@@ -95036,8 +95044,8 @@ function formatGroupNewPartOutcome(result) {
     };
   }
   return {
-    tone: "info",
-    text: t("No Bots needed a new part")
+    tone: "error",
+    text: t(UNAVAILABLE_REFUSAL)
   };
 }
 async function runGroupNewPart({ room: room2, actions, botIds }) {
@@ -95164,18 +95172,19 @@ async function matchNewPartEnter(roster, sessionId, line, envelope2, signal) {
 }
 async function submitNewPart({ roster, sessionId, line, args, attachments = [], quotes = 0, actions }) {
   const parsed = line !== void 0 ? parseNewPartLine(line) : { token: "/new-part", args: String(args ?? ""), bare: String(args ?? "").trim() === "", isAlias: false };
-  if (!parsed) return void 0;
+  if (!parsed) throw new Error(t(UNAVAILABLE_REFUSAL));
   const snap = readRoster2(roster);
   const resolved = resolveNewPartCommand(snap, sessionId, parsed, {
     attachments: Array.isArray(attachments) ? attachments.length : Number(attachments) || 0,
     quotes
   });
-  if (resolved === void 0) return void 0;
+  if (resolved === void 0) throw new Error(t(CHAT_GONE_REFUSAL));
   if (resolved.kind === "bot") {
-    if (typeof actions?.newPart !== "function") return void 0;
+    if (typeof actions?.newPart !== "function") throw new Error(t(UNAVAILABLE_REFUSAL));
     await actions.newPart(resolved.bot.id, sessionId, { manual: true, clean: true });
     return { kind: "success" };
   }
+  if (typeof actions?.groupNewPart !== "function") throw new Error(t(UNAVAILABLE_REFUSAL));
   await runGroupNewPart({ room: resolved.room, actions, botIds: resolved.botIds });
   return { kind: "success" };
 }

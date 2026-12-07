@@ -276,6 +276,25 @@ test('newPartSource handles /new-part @Bot targeting, aliases, and validation in
   await assert.rejects(source.matchEnter({ sessionId: 'r1' }, '/new-part hello', undefined, { attachments: 0 }), /Use \/new-part/)
   await assert.rejects(source.matchEnter({ sessionId: 'r1' }, '/new-part', undefined, { attachments: 1 }), /attachments/)
   await assert.rejects(source.matchEnter({ sessionId: 'a-current' }, '/new-part @A', undefined, { attachments: 0 }), /no arguments/)
+
+  // Empty host response (nothing switched/clean/skipped) throws rather than silently clearing draft.
+  nextResponse = { roomId: 'r1', explicit: true, switched: [], alreadyClean: [], skipped: [] }
+  const claimEmpty = await source.matchEnter({ sessionId: 'r1' }, '/new-part @A', undefined, { attachments: 0 })
+  await assert.rejects(claimEmpty.claim.submit('@A', null, []), /Could not start a new part right now/)
+
+  // Claimed command whose room disappeared before submit throws (never resolves undefined and hangs DSH input).
+  let liveSnap = rosterWithPunct().getSnapshot()
+  const mutableSource = newPartSource({
+    roster: { getSnapshot: () => liveSnap },
+    actions: {
+      notice: (text, options) => localNotices.push([text, options]),
+      groupNewPart: async () => nextResponse,
+    },
+  })
+  const pickedBeforeDelete = mutableSource.onPick({ session: { sessionId: 'r1' }, action: 'pick', candidate: { name: NEW_PART } })
+  assert.ok(pickedBeforeDelete?.claim)
+  liveSnap = { ...liveSnap, roomsById: {} }
+  await assert.rejects(pickedBeforeDelete.claim.submit('', null, []), /no longer available/)
 })
 
 test('a bare /goal in a group chat opens the group goal, and a Bot chat is left to the host', () => {

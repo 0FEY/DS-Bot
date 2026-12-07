@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -79,11 +79,12 @@ function baseTeam(extra = {}) {
   }
 }
 
-function openGroupHost(t, team = baseTeam()) {
+function openGroupHost(t, team = baseTeam(), { beforeApply } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-group-new-part-'))
   writeFileSync(join(home, 'state.json'), JSON.stringify(team))
-  const ctx = fakeContext()
+  beforeApply?.(home)
   const agents = new Map()
+  const ctx = fakeContext({ services: { agents } })
   const archived = []
   let seqCounter = 0
 
@@ -409,6 +410,125 @@ test('group-new-part rolls back lost-session recovery on required save failure a
   assert.equal(rt.botOf('b1').failures?.['g-b1-1']?.code, 'SERVER')
   assert.equal(archived.includes('g-b1-1'), false, 'must not archive retired session when save failed')
   assert.equal(lifecycle.some(([, id]) => id === 'g-b1-1'), false, 'must not tear down local agent when save failed')
+})
+
+test('group-new-part checks group Session inbox, syncRename, cold-start ledger ahead, and cleanFloor across retireGroupSession', async (t) => {
+  // 1. Queued message in the group Session's own inbox marks members busy.
+  const inboxHost = openGroupHost(t)
+  inboxHost.agents.get('r1').inbox.nextTurn.push({
+    id: 'u-13',
+    role: 'user',
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: '@Writer please check' }],
+  })
+  const whileRoomInbox = await inboxHost.rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b2'] })
+  assert.equal(whileRoomInbox.ok, true)
+  assert.deepEqual(whileRoomInbox.value.skipped, [{ botId: 'b2', name: 'Writer', reason: 'busy' }])
+  inboxHost.agents.get('r1').inbox.nextTurn.length = 0
+
+  // 2. Sessionless member anchoring always uses syncRename: true.
+  const saveCalls = []
+  const origSave = inboxHost.rt.save
+  inboxHost.rt.save = async (opts) => {
+    saveCalls.push(opts)
+    return origSave(opts)
+  }
+  const anchorRes = await inboxHost.rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b3'] })
+  inboxHost.rt.save = origSave
+  assert.equal(anchorRes.ok, true)
+  assert.equal(anchorRes.value.switched[0].botId, 'b3')
+  assert.equal(saveCalls.some(opts => opts?.required === true && opts?.syncRename === true), true, 'sessionless anchor must use required + syncRename')
+
+  // 3. Cold start where disk group ledger leads room.seq (ledger has seq 13, state.json has seq 12):
+  //    group-new-part reconciles ledger first so seen & cleanFloor anchor at 13, and cleanFloor survives retireGroupSession.
+  const coldHost = openGroupHost(t, baseTeam(), {
+    beforeApply(home) {
+      const ledgerDir = join(home, 'ledger')
+      mkdirSync(ledgerDir, { recursive: true })
+      writeFileSync(
+        join(ledgerDir, 'group-r1.jsonl'),
+        `${JSON.stringify({ seq: 13, who: 'User', text: 'Pre-reset ledger line 13' })}\n`,
+      )
+    },
+  })
+  const coldRes = await coldHost.rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b1', 'b3'] })
+  assert.equal(coldRes.ok, true)
+  const coldRoom = coldHost.rt.roomOf('r1')
+  assert.equal(coldRoom.seq, 13, 'ensureRoomLog must hydrate room.seq from disk ledger before anchoring')
+  assert.equal(coldRoom.seen.b1, 13)
+  assert.equal(coldRoom.cleanFloor.b1, 13)
+  assert.equal(coldRoom.seen.b3, 13)
+  assert.equal(coldRoom.cleanFloor.b3, 13)
+
+  // Fault retirement via store.retireGroupSession deletes room.seen[b1], but room.cleanFloor[b1] stays intact.
+  coldHost.rt.retireGroupSession(coldRoom, 'b1')
+  assert.equal(coldRoom.seen.b1, undefined)
+  assert.equal(coldRoom.cleanFloor.b1, 13, 'manual cleanFloor must survive fault retireGroupSession')
+})
+
+test('corrupt/missing group session recovery keeps team/vault ownership, blocks Classic restore, retries archive, and fails closed on SQLite open failure', async (t) => {
+  const { home, ctx, rt, archived } = openGroupHost(t)
+  const origResolve = ctx.sessionController.resolveAgent
+  ctx.sessionController.resolveAgent = async (id) => {
+    if (id === 'g-b2-1') {
+      const err = new Error('corrupt session log')
+      err.name = 'SessionFormatError'
+      err.code = 'session/log_unreadable'
+      throw err
+    }
+    return origResolve(id)
+  }
+  let failArchiveOnce = true
+  const origArchive = ctx.workspaceRegistry.archiveSession
+  ctx.workspaceRegistry.archiveSession = async (id, opts) => {
+    if (id === 'g-b2-1' && failArchiveOnce) {
+      failArchiveOnce = false
+      throw new Error('transient archive busy')
+    }
+    return origArchive(id, opts)
+  }
+
+  const res = await rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b2'] })
+  assert.equal(res.ok, true)
+  assert.equal(res.value.switched[0].botId, 'b2')
+  assert.equal(res.value.switched[0].recovered, true)
+
+  // 1. Old corrupt session stays owned by team & group vault, recorded in room.segments, and never leaks into Classic archived-list/unarchive.
+  assert.equal(rt.isTeamSession('g-b2-1'), true, 'retired corrupt session must stay a team session')
+  assert.ok(rt.groupVaultMask('g-b2-1') !== undefined, 'retired corrupt session must keep groupVaultMask')
+  assert.ok(rt.roomOf('r1').segments.b2.some(seg => seg.sessionId === 'g-b2-1' && seg.corrupt === true))
+  assert.equal(rt.state.switching['g-b2-1']?.archiveOnly, true, 'transient archive failure must retain retryable switching record')
+
+  // 2. Retrying heldBack archives g-b2-1 and clears switching record, while Classic restore stays blocked.
+  await rt.heldBack()
+  assert.ok(archived.includes('g-b2-1'), 'heldBack must retry and archive retired corrupt session')
+  assert.equal(rt.state.switching['g-b2-1'], undefined)
+  const archivedList = await rt.channelCall('engine-archived-list', {})
+  assert.equal(archivedList.ok, true)
+  assert.equal(archivedList.value.sessions.some(item => item.id === 'g-b2-1'), false, 'retired group segment must never appear in Classic archived-list')
+  const unarchiveAttempt = await rt.channelCall('engine-archived-unarchive', { sessionId: 'g-b2-1' })
+  assert.equal(unarchiveAttempt.ok, false)
+  assert.match(unarchiveAttempt.error.message, /cannot be restored into Classic mode/)
+
+  // 3. Real SQLite open failure (`coordination.sqlite` is an unopenable directory) fails CLOSED.
+  mkdirSync(join(home, 'coordination.sqlite'), { recursive: true })
+  const openFailRes = await rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b1'] })
+  assert.equal(openFailRes.ok, true)
+  assert.deepEqual(openFailRes.value.switched, [])
+  assert.deepEqual(openFailRes.value.skipped, [{ botId: 'b1', name: 'Chief', reason: 'busy' }])
+
+  // 4. Member removed mid-resolve is reported in skipped (never silently omitted).
+  rmSync(join(home, 'coordination.sqlite'), { recursive: true, force: true })
+  ctx.sessionController.resolveAgent = async (id) => {
+    if (id === 'g-b1-1') {
+      rt.roomOf('r1').members = rt.roomOf('r1').members.filter(m => m !== 'b1')
+    }
+    return origResolve(id)
+  }
+  const goneRes = await rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b1'] })
+  assert.equal(goneRes.ok, true)
+  assert.deepEqual(goneRes.value.switched, [])
+  assert.deepEqual(goneRes.value.skipped, [{ botId: 'b1', name: 'Chief', reason: 'failed' }])
 })
 
 test('group-new-part enforces read-only window and input validation, and recoverNewPart accepts idle group member sessions', async (t) => {

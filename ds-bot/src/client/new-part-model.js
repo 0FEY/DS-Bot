@@ -14,6 +14,8 @@ const ATTACHMENT_REFUSAL = '/new-part does not take attachments.'
 const OLDER_PART_REFUSAL = 'Open the current part to start a new part.'
 const DM_ARGS_REFUSAL = 'Use /new-part with no arguments in a direct chat.'
 const GROUP_ARGS_REFUSAL = 'Use /new-part for all idle Bots, or /new-part @Bot to pick specific members.'
+const CHAT_GONE_REFUSAL = 'This chat is no longer available.'
+const UNAVAILABLE_REFUSAL = 'Could not start a new part right now'
 
 const CJK_LIST_LOCALES = new Set(['zh', 'zh-TW', 'ja'])
 
@@ -216,8 +218,8 @@ export function formatGroupNewPartOutcome(result) {
     }
   }
   return {
-    tone: 'info',
-    text: t('No Bots needed a new part'),
+    tone: 'error',
+    text: t(UNAVAILABLE_REFUSAL),
   }
 }
 
@@ -356,18 +358,21 @@ export async function submitNewPart({ roster, sessionId, line, args, attachments
   const parsed = line !== undefined
     ? parseNewPartLine(line)
     : { token: '/new-part', args: String(args ?? ''), bare: String(args ?? '').trim() === '', isAlias: false }
-  if (!parsed) return undefined
+  if (!parsed) throw new Error(t(UNAVAILABLE_REFUSAL))
   const snap = readRoster(roster)
   const resolved = resolveNewPartCommand(snap, sessionId, parsed, {
     attachments: Array.isArray(attachments) ? attachments.length : Number(attachments) || 0,
     quotes,
   })
-  if (resolved === undefined) return undefined
+  // Never resolve `undefined` from a claimed command: DSH's input facade ignores `undefined`
+  // outcomes and leaves the composer stuck in `submitting` phase.
+  if (resolved === undefined) throw new Error(t(CHAT_GONE_REFUSAL))
   if (resolved.kind === 'bot') {
-    if (typeof actions?.newPart !== 'function') return undefined
+    if (typeof actions?.newPart !== 'function') throw new Error(t(UNAVAILABLE_REFUSAL))
     await actions.newPart(resolved.bot.id, sessionId, { manual: true, clean: true })
     return { kind: 'success' }
   }
+  if (typeof actions?.groupNewPart !== 'function') throw new Error(t(UNAVAILABLE_REFUSAL))
   await runGroupNewPart({ room: resolved.room, actions, botIds: resolved.botIds })
   return { kind: 'success' }
 }

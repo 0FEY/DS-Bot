@@ -81,10 +81,12 @@ const KIND_RESIDUE = new Set(['done', 'stopped', 'cut', 'resumed', 'lookup'])
 const memberLine = record => record !== undefined && !SHOWN_ONLY.has(record.kind)
 
 const unseenWindow = (room, memberId) => {
-  const since = room.seen[memberId]
-  if (since === undefined) {
+  const seen = Number.isInteger(room.seen?.[memberId]) ? room.seen[memberId] : undefined
+  const floor = Number.isInteger(room.cleanFloor?.[memberId]) ? room.cleanFloor[memberId] : undefined
+  if (seen === undefined && floor === undefined) {
     return { all: room.log, lines: room.log.slice(-ROOM_FIRST_LOOK) }
   }
+  const since = Math.max(seen ?? 0, floor ?? 0)
   const all = room.log.filter(line => line.seq > since && line.botId !== memberId)
   return { all, lines: all.slice(-ROOM_DELTA_MAX) }
 }
@@ -480,6 +482,7 @@ export function install(rt) {
       }
     }
   }
+  rt.ensureRoomLog = ensureRoomLog
 
   const memberText = room => (line) => {
     const source = line.length === undefined ? line : rt.ledger.record(bookOf(room.id), line.seq)
@@ -985,6 +988,18 @@ export function install(rt) {
   rt.roomFolderNotice = roomFolderNotice
 
   const activeGroupDeliveries = new Map()
+  const pendingRoomPosts = new Map()
+  const enterPendingRoomPost = (roomId) => {
+    pendingRoomPosts.set(roomId, (pendingRoomPosts.get(roomId) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const next = (pendingRoomPosts.get(roomId) ?? 1) - 1
+      if (next <= 0) pendingRoomPosts.delete(roomId)
+      else pendingRoomPosts.set(roomId, next)
+    }
+  }
   const enterActiveGroupMember = (roomId, botId) => {
     const key = `${roomId}:${botId}`
     activeGroupDeliveries.set(key, (activeGroupDeliveries.get(key) ?? 0) + 1)
@@ -1026,7 +1041,7 @@ export function install(rt) {
       }
       room.sessions[member.id] = id
       rt.groupOwners.set(id, { botId: member.id, roomId: room.id })
-      const hadAnchoredSeen = Number.isInteger(room.seen?.[member.id])
+      const hadAnchoredSeen = Number.isInteger(room.seen?.[member.id]) || Number.isInteger(room.cleanFloor?.[member.id])
       const ref = await rt.desiredModel(member)
       if (ref !== undefined) {
         const modelScope = await rt.sessionModelScope?.(id, { cwd: dir }, ref) ?? { cwd: dir }
@@ -2332,15 +2347,33 @@ export function install(rt) {
     const room = rt.roomOf(roomId)
     if (room === undefined || !room.members.includes(botId)) return false
     if ((activeGroupDeliveries.get(`${room.id}:${botId}`) ?? 0) > 0) return true
+    if ((pendingRoomPosts.get(room.id) ?? 0) > 0) return true
     if (finalizing.has(room.id)) return true
     if ((rt.roomInbox?.get(room.id)?.length ?? 0) > 0 || (laterPosts.get(room.id)?.length ?? 0) > 0) return true
+    for (const byRoom of inflightDequeuedPosts.values()) {
+      if ((byRoom.get(room.id)?.length ?? 0) > 0) return true
+    }
+    const roomSid = rt.sessionOfRoom?.(room)
+    if (typeof roomSid === 'string' && roomSid !== '') {
+      const roomAgent = ctx.get?.('agents')?.get?.(roomSid)
+      if ((roomAgent?.inbox?.nextTurn?.length ?? 0) > 0 || (roomAgent?.inbox?.nextStep?.length ?? 0) > 0) {
+        return true
+      }
+    }
     if ([...rt.roomProgress.values()].some(round => round.roomId === room.id && round.starting === true)) return true
     if (activeInRoom(room, botId)) return true
     for (const waiter of rt.roomWaiters.values()) {
       if (waiter.roomId === room.id && waiter.botId === botId) return true
     }
     const handle = existingDb()
-    if (handle !== null) {
+    if (handle === null) {
+      if (rt.hasExistingCoordDb?.() === true || rt.coordDbError?.() != null) {
+        // Fail closed when a coordination DB exists on disk (or failed to open) so we
+        // never rotate a member whose active group work could not be verified.
+        rt.warn('ds-bot: coordination database unavailable while checking active group work for %s in %s', botId, room.id)
+        return true
+      }
+    } else {
       try {
         const works = handle.listWorks({ botId, kind: 'room_work', roomId: room.id, activeOnly: true, limit: null })
         if (works.some(work => isDelegationWork(work) && !isHeldRoomStatus(work.status))) {
@@ -5357,105 +5390,110 @@ export function install(rt) {
     const openingBotPost = postExtra.late !== true && postExtra.progress !== true && !noticeOnly
 
     if (running !== undefined) {
-      if (openingBotPost) rt.taintRoomImOrigin?.(room.id, postOrigin)
-      const { tainted } = openingBotPost
-        ? applyIncomingOrigin(room, postOrigin, { excludeReportId: postExtra.reportId, wasWorking: true })
-        : { tainted: false }
-      if (postExtra.reportBack === true) {
-        registerQueuedReport(room, sender, postExtra, { imOrigin, tainted: imOrigin !== undefined && tainted })
-      }
-      let loggedSeq
-      if (postExtra.failed !== undefined) {
-        running.failed.push(sender.name)
-      } else if (postExtra.resumed === true || postExtra.stopped === true || postExtra.done === true) {
-        const kind = postExtra.done === true ? 'done' : postExtra.stopped === true ? 'stopped' : postExtra.again === true ? 'cut' : 'resumed'
-        loggedSeq = say(room, { who: sender.name, botId: sender.id, kind, text: '', ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }) })?.seq
-      } else {
-        const line = [text, ...files.map(fileLine)].filter(Boolean).join('\n')
-        // The round must not go on as if the book had the line: draw only once it landed.
-        // `record.seq` is the number this line took; it is the seq the caller reports, and it
-        // is known even when the write later fails (which throws and reports nothing).
-        const record = appendLine(room, { who: sender.name, botId: sender.id, text: line, route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(postExtra.externalPost === true && Number.isInteger(postExtra.length) ? { overflow: true } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.duration === undefined ? {} : { duration: postExtra.duration }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) }, undefined, { externalPost: postExtra.externalPost === true, called })
-        try {
-          await rt.ledger.written?.(bookOf(room.id))
-        } catch (error) {
-          // The receipt was queued before this write; a line the book did not keep has no
-          // delivery to report, so its receipt goes with it.
-          if (postExtra.reportId !== undefined) dropRoomReport(postExtra.reportId)
-          rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
-          sayUnsaved(room, error)
-          throw error
+      const releasePendingPost = enterPendingRoomPost(room.id)
+      try {
+        if (openingBotPost) rt.taintRoomImOrigin?.(room.id, postOrigin)
+        const { tainted } = openingBotPost
+          ? applyIncomingOrigin(room, postOrigin, { excludeReportId: postExtra.reportId, wasWorking: true })
+          : { tainted: false }
+        if (postExtra.reportBack === true) {
+          registerQueuedReport(room, sender, postExtra, { imOrigin, tainted: imOrigin !== undefined && tainted })
         }
-        drawLine(room, record)
-        loggedSeq = record.seq
-        // The round can close while that write is awaited. `running` is the snapshot found
-        // above, so a round that closed meanwhile still reads as open here: ask the live map.
-        const live = runningRound(room.id)
-        // A stop and a natural close are not the same ending. A stopped round was ended on
-        // purpose: the line is drawn and goes no further, because opening the next round here
-        // would restart what the user just stopped.
-        const aborted = running.abort?.signal.aborted === true || live?.abort?.signal.aborted === true
-        if (!noticeOnly && aborted) {
-          if (postExtra.resumeWorkId !== undefined && Number.isInteger(postExtra.throughSeq) && postExtra.throughSeq > 0) {
-            releaseSynthesisWake(postExtra.resumeWorkId, postExtra.throughSeq)
-          }
-          try {
-            await rt.save()
-          } catch (error) {
-            // The line is on the book either way, so a failure to keep this state is not a
-            // reason to post it again.
-            const failure = error && typeof error === 'object' ? error : new Error(String(error))
-            failure.delivered = true
-            throw failure
-          }
-          // The round was stopped, so this post opens none. It also reports no seq: the
-          // contract is that a returned seq names a delivery the caller may rely on, and this
-          // line reached no round to be delivered by.
-          return undefined
-        }
-        if (!noticeOnly && (running.closed || live === undefined || live !== running || live.closed === true)) {
-          // A post that would join a round that has ended belongs to the next one, which calls
-          // its members at the line: one already closed cannot.
-          await holdForNextRound(room, [{
-            ...postExtra,
-            botId: sender.id,
-            name: sender.name,
-            text,
-            ...(files.length > 0 ? { files } : {}),
-            logged: record.seq,
-          }])
-          try {
-            await rt.save()
-          } catch (error) {
-            // The line is on the book either way, so a failure to keep this state is not a
-            // reason to post it again.
-            const failure = error && typeof error === 'object' ? error : new Error(String(error))
-            failure.delivered = true
-            throw failure
-          }
-          return undefined
-        }
-      }
-      const callOutcome = callPost(room, running, sender, text, typeof loggedSeq === 'number' ? { ...postExtra, logged: loggedSeq } : postExtra)
-      if (callOutcome === 'closed' && !isVisibleRoute(postExtra.route)) {
-        const aborted = running.abort?.signal.aborted === true || runningRound(room.id)?.abort?.signal.aborted === true
-        if (aborted) {
-          if (postExtra.resumeWorkId !== undefined && Number.isInteger(postExtra.throughSeq) && postExtra.throughSeq > 0) {
-            releaseSynthesisWake(postExtra.resumeWorkId, postExtra.throughSeq)
-          }
+        let loggedSeq
+        if (postExtra.failed !== undefined) {
+          running.failed.push(sender.name)
+        } else if (postExtra.resumed === true || postExtra.stopped === true || postExtra.done === true) {
+          const kind = postExtra.done === true ? 'done' : postExtra.stopped === true ? 'stopped' : postExtra.again === true ? 'cut' : 'resumed'
+          loggedSeq = say(room, { who: sender.name, botId: sender.id, kind, text: '', ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }) })?.seq
         } else {
-          const queuedPost = {
-            ...postExtra,
-            botId: sender.id,
-            name: sender.name,
-            text,
-            ...(typeof loggedSeq === 'number' ? { logged: loggedSeq } : {}),
-            ...(files.length > 0 ? { files } : {}),
+          const line = [text, ...files.map(fileLine)].filter(Boolean).join('\n')
+          // The round must not go on as if the book had the line: draw only once it landed.
+          // `record.seq` is the number this line took; it is the seq the caller reports, and it
+          // is known even when the write later fails (which throws and reports nothing).
+          const record = appendLine(room, { who: sender.name, botId: sender.id, text: line, route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(postExtra.externalPost === true && Number.isInteger(postExtra.length) ? { overflow: true } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.duration === undefined ? {} : { duration: postExtra.duration }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) }, undefined, { externalPost: postExtra.externalPost === true, called })
+          try {
+            await rt.ledger.written?.(bookOf(room.id))
+          } catch (error) {
+            // The receipt was queued before this write; a line the book did not keep has no
+            // delivery to report, so its receipt goes with it.
+            if (postExtra.reportId !== undefined) dropRoomReport(postExtra.reportId)
+            rt.warn('ds-bot: a line said in %s was not saved: %s', room.name, error?.message ?? error)
+            sayUnsaved(room, error)
+            throw error
           }
-          await holdForNextRound(room, [queuedPost])
+          drawLine(room, record)
+          loggedSeq = record.seq
+          // The round can close while that write is awaited. `running` is the snapshot found
+          // above, so a round that closed meanwhile still reads as open here: ask the live map.
+          const live = runningRound(room.id)
+          // A stop and a natural close are not the same ending. A stopped round was ended on
+          // purpose: the line is drawn and goes no further, because opening the next round here
+          // would restart what the user just stopped.
+          const aborted = running.abort?.signal.aborted === true || live?.abort?.signal.aborted === true
+          if (!noticeOnly && aborted) {
+            if (postExtra.resumeWorkId !== undefined && Number.isInteger(postExtra.throughSeq) && postExtra.throughSeq > 0) {
+              releaseSynthesisWake(postExtra.resumeWorkId, postExtra.throughSeq)
+            }
+            try {
+              await rt.save()
+            } catch (error) {
+              // The line is on the book either way, so a failure to keep this state is not a
+              // reason to post it again.
+              const failure = error && typeof error === 'object' ? error : new Error(String(error))
+              failure.delivered = true
+              throw failure
+            }
+            // The round was stopped, so this post opens none. It also reports no seq: the
+            // contract is that a returned seq names a delivery the caller may rely on, and this
+            // line reached no round to be delivered by.
+            return undefined
+          }
+          if (!noticeOnly && (running.closed || live === undefined || live !== running || live.closed === true)) {
+            // A post that would join a round that has ended belongs to the next one, which calls
+            // its members at the line: one already closed cannot.
+            await holdForNextRound(room, [{
+              ...postExtra,
+              botId: sender.id,
+              name: sender.name,
+              text,
+              ...(files.length > 0 ? { files } : {}),
+              logged: record.seq,
+            }])
+            try {
+              await rt.save()
+            } catch (error) {
+              // The line is on the book either way, so a failure to keep this state is not a
+              // reason to post it again.
+              const failure = error && typeof error === 'object' ? error : new Error(String(error))
+              failure.delivered = true
+              throw failure
+            }
+            return undefined
+          }
         }
+        const callOutcome = callPost(room, running, sender, text, typeof loggedSeq === 'number' ? { ...postExtra, logged: loggedSeq } : postExtra)
+        if (callOutcome === 'closed' && !isVisibleRoute(postExtra.route)) {
+          const aborted = running.abort?.signal.aborted === true || runningRound(room.id)?.abort?.signal.aborted === true
+          if (aborted) {
+            if (postExtra.resumeWorkId !== undefined && Number.isInteger(postExtra.throughSeq) && postExtra.throughSeq > 0) {
+              releaseSynthesisWake(postExtra.resumeWorkId, postExtra.throughSeq)
+            }
+          } else {
+            const queuedPost = {
+              ...postExtra,
+              botId: sender.id,
+              name: sender.name,
+              text,
+              ...(typeof loggedSeq === 'number' ? { logged: loggedSeq } : {}),
+              ...(files.length > 0 ? { files } : {}),
+            }
+            await holdForNextRound(room, [queuedPost])
+          }
+        }
+        settleQueuedReportInRound(room, postExtra)
+      } finally {
+        releasePendingPost()
       }
-      settleQueuedReportInRound(room, postExtra)
       try {
         await rt.save()
       } catch (error) {
