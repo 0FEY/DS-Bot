@@ -361,6 +361,9 @@ export default {
               }
               throw error
             }
+            if (answer.ok && !parsed.ok) {
+              throw new Error(`Feishu returned an invalid JSON endpoint response (HTTP ${answer.status})`)
+            }
             return {
               ok: answer.ok,
               status: answer.status,
