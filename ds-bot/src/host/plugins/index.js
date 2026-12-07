@@ -2833,7 +2833,39 @@ function oversizedConsentMessage(hashError) {
     return buildPluginsView()
   }
 
-  async function installPlugin({ id, spec, approvedBuilds, customMeta } = {}) {
+  function mcpInstallDigest(entry) {
+    if (!entry || entry.kind !== 'mcp') return null
+    const payload = {
+      id: entry.id,
+      slot: entry.slot ?? null,
+      mcp: entry.install?.mcp ?? null,
+    }
+    return createHash('sha256').update(JSON.stringify(payload)).digest('hex')
+  }
+
+  function describeMcpInstall(entry) {
+    if (!entry || entry.kind !== 'mcp') return null
+    const rawMcp = entry.install?.mcp ?? null
+    const sanitized = rawMcp ? sanitizeMcpConfig(rawMcp) : null
+    if (!sanitized) return { summary: 'MCP server', digest: mcpInstallDigest(entry) }
+    let summary
+    if (sanitized.transport === 'streamable-http') {
+      const headers = sanitized.headerKeys?.length ? ` (headers: ${sanitized.headerKeys.join(', ')})` : ''
+      summary = `HTTP MCP ${sanitized.url || ''}${headers}`.trim()
+    } else {
+      const target = [sanitized.command || sanitized.packageSpec || '', ...(Array.isArray(sanitized.args) ? sanitized.args : [])]
+        .filter(Boolean)
+        .join(' ')
+      const env = sanitized.envKeys?.length ? ` (env: ${sanitized.envKeys.join(', ')})` : ''
+      summary = `stdio MCP ${target}${env}`.trim()
+    }
+    return {
+      summary: summary.slice(0, 220),
+      digest: mcpInstallDigest(entry),
+    }
+  }
+
+  async function installPlugin({ id, spec, approvedBuilds, customMeta, expectedMcpDigest } = {}) {
     ensureWritable()
     await rt.load()
     await Promise.all([refreshBundles(), loadCatalogFresh()])
@@ -2843,7 +2875,20 @@ function oversizedConsentMessage(hashError) {
     const customEntry = id ? findCustomEntry(id) : null
     const existingEntry = customEntry ?? (id ? (findCatalogEntry(id, catalogEntries) ?? findSnapshotEntry(id)) : null)
 
+    if (expectedMcpDigest && existingEntry?.kind !== 'mcp') {
+      throw Object.assign(
+        new Error('This MCP plugin is no longer available with the approved configuration. Re-list and try again.'),
+        { code: 'bot/refused' },
+      )
+    }
+
     if (existingEntry?.kind === 'mcp') {
+      if (expectedMcpDigest && mcpInstallDigest(existingEntry) !== expectedMcpDigest) {
+        throw Object.assign(
+          new Error('This MCP plugin configuration changed while awaiting approval. Re-list and try again.'),
+          { code: 'bot/refused' },
+        )
+      }
       const rawMcp = existingEntry.install?.mcp ?? null
       const mcpPkg = rawMcp?.packageSpec ? (registrySpecPackageName(rawMcp.packageSpec) ?? null) : null
       const mcpPin = rawMcp?.transport === 'stdio' && rawMcp.packageSpec
@@ -3057,7 +3102,7 @@ function oversizedConsentMessage(hashError) {
     await rt.load()
     await Promise.all([refreshBundles(), loadCatalogFresh()])
     const store = pluginStore()
-    const entry = findKnownEntry(targetId) ?? nativePlugins.get(targetId)
+    const entry = findKnownEntry(targetId) ?? nativePlugins.get(targetId) ?? builtinPlugins.get(targetId)
     const togglePkg = entry?.install?.packageName ?? entry?.packageName ?? (targetId.startsWith('dsh:') ? targetId.slice('dsh:'.length) : null)
     const toggleSlot = entry?.slot ?? findRetiredSlotBundle(togglePkg)?.slot ?? null
 
@@ -3743,6 +3788,22 @@ function oversizedConsentMessage(hashError) {
     canUpdateBundles: () => typeof pluginManager()?.updateBundle === 'function',
     slotDefaultFor: slot => (slot ? (slotDefaults.get(slot) ?? null) : null),
     pendingRestartFor: pkgName => (pkgName ? (pendingRestartPackages.get(pkgName) ?? null) : null),
+    packageNameForSpec: spec => registrySpecPackageName(String(spec ?? '').trim()) ?? null,
+    inferredSlotForSpec: (spec) => {
+      const raw = String(spec ?? '').trim()
+      if (!raw) return null
+      const pkg = registrySpecPackageName(raw) ?? raw
+      const cat = findCatalogEntry(`dsh:${pkg}`, peekCatalog().entries)
+      if (cat?.slot) return cat.slot
+      const retired = findRetiredSlotBundle(pkg)
+      return retired?.slot ?? null
+    },
+    describeMcpInstallById: (id) => {
+      const targetId = String(id ?? '').trim()
+      if (!targetId) return null
+      const entry = findCustomEntry(targetId) ?? findCatalogEntry(targetId, peekCatalog().entries) ?? findSnapshotEntry(targetId)
+      return describeMcpInstall(entry)
+    },
     assertInstallAllowed: async ({ id, spec, signal } = {}) => {
       await loadCatalogFresh({ signal })
       const existingEntry = id ? findKnownEntry(id, peekCatalog().entries) : null
