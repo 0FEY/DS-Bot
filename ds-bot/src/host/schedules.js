@@ -69,8 +69,9 @@ const textOfContent = content => (Array.isArray(content)
 // under `[SCHEDULE REMINDER]` / `[SCHEDULE REMINDER BATCH]`, so a prompt that even starts
 // with or mentions `[SCHEDULE CHANGE]` can never move it to the first line. The header
 // must be its own line: `[SCHEDULE CHANGE]ing the plan` is user text, not a notice.
+// parts.js reuses this single matcher when it hands queued input to a fresh part.
 const SCHEDULE_CHANGE_FIRST_LINE = /^\[SCHEDULE CHANGE\](?:\r?\n|$)/
-const isScheduleChangeNotice = (message) => message?.source?.kind === 'schedule'
+export const isScheduleChangeNotice = (message) => message?.source?.kind === 'schedule'
   && SCHEDULE_CHANGE_FIRST_LINE.test(textOfContent(message.content).trimStart())
 
 // A `[SCHEDULE CHANGE]` notice's task id, or undefined for any other message
@@ -472,7 +473,22 @@ export function install(rt) {
   const isRelaySession = (sessionId) => rt.roomOf(sessionId) !== undefined
     || (rt.pastOwners?.get(sessionId)?.roomId !== undefined && rt.pastOwners.get(sessionId).botId === undefined)
 
-  async function projectScheduledStep(sessionId, decision, step) {
+  // Every `[SCHEDULE CHANGE]` notice a relay Session's durable inbox still holds, in both
+  // pending lists, is noise the relay never reads. Removing each one durably (one splice
+  // per notice) also covers copies persisted before this filter existed: they must never
+  // sit ahead of a genuine delivery, because the loop claims only the head of next-turn
+  // per turn, so a stranded head notice would end the waking turn as a noise-only no-op
+  // and leave the real reminder queued behind it.
+  const purgeRelayNotices = (inbox) => {
+    if (typeof inbox?.remove !== 'function') return
+    for (const pending of [...inbox.nextStep ?? [], ...inbox.nextTurn ?? []]) {
+      if (!isScheduleChangeNotice(pending)) continue
+      if (typeof pending.id !== 'string' || pending.id === '') continue
+      try { inbox.remove(pending.id) } catch { /* a notice that already left the inbox is gone anyway */ }
+    }
+  }
+
+  async function projectScheduledStep(sessionId, decision, step, agent) {
     if (!decision?.messages?.some(message => message.source?.kind === 'schedule')) return decision
     // A group chat's own Session is only the relay: it never reads its messages, but every
     // admitted one commits as `user/message` and is forwarded to the group as a post from
@@ -491,7 +507,32 @@ export function install(rt) {
     // passes straight through the outer clock listeners, so no time-context message revives
     // the empty batch into a wasted step. Past the first step an empty batch ends the turn
     // completed instead of degrading it to blocked.
+    //
+    // The exact cost of the mid-turn empty enter, verified against the real loop and the
+    // real dsh-time-context plugin (schedules.test.js): the loop claims synchronously
+    // inside send(), so only input written without any insertion event (a reload-window
+    // delivery) can still reach this collapse. The clock listeners compose outside this
+    // listener in production (they are prepended, and a reload may reorder them either
+    // way), and they append their reading to ANY non-reject decision whose injection is
+    // due — including this emptied one. When the clock is not due, enter:[] hits the
+    // loop's empty-batch break and the turn ends without another model call; when it is
+    // due, exactly one extra step runs carrying nothing but the clock reading. Reject
+    // would avoid that step but truncates tool-chain turns and strands queued input
+    // (the reject path never re-reads the inbox), so the bounded single clock step is
+    // the correct trade.
     if (relay && messages.length < decision.messages.length && !messages.some(message => !isContextOnlySource(message?.source))) {
+      // dsh-agent-loop's step-1 reject path closes the turn without re-reading the inbox,
+      // so anything still queued in next-turn would sit until some unrelated later wake.
+      // Once the driver is fully idle, its remaining input is re-driven through the public
+      // send/inbox surface (the same move parts.js' wake() performs), so a genuine reminder
+      // stranded behind a pre-upgrade notice starts its turn at once. Mid-turn the empty
+      // batch needs no such push: the turn's normal break re-reads the inbox itself.
+      if (step === 1 && typeof rt.redriveInbox === 'function' && agent !== undefined && agent !== null) {
+        const redrive = rt.redriveInbox
+        void agent.whenIdle?.().then(() => {
+          if (redrive(agent)) rt.warn('ds-bot: re-drove input stranded behind a schedule notice collapsed on relay %s', sessionId)
+        }).catch(() => {})
+      }
       return step === 1 ? { kind: 'reject' } : { kind: 'enter', messages: [] }
     }
     if (rt.groupVaultMask(sessionId) === undefined) return messages === decision.messages ? decision : { ...decision, messages }
@@ -937,14 +978,18 @@ export function install(rt) {
   // folder switch moves the group on to a fresh part. Member sessions and Bot chats keep
   // theirs — their agents genuinely read it — and a notice without a parseable task id is
   // still a noise notice on a relay Session, so the immediate drop precedes the id check.
+  //
+  // The relay purge sweeps the whole inbox on every insertion, not just the new arrival:
+  // the event fires inside send() BEFORE the driver is woken, so notices persisted before
+  // this filter existed leave the queue while there is still time — a waking delivery's
+  // first claim then picks the genuine input behind them instead of the noise copy, which
+  // is the exact race that used to strand a real reminder behind a pre-upgrade notice.
   ctx.on('agent/inbox/inserted', ({ agent, message } = {}) => {
     if (message === undefined || message === null) return
     const inbox = agent?.inbox
     if (typeof inbox?.remove !== 'function') return
-    if (isScheduleChangeNotice(message) && isRelaySession(agent?.id)) {
-      if (typeof message.id === 'string' && message.id !== '') {
-        try { inbox.remove(message.id) } catch { /* a notice that already left the inbox is gone anyway */ }
-      }
+    if (isRelaySession(agent?.id)) {
+      purgeRelayNotices(inbox)
       return
     }
     const taskId = scheduleChangeTaskId(message)
@@ -958,6 +1003,24 @@ export function install(rt) {
         try { inbox.remove(pending.id) } catch { /* a notice that already left the inbox is gone anyway */ }
       }
     }
+  })
+
+  // A relay Session resumed or created under this version may carry notices its inbox
+  // persisted before the insertion filter existed. They leave before anything can claim,
+  // forward or promote them: the creation listeners run before the agent is handed out,
+  // and the insertion sweep above covers every later arrival. State is adopted
+  // synchronously inside rt.load(), so a loaded store answers at once; only a creation
+  // from inside the load itself (an adopt listener resolving an agent) defers the sweep
+  // past it — awaiting rt.load() directly here would deadlock that very load.
+  ctx.on('agent/created', ({ agent } = {}) => {
+    if (agent === undefined || agent === null || typeof agent.inbox?.remove !== 'function') return
+    if (rt.hasLoaded?.() === true) {
+      if (isRelaySession(agent.id)) purgeRelayNotices(agent.inbox)
+      return
+    }
+    void rt.load().then(() => {
+      if (isRelaySession(agent.id)) purgeRelayNotices(agent.inbox)
+    }).catch(() => {})
   })
 
   async function blockedScheduleSessionIds() {

@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { setTimeout as realDelay } from 'node:timers/promises'
+import { Context } from '@deepseek-ai/cordis'
+import { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
+import * as TimeContext from '@deepseek-ai/dsh-time-context'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
 import { reminderText } from '../src/host/schedules.js'
@@ -618,6 +624,58 @@ test('[SCHEDULE CHANGE] leaves a group relay inbox the moment it is inserted, bu
   }
   const unrelated = insert('outside-team', notice('n-outside'))
   assert.equal(unrelated.nextStep.length, 1, 'a Session outside the team keeps its notice')
+})
+
+test('a relay agent resumed with pre-upgrade notices in its durable inbox is purged at creation, before anything can claim them', async (t) => {
+  // The insertion sweep only sees arrivals. Notices a relay Session persisted before
+  // the filter existed sit in the durable inbox of an agent resumed after upgrade, so
+  // the creation announcement sweeps both pending lists once — before any wake,
+  // forward or promotion could read them. Members and Bots keep theirs as context.
+  const team = structuredClone(TEAM)
+  team.rooms.g1.sessionId = 'launch-current'
+  team.rooms.g1.parts = [{ sessionId: 'launch-old-part', endedAt: 9 }]
+  team.rooms.g1.sessions = { m1: 'chief-in-launch' }
+  const { ctx, home, rt } = setup({}, team)
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  const inboxOf = () => {
+    const state = { nextStep: [], nextTurn: [] }
+    return Object.assign(state, {
+      prepend(queue, msg) { (queue === 'next-step' ? state.nextStep : state.nextTurn).unshift(msg) },
+      append(queue, msg) { (queue === 'next-step' ? state.nextStep : state.nextTurn).push(msg) },
+      remove(msgId) {
+        for (const list of [state.nextStep, state.nextTurn]) {
+          const at = list.findIndex(item => item?.id === msgId)
+          if (at !== -1) { list.splice(at, 1); return true }
+        }
+        return false
+      },
+    })
+  }
+  const notice = (id) => ({
+    id,
+    role: 'user',
+    source: { kind: 'schedule' },
+    content: [{ type: 'text', text: scheduleChangeNoticeText('schedule-1', 'Standup', 'updated') }],
+  })
+  const reminder = { id: 'r1', role: 'user', source: { kind: 'schedule' }, content: [{ type: 'text', text: '[SCHEDULE REMINDER]\nreminder_prompt_json: "run"' }] }
+  const user = { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] }
+
+  const resumed = inboxOf()
+  resumed.nextStep.push(notice('old-step'), reminder)
+  resumed.nextTurn.push(notice('old-turn'), user)
+  await ctx.emitAsync('agent/created', { agent: { id: 'launch-current', session: { id: 'launch-current' }, inbox: resumed }, source: 'resume' })
+  assert.deepEqual([...resumed.nextStep, ...resumed.nextTurn].map(msg => msg.id), ['r1', 'u1'], 'both lists are swept of notices; genuine input in both lists is untouched')
+
+  const earlierPart = inboxOf()
+  earlierPart.nextTurn.push(notice('old-part-notice'))
+  await ctx.emitAsync('agent/created', { agent: { id: 'launch-old-part', session: { id: 'launch-old-part' }, inbox: earlierPart }, source: 'resume' })
+  assert.deepEqual(earlierPart.nextTurn, [], 'a historical relay part is swept the same way')
+
+  const member = inboxOf()
+  member.nextTurn.push(notice('member-notice'))
+  await ctx.emitAsync('agent/created', { agent: { id: 'chief-in-launch', session: { id: 'chief-in-launch' }, inbox: member }, source: 'resume' })
+  assert.equal(member.nextTurn.length, 1, 'a member session keeps its notice as readable context')
 })
 
 test('a relay step that drops its only input as [SCHEDULE CHANGE] noise collapses without a model step', async (t) => {
@@ -1833,4 +1891,350 @@ test('on DSH 0.2.2 the no-op fast path never answers callers DSH itself would re
   // A call without any Agent is an internal error in DSH, never a cached success.
   await run({ id: 'own', action: 'update', title: 'Mine', prompt: 'do it' }, undefined)
   assert.equal(schedule.edits.length, before + 3, 'an agent-less call reaches the real service')
+})
+
+// ---------------------------------------------------------------------------
+// Real-DSH regression rig: genuine ReactLoopAgent drivers (dsh-agent-loop 0.2.2-rc.5)
+// behind the DS Bot runtime, the same pattern delivery-durability.test.js uses.
+// A test drives the REAL loop: send()/followup() wake the driver, the durable inbox
+// splices claim, and the pre-step waterfall composes the production listener chain —
+// so stranding, collapse, and re-drive are verified against the loop's own semantics,
+// not a reimplementation of them.
+
+const settle = async (check, ms = 5000, label = 'condition not reached') => {
+  const until = Date.now() + ms
+  while (!check() && Date.now() < until) await realDelay(10)
+  assert.ok(check(), label)
+}
+
+const textOf = content => (Array.isArray(content) ? content.map(block => block?.text ?? '').join('\n') : String(content ?? ''))
+
+const REAL_TEAM = {
+  version: 1,
+  mainBotIds: ['m1'],
+  revision: 1,
+  bots: {
+    m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Chief of Staff', instructions: '', createdAt: 1 },
+    w1: { id: 'w1', sessionId: 'w2', name: 'Writer', role: '', instructions: '', createdAt: 2 },
+  },
+  rooms: { g1: { id: 'g1', name: 'Launch', named: true, members: ['m1', 'w1'], admin: 'm1', mode: 'admin', notice: '', createdAt: 4 } },
+  exchanges: [],
+  exchangeTurns: {},
+  questions: {},
+}
+
+// A `[SCHEDULE CHANGE]` notice exactly as dsh-schedule's notify() writes it (verbatim
+// transcription, as in the simulated tests above), created through the real message
+// factory so it carries the immutable id/role the durable inbox requires.
+const realNotice = (id, title = 'Standup', change = 'updated') => createUserMessage({
+  content: [{ type: 'text', text: scheduleChangeNoticeText(id, title, change) }],
+  source: { kind: 'schedule' },
+})
+
+// A genuine reminder delivery framed by dsh-schedule's own renderer.
+const realReminder = (prompt = 'Where are we?') => createUserMessage({
+  content: [{ type: 'text', text: renderReminderFraming({ id: 'schedule-1', prompt, scheduledAt: '2030-01-01T00:00:00.000Z' }) }],
+  source: { kind: 'schedule' },
+})
+
+async function createRealRelayRig(t, { streamHandler, team = structuredClone(REAL_TEAM), clock = undefined, autoLoad = true, beforeRuntime } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-schedules-real-'))
+  const workDir = join(home, 'workspace')
+  mkdirSync(workDir, { recursive: true })
+  writeFileSync(join(home, 'state.json'), JSON.stringify(team))
+
+  const root = new Context()
+  await mountAgentLoopTestDependencies(root)
+  if (clock !== undefined) await root.plugin(TimeContext, clock)
+
+  const llmCalls = []
+  class TestAdapter extends LlmAdapter {
+    async resolveModel(provider, id) {
+      return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100_000 } }
+    }
+    async *stream(options) {
+      const index = llmCalls.push({ sessionId: options.sessionId, options }) - 1
+      yield* streamHandler(options, index)
+    }
+  }
+  root.llm.registerAdapter(['test'], new TestAdapter())
+  await mountAgentLoopTestHarness(root)
+
+  const agents = new Map()
+  const registerSession = async (sid) => {
+    if (agents.has(sid)) return agents.get(sid)
+    const agent = await root.agentLoop.create(SessionId(sid), { provider: 'test', model: 'mock', cwd: workDir })
+    agents.set(sid, agent)
+    return agent
+  }
+
+  // beforeRuntime seeds the pre-upgrade world: agents and durable inbox input that
+  // existed before this runtime version could install any listener.
+  if (beforeRuntime !== undefined) await beforeRuntime({ registerSession, agents, root })
+
+  const ctx = fakeContext({
+    services: {
+      agents: root.agents,
+      llm: root.llm,
+      sessions: root.sessions,
+      tools: root.tools,
+      workspaceRegistry: {
+        get: () => ({ id: 'w1', path: workDir }),
+        list: () => [{ id: 'w1', path: workDir }],
+        resolveByPath: async () => ({ id: 'w1', path: workDir }),
+        create: async path => ({ id: 'w1', path }),
+        archiveSession: async () => {},
+      },
+      sessionController: {
+        create: async () => {
+          const sid = `created-${agents.size + 1}`
+          await registerSession(sid)
+          return { sessionId: sid }
+        },
+        fork: async () => {
+          const sid = `fork-${agents.size + 1}`
+          await registerSession(sid)
+          return { sessionId: sid }
+        },
+        resolveAgent: async sid => ({ agent: await registerSession(sid) }),
+        selectModel: async () => {},
+        page: async () => ({ records: [], hasMore: false }),
+        inspect: async sid => ({ events: agents.get(sid)?.session?.snapshotEvents?.() ?? [] }),
+      },
+      sessionTitle: { rename: async () => {} },
+      // dsh-time-context owns the clock when it is mounted: the same presence signal
+      // production's projection registry carries, so the runtime's own clock listener
+      // disables itself exactly as it does against the real plugin.
+      ...(clock === undefined ? {} : { sessionProjections: { stateOf: (_session, key) => (key === 'timeContext' ? {} : undefined) } }),
+    },
+  })
+  Object.assign(ctx, {
+    agents: root.agents,
+    llm: root.llm,
+    sessions: root.sessions,
+    tools: root.tools,
+    workspaceRegistry: ctx.get('workspaceRegistry'),
+    sessionController: ctx.get('sessionController'),
+    sessionTitle: ctx.get('sessionTitle'),
+  })
+
+  // Bridge the real harness's agent-scoped events onto the fake context the DS Bot
+  // runtime listens on, exactly like production where both sit in one cordis isolate:
+  // notifications are contained per listener, the creation announcement is serial,
+  // and the pre-step waterfall composes the runtime's chain inside the root's own
+  // listeners (a prepended root listener — dsh-time-context's — stays outermost).
+  root.on('session/event', (session, event) => {
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      if (listener.length >= 2) listener(session, event)
+    }
+  })
+  for (const evName of ['agent/inbox/inserted', 'agent/inbox/claimed', 'agent/inbox/discarded', 'agent/disposed', 'agent/status', 'agent/assistant-stream']) {
+    root.on(evName, (payload) => {
+      for (const listener of ctx.listeners.get(evName) ?? []) listener(payload)
+    })
+  }
+  // agent/created is serial in production: the announcement awaits each listener in
+  // order, so the bridge returns the runtime listeners' completion.
+  root.on('agent/created', payload => Promise.all(
+    (ctx.listeners.get('agent/created') ?? []).map(listener => listener(payload)),
+  ))
+  for (const evName of ['agent/pre-step', 'agent/request-error']) {
+    root.on(evName, async (payload, next) => {
+      const chain = ctx.listeners.get(evName) ?? []
+      const run = index => (index < chain.length ? chain[index](payload, () => run(index + 1)) : next())
+      return run(0)
+    })
+  }
+
+  const rt = createRuntime(ctx, { home })
+  for (const def of rt.teamTools) root.tools.register(def)
+
+  t.after(async () => {
+    await ctx.dispose()
+    await root.fiber.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
+  if (autoLoad) await rt.load()
+  const eventsOf = sid => agents.get(sid)?.session?.snapshotEvents?.() ?? []
+  const userTexts = sid => eventsOf(sid)
+    .filter(ev => ev.type === 'user/message')
+    .map(ev => textOf(ev.data?.content ?? ev.data?.message?.content))
+  return { home, root, ctx, rt, agents, registerSession, llmCalls, eventsOf, userTexts }
+}
+
+// The model completes every step with one short text answer unless a test says otherwise.
+const plainTextStream = async function* () {
+  yield { type: 'block-start', index: 0, blockType: 'text' }
+  yield { type: 'text-delta', index: 0, text: 'noted' }
+  yield { type: 'block-end', index: 0, block: { type: 'text', text: 'noted' } }
+  yield { type: 'finish', reason: { kind: 'stop' } }
+}
+
+test('(real ReactLoopAgent) a reminder delivered behind a pre-upgrade [SCHEDULE CHANGE] notice runs in the same wake: the insertion sweep drops the notice before the first claim', async (t) => {
+  // Pre-upgrade durable state: the relay session's next-turn queue holds the noise
+  // notice at its head, seeded before the runtime exists so the insertion filter
+  // cannot have seen it — exactly how 0.2.2-era deliveries persisted.
+  let agent
+  const rig = await createRealRelayRig(t, {
+    streamHandler: plainTextStream,
+    async beforeRuntime({ registerSession }) {
+      agent = await registerSession('g1')
+      agent.send(realNotice('schedule-1'), 'next-turn', false)
+    },
+  })
+  assert.equal(agent.inbox.nextTurn.length, 1, 'the pre-upgrade notice sits at the head of next-turn')
+
+  // The task fires after the runtime loaded: DSH delivers the genuine reminder with
+  // followup() — one splice behind the stranded notice, then the driver wake.
+  // agent/inbox/inserted fires inside send() BEFORE wakeDriver(), so the relay sweep
+  // must empty the queue of notices while the claim is still ahead of it.
+  agent.followup(realReminder('Where are we?'))
+
+  await settle(() => rig.eventsOf('g1').some(ev => ev.type === 'turn/end'), 5000, 'the waking delivery must settle a turn')
+  await settle(() => rig.llmCalls.filter(call => call.sessionId === 'g1').length >= 1, 5000, 'the reminder must reach the model')
+
+  const calls = rig.llmCalls.filter(call => call.sessionId === 'g1')
+  assert.equal(calls.length, 1, 'exactly one model step: no noise-only turn burns a step before or after')
+  const userText = calls[0].options.messages.filter(m => m.role === 'user').map(m => textOf(m.content)).join('\n')
+  assert.ok(userText.includes('Where are we?'), 'the genuine reminder enters the step')
+  assert.ok(!userText.includes('[SCHEDULE CHANGE]'), 'the notice never enters any model request')
+
+  const ends = rig.eventsOf('g1').filter(ev => ev.type === 'turn/end')
+  assert.equal(ends.length, 1, 'one turn total: no stranded second wake, no blocked noise turn')
+  assert.equal(ends[0].data.reason.kind, 'completed', 'the waking turn completes normally')
+  const committed = rig.userTexts('g1')
+  assert.ok(committed.some(text => text.includes('Where are we?')), 'the reminder is admitted to the transcript')
+  assert.ok(!committed.some(text => text.includes('[SCHEDULE CHANGE]')), 'the notice is never admitted as a user message')
+  assert.equal(agent.inbox.nextTurn.length + agent.inbox.nextStep.length, 0, 'nothing remains queued or stranded')
+})
+
+test('(real ReactLoopAgent) a notice claimed at a turn boundary collapses the noise turn, and the reminder stranded behind it is re-driven into its own turn', async (t) => {
+  // The defense-in-depth path. dsh-agent-loop claims the inbox synchronously inside
+  // send() itself, so no insertion-bearing wake can ever deliver an unpurged notice
+  // to a step-1 claim anymore — the insertion sweep always lands first. What residue
+  // can still reach a turn-opening claim is input that entered the durable inbox
+  // without any insertion event at all: a delivery written while DS Bot itself was
+  // reloading (no listener existed), replayed at the loop's own re-loop boundary.
+  // This test reproduces that exact durable shape through the session log, the same
+  // persistence every inbox input takes. dsh-agent-loop's step-1 reject path closes
+  // the turn without re-reading the inbox, so without the re-drive the genuine
+  // reminder behind the notice would wait for some unrelated later wake.
+  const rig = await createRealRelayRig(t, { streamHandler: plainTextStream })
+  const agent = await rig.registerSession('g1')
+
+  // Turn 1 wakes on a genuine reminder. Its step-1 claim is synchronous inside
+  // followup(), so a splice written immediately after lands mid-turn, before the
+  // boundary that closes the turn: the pre-upgrade residue — a noise notice ahead
+  // of a second genuine reminder — sits in next-turn exactly as a reload-window
+  // delivery would have left it.
+  agent.followup(realReminder('first task'))
+  agent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [realNotice('schedule-1')] })
+  agent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 1, inserted: [realReminder('second task')] })
+  assert.equal(agent.inbox.nextTurn.length, 2, 'the residue sits in the durable inbox behind the running turn')
+
+  await settle(() => rig.eventsOf('g1').filter(ev => ev.type === 'turn/end').length >= 3, 5000, 'the stranded reminder must be re-driven into its own turn')
+
+  const ends = rig.eventsOf('g1').filter(ev => ev.type === 'turn/end')
+  assert.equal(ends[0].data.reason.kind, 'completed', 'the first reminder turn completes normally')
+  assert.equal(ends[1].data.reason.kind, 'blocked', 'the noise-only re-loop turn collapses as a reject (recorded blocked)')
+  assert.equal(ends[2].data.reason.kind, 'completed', 'the re-driven reminder turn completes')
+
+  const calls = rig.llmCalls.filter(call => call.sessionId === 'g1')
+  assert.equal(calls.length, 2, 'two model steps overall: the two genuine reminders — the collapsed turn spends none')
+  const secondText = calls[1].options.messages.filter(m => m.role === 'user').map(m => textOf(m.content)).join('\n')
+  assert.ok(secondText.includes('second task'), 'the stranded reminder reaches the model in its re-driven turn')
+  for (const call of calls) {
+    const allText = call.options.messages.filter(m => m.role === 'user').map(m => textOf(m.content)).join('\n')
+    assert.ok(!allText.includes('[SCHEDULE CHANGE]'), 'the notice never enters any model request')
+  }
+  assert.ok(!rig.userTexts('g1').some(text => text.includes('[SCHEDULE CHANGE]')), 'the notice is never admitted as a user message')
+  assert.equal(agent.inbox.nextTurn.length + agent.inbox.nextStep.length, 0, 'nothing remains queued or stranded')
+  await realDelay(50)
+  assert.equal(rig.eventsOf('g1').filter(ev => ev.type === 'turn/start').length, 3, 'exactly three turns: the re-drive fires once and terminates')
+})
+
+test('(real ReactLoopAgent, real dsh-time-context) a mid-turn collapse is invisible when the clock is not due, and costs exactly one clock-only model step when it is', async (t) => {
+  // dsh-time-context 0.2.2-rc.5 registers its listener prepended on the harness root,
+  // so it composes OUTSIDE the whole runtime chain (the reload-order comment in
+  // time-context.js documents the same in production). The mid-turn collapse returns
+  // enter:[] — but the outer clock appends its reading to any surviving enter whose
+  // injection is due, reviving the batch past the loop's empty-batch break. This test
+  // documents the exact cost with the real plugin at refreshIntervalMs 0 (injection
+  // due at every step): the notice copy still never enters a request, and the waste
+  // is bounded at exactly one model step carrying nothing but the clock.
+  const rig = await createRealRelayRig(t, {
+    clock: { refreshIntervalMs: 0 },
+    streamHandler: plainTextStream,
+  })
+  const agent = await rig.registerSession('g1')
+
+  agent.followup(realReminder('the clock-due batch'))
+  // The step-1 claim is synchronous inside followup(), so this splice lands in
+  // next-step mid-turn, before the boundary that closes the turn — the exact durable
+  // shape a delivery written while DS Bot itself was reloading (no insertion
+  // listener existed) leaves behind.
+  agent.session.append('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [realNotice('schedule-1')] })
+  assert.equal(agent.inbox.nextStep.length, 1, 'the durable splice is visible to the driver inbox at once')
+
+  await settle(() => rig.eventsOf('g1').some(ev => ev.type === 'turn/end'), 5000, 'the turn must settle')
+
+  const calls = rig.llmCalls.filter(call => call.sessionId === 'g1')
+  assert.equal(calls.length, 2, 'clock due at the collapsed step: the turn is 2 model steps — the collapse itself plus exactly one revived clock step')
+  const stepTwoUsers = calls[1].options.messages.filter(m => m.role === 'user')
+  // Newly admitted input appends after the turn's history: the revived step's only
+  // fresh message is the clock reading itself — no reminder re-delivery, and the
+  // notice copy nowhere in the request at all.
+  assert.equal(stepTwoUsers.at(-1).source?.kind, 'time-context', 'the revived step’s only fresh input is the clock injection')
+  const stepTwoText = stepTwoUsers.map(m => textOf(m.content)).join('\n')
+  assert.ok(!stepTwoText.includes('[SCHEDULE CHANGE]'), 'the notice copy never enters the revived step')
+  const turnOne = rig.eventsOf('g1').filter(ev => ev.type === 'turn/end')[0]
+  assert.equal(turnOne.data.reason.kind, 'completed', 'the turn still completes normally')
+  const committed = rig.userTexts('g1')
+  assert.ok(!committed.some(text => text.includes('[SCHEDULE CHANGE]')), 'the notice is never admitted as a user message')
+  assert.equal(agent.inbox.nextTurn.length + agent.inbox.nextStep.length, 0, 'nothing remains queued')
+  await realDelay(50)
+  assert.equal(rig.llmCalls.filter(call => call.sessionId === 'g1').length, 2, 'no further step follows: the revived clock step is the whole cost')
+})
+
+test('(real ReactLoopAgent) forward() onto a fresh relay part drops pre-upgrade [SCHEDULE CHANGE] copies instead of waking the part with them, while the genuine reminder behind them still flows', async (t) => {
+  // A relay part interrupted mid-switch: state.switching still marks the old part,
+  // whose durable inbox holds the pre-upgrade mix — a noise notice ahead of a genuine
+  // reminder. handOnHeld reads the live inbox and forwards both into the fresh part.
+  // The notice copy must never be sent: followup() would reserve a wake the purge
+  // cannot undo, burning a turn boundary (and, when the clock is due, a model step)
+  // on input the relay never reads. The reminder copy still goes through and wakes.
+  const team = structuredClone(REAL_TEAM)
+  team.rooms.g1.sessionId = 'g1-new'
+  team.rooms.g1.parts = [{ sessionId: 'g1-old', endedAt: 5 }]
+  let oldAgent
+  const rig = await createRealRelayRig(t, {
+    streamHandler: plainTextStream,
+    team,
+    async beforeRuntime({ registerSession }) {
+      oldAgent = await registerSession('g1-old')
+      await registerSession('g1-new')
+      // The interrupted switch's durable queue, exactly as persisted: raw splice
+      // records, the same durable shape every real inbox input takes. Seeding through
+      // the session log (not a waking send) keeps the old part idle, as an
+      // interrupted part switch leaves it.
+      oldAgent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [realNotice('schedule-1')] })
+      oldAgent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 1, inserted: [realReminder('Where are we?')] })
+    },
+  })
+  assert.deepEqual(oldAgent.inbox.nextTurn.length, 2, 'the pre-upgrade queue sits in the old part’s durable inbox')
+
+  rig.rt.state.switching['g1-old'] = { roomId: 'g1' }
+  await rig.rt.save()
+  await rig.rt.heldBack()
+
+  await settle(() => rig.llmCalls.filter(call => call.sessionId === 'g1-new').length >= 1, 5000, 'the forwarded reminder must wake the fresh part')
+
+  const calls = rig.llmCalls.filter(call => call.sessionId === 'g1-new')
+  assert.equal(calls.length, 1, 'exactly one model step on the fresh part — the reminder wake, nothing else')
+  const committed = rig.userTexts('g1-new')
+  assert.ok(committed.some(text => text.includes('Where are we?')), 'the genuine reminder is forwarded and admitted')
+  assert.ok(!committed.some(text => text.includes('[SCHEDULE CHANGE]')), 'the notice copy is never admitted on the fresh part')
+  const oldInboxEmptied = oldAgent.inbox.nextTurn.length + oldAgent.inbox.nextStep.length === 0
+  assert.equal(oldInboxEmptied, true, 'the old part’s durable copies are retired with the handoff')
+  assert.equal(rig.rt.state.switching['g1-old'], undefined, 'the switching marker clears once input is handed on')
 })

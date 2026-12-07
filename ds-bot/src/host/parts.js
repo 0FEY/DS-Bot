@@ -36,6 +36,7 @@ import { stripToolCallTags } from '../shared/assistant-text.js'
 import { pageThinkingMs } from './thinking.js'
 import { viaOf } from '../shared/im-platforms.js'
 import { foregroundAddress, isMissingSessionError, ownChatSessions, pushThreadPart, roomMemberAddress, successorOfMovedPart, taskAddress, threadCurrent, threadCurrentOfPart, threadOf, threadOfPart } from './threads.js'
+import { isScheduleChangeNotice } from './schedules.js'
 import { findMalformedToolHistory } from './session-log-repair.js'
 import { checkShownView, normalizeView, readViewReply, viewCardText, viewReply, viewReplyText } from 'deep-view/core'
 
@@ -2918,6 +2919,15 @@ export function install(rt) {
     // including prompts the target already claimed out of its inbox before flush failed.
     const { seenTransferIds, seenExchangeIds } = collectTargetSeen(agent)
     const recoveryEntry = recordToolHistoryRecovery ? toolHistoryRecovered.get(target) : undefined
+    // The source owner of a group relay Session carries a roomId and no botId (the room's
+    // own parts in state.rooms[].parts and the switching jobs they spawn). Its inbox can
+    // still hold `[SCHEDULE CHANGE]` notices persisted before schedules.js dropped them
+    // at insertion. Forwarding one would call followup() — a wake — and even though the
+    // insertion filter then removes the copy, DSH still opens the turn the wake reserved,
+    // so the fresh relay part burns a turn boundary and, whenever its clock injection is
+    // due, a whole model step on nothing. The notice is noise the relay never reads: it
+    // is dropped here, beside the working-directory skip, before it can wake anything.
+    const relaySource = owner?.roomId !== undefined && owner?.botId === undefined
     let flushNeeded = false
     for (const [index, message] of messages.entries()) {
       if (onForwarded && index > 0) {
@@ -2931,6 +2941,7 @@ export function install(rt) {
       // DSH's notice of a folder change is about the Session it was queued in; the part
       // that goes on has its own folder, which its handoff names.
       if (kind === 'working-directory') continue
+      if (relaySource && isScheduleChangeNotice(message)) continue
       if (recoveryEntry !== undefined) addToolHistoryRecoveryKeys(recoveryEntry.forwardedTransferIds, message)
       const explicitTransfer = message.source?.transferId
       const key = transferKeyOf(message)
@@ -3019,6 +3030,24 @@ export function install(rt) {
     for (const message of silent) agent.send(message, 'next-step', false)
     for (let i = 0; i < active.length; i += 1) {
       agent.send(active[i], inboxTargetOf(active[i]), i === 0)
+    }
+  }
+
+  // Re-drive input still pending in an idle agent's inbox after its driver retired
+  // without re-reading the queue — dsh-agent-loop's step-1 reject path closes the turn
+  // without another inbox read, so whatever sat behind the rejected input would wait for
+  // some unrelated later wake. Reuses wake()'s durable remove/re-send move (the same one
+  // a part switch performs) entirely through the public send/inbox surface; running
+  // agents and empty inboxes need nothing. Returns whether a wake was sent.
+  function redriveInbox(agent) {
+    if (agent === undefined || agent === null || agent.status !== 'idle') return false
+    if ((agent.inbox?.nextStep?.length ?? 0) === 0 && (agent.inbox?.nextTurn?.length ?? 0) === 0) return false
+    try {
+      wake(agent)
+      return true
+    } catch (error) {
+      rt.warn('ds-bot: input kept in %s could not be re-driven: %s', agent.id, error)
+      return false
     }
   }
 
@@ -6763,5 +6792,5 @@ export function install(rt) {
     }
   }
 
-  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, hasHeldPartDelivery, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverMissingSession, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearToolHistoryRecovery })
+  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, hasHeldPartDelivery, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverMissingSession, redriveInbox, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearToolHistoryRecovery })
 }
