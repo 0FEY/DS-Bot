@@ -963,6 +963,17 @@ function viewFromPrimed(sessionId, entries, partIndexFor) {
   return { sessionId, pages, cursor, loading: false, failed: false, startedAt }
 }
 
+export const MAX_EARLIER_EMPTY_AUTO_PAGES = 8
+
+function earlierCursorKey(cursor) {
+  if (!cursor) return null
+  if (typeof cursor !== 'object') return String(cursor)
+  if (Number.isInteger(cursor.part)) {
+    return `${cursor.part}:${Number.isInteger(cursor.beforeSeq) ? cursor.beforeSeq : 'start'}`
+  }
+  try { return JSON.stringify(cursor) } catch { return null }
+}
+
 // The earlier parts of a Bot's own chat, above its current part as one conversation.
 // Pages load from the host as the user scrolls up; a thin line marks where each
 // part begins, the last one where the current part begins.
@@ -985,6 +996,7 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, rend
   const busy = useRef(false)
   const generation = useRef(0)
   const restore = useRef(null)
+  const autoScan = useRef({ empty: 0, tried: new Set() })
   const prevOwnerRef = useRef(ownerId)
   const prevSessionRef = useRef(sessionId)
   const prevClosedRef = useRef(closedEarlier)
@@ -998,17 +1010,24 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, rend
       setView(viewFromPrimed(sessionId, primed, partIndexFor))
     }
   }
-  const load = (cursor, { replace = false, silent = false } = {}) => {
+  const load = (cursor, { replace = false, silent = false, auto = false } = {}) => {
     if (busy.current) return
     const mine = generation.current
     // The host numbers a page by the same part index: cursor.part, or the part
     // before this one. A group's own Session chains `room.ownParts` + `sessionId`.
     const partIndex = partIndexFor(cursor)
+    if (!auto) autoScan.current = { empty: 0, tried: new Set() }
     busy.current = true
     if (!silent) setView(current => ({ ...current, loading: true, failed: false }))
     actions.earlier(sessionId, cursor, typeof renderDeliverables === 'function').then((page) => {
       if (mine !== generation.current) return
       busy.current = false
+      const hasVisible = (Array.isArray(page?.items) && page.items.some(item => item?.kind !== 'divider'))
+        || (Array.isArray(page?.btw) && page.btw.length > 0)
+      if (auto) {
+        if (hasVisible) autoScan.current.empty = 0
+        else autoScan.current.empty += 1
+      }
       // The chat's scroller does not anchor content prepended above the viewport,
       // so the page keeps its distance from the end by hand.
       const scroller = top.current && scrollParent(top.current)
@@ -1037,6 +1056,7 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, rend
     prevClosedRef.current = closedEarlier
     generation.current += 1
     busy.current = false
+    autoScan.current = { empty: 0, tried: new Set() }
     if (consumedPrimeKeyRef.current === key) {
       consumedPrimeKeyRef.current = ''
       consumeEarlierPages(sessionId)
@@ -1065,9 +1085,15 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, rend
   }, [view.pages])
   useEffect(() => {
     const node = top.current
-    if (!node || view.loading || view.failed || !view.cursor || typeof IntersectionObserver !== 'function') return undefined
+    const key = earlierCursorKey(view.cursor)
+    if (!node || view.loading || view.failed || !view.cursor || key === null || typeof IntersectionObserver !== 'function') return undefined
+    if (autoScan.current.empty >= MAX_EARLIER_EMPTY_AUTO_PAGES || autoScan.current.tried.has(key)) return undefined
     const observer = new IntersectionObserver((entries) => {
-      if (entries.some(entry => entry.isIntersecting)) load(view.cursor)
+      if (autoScan.current.empty >= MAX_EARLIER_EMPTY_AUTO_PAGES || autoScan.current.tried.has(key)) return
+      if (entries.some(entry => entry.isIntersecting)) {
+        autoScan.current.tried.add(key)
+        load(view.cursor, { auto: true })
+      }
     }, { root: scrollParent(node), rootMargin: '600px 0px 0px 0px' })
     observer.observe(node)
     return () => observer.disconnect()

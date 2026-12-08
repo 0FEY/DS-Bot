@@ -780,13 +780,20 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
       })
       if (genRef.current !== myGen) return
       flushFramesRef.current?.()
-      const next = addPage(logRef.current, page)
+      const currentFirst = pageBefore(logRef.current)
+      const records = Array.isArray(page?.records) ? page.records : []
+      let next = addPage(logRef.current, page)
       if (next !== logRef.current) {
-        for (const userEv of collectUserEvents(page?.records?.map(record => record.event))) {
+        for (const userEv of collectUserEvents(records.map(record => record.event))) {
           seenUserSeqsRef.current.add(userEv.seq)
         }
         // Only anchor scroll when the page actually prepended onto the active log.
         if (scroller && keep) keep.current = scroller.scrollHeight - scroller.scrollTop
+        logRef.current = next
+      } else if (currentFirst === beforeSeq && records.length === 0 && page?.hasMore === false) {
+        // Exhausted current segment with zero older records: clear `hasMore` so `Load earlier`
+        // does not stay stuck and `EarlierParts` can mount for previous parts.
+        next = { ...logRef.current, hasMore: false, revision: logRef.current.revision + 1 }
         logRef.current = next
       }
       setState(current => ({ ...current, log: next, paging: false, pageFailed: false }))
@@ -1956,6 +1963,18 @@ const TAIL_MOUNT_SIZE = 16
 const TAIL_HYDRATE_BATCH = 16
 const TAIL_MOUNT_THRESHOLD = 24
 
+function isVisibleSessionRow(row, { classic, showThinking }) {
+  if (!row || row.kind === 'part-start' || row.kind === 'turn-tail') return false
+  if (!classic && (row.kind === 'compaction' || row.kind === 'context')) return false
+  if (!classic && row.kind === 'tool' && !hasBotToolInTree(row.block)) return false
+  if (row.kind === 'assistant') {
+    return row.texts.length > 0
+      || (row.images?.length ?? 0) > 0
+      || (showThinking && (row.activity.length > 0 || row.reasoning !== ''))
+  }
+  return true
+}
+
 export function SessionTranscript({
   log, sessionId, parent, mode, ancestors, bot, roster, actions, classic = false, feed, readOnly = false, onOpenSubagent,
   useUi, useRoster, useWork, useTurnClock, useHeldCards,
@@ -1979,7 +1998,6 @@ export function SessionTranscript({
     && mountedCount < totalCommitted
     && typeof requestAnimationFrame === 'function'
     && globalThis.IS_REACT_ACT_ENVIRONMENT !== true
-  if (typeof onDeferState === 'function') onDeferState(deferHead, mountedCount)
   useLayoutEffect(() => {
     if (typeof onTailHydrated === 'function') onTailHydrated()
   }, [mountedCount, deferHead, onTailHydrated])
@@ -2238,6 +2256,17 @@ export function SessionTranscript({
   // Wait until the opening snapshot lands (`log.header !== null`) before mounting EarlierParts
   // so we never issue wasted RPCs while loading or duplicate a snapshot's `part-start`.
   const showTopEarlierParts = !deferHead && log?.header !== null && !hasMore && !hasPartStart && canLoadEarlierParts && (bot?.parts?.length ?? 0) > 0
+  const visibleRowCount = useMemo(() => {
+    let count = 0
+    for (const row of rowParts.committed) {
+      if (isVisibleSessionRow(row, { classic, showThinking })) count += 1
+    }
+    for (const row of rowParts.live) {
+      if (isVisibleSessionRow(row, { classic, showThinking })) count += 1
+    }
+    return count
+  }, [rowParts.committed, rowParts.live, classic, showThinking])
+  if (typeof onDeferState === 'function') onDeferState(deferHead, mountedCount, visibleRowCount, showTopEarlierParts || hasPartStart)
   const committedSpeakers = useMemo(() => {
     const speakers = new Set()
     for (const row of rowParts.committed) {

@@ -76,6 +76,11 @@ const NOTICES_KEPT = 200
 const PREVIEWS_KEPT = 200
 const NOTICE_TEXT_MAX = 300
 const ROOM_PAGE = 60
+export const ROOM_EMPTY_SCAN_PAGES = 8
+const liveThroughSeqOf = (agent) => {
+  const raw = agent?.session?.seq
+  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 ? raw - 1 : undefined
+}
 // A round's events come in bursts; one `room` feed event covers each burst.
 const ROOM_SIGNAL_MS = 150
 // Non-revision pending items (approvals, browser holds) coalesce briefly into one `live` signal.
@@ -414,12 +419,13 @@ export function install(rt) {
     const parts = rt.partsOf(undefined, room.id)
     const index = Number.isInteger(cursor?.part) ? cursor.part : parts.length - 1
     if (index < 0 || index >= parts.length) return { roomId: room.id, items: [], cursor: null, running: false, speaking: null }
-    const part = parts[index]
-    const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(part.sessionId).catch(() => undefined)
+    const headPart = parts[index]
+    const headAgent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(headPart.sessionId).catch(() => undefined)
+    const headThroughSeq = liveThroughSeqOf(headAgent)
     const running = [...rt.roomProgress.entries()].filter(([, round]) => round.roomId === room.id)
     const speaking = running.map(([, round]) => round.slots?.find(slot => slot.status === 'speaking')?.id ?? round.speaking).find(Boolean) ?? null
-    const currentSeq = agent && Number.isInteger(Number(agent.session.seq)) ? Number(agent.session.seq) - 1 : -1
-    const turnAt = events => openTurnAt(ctx.get?.('sessionProjections'), agent?.session, events[0]?.seq)
+    const currentSeq = headThroughSeq ?? -1
+    const turnAt = (session, events) => openTurnAt(ctx.get?.('sessionProjections'), session, events[0]?.seq)
     const currentRoomSeq = Number.isInteger(room.seq) ? room.seq : 0
 
     const collectOpenCounts = (entries) => {
@@ -430,12 +436,12 @@ export function install(rt) {
       }
       return counts
     }
-    const stampPartSession = (items) => {
+    const stampPartSession = (items, sessionId) => {
       for (const item of items) {
         if (!item || typeof item !== 'object') continue
-        if (item.sessionId === undefined) item.sessionId = part.sessionId
+        if (item.sessionId === undefined) item.sessionId = sessionId
         if (typeof item.text === 'string') {
-          const text = rt.redactGroupVault?.(part.sessionId, item.text) ?? item.text
+          const text = rt.redactGroupVault?.(sessionId, item.text) ?? item.text
           if (text !== item.text) {
             item.text = text
             delete item.mentionRefs
@@ -446,7 +452,7 @@ export function install(rt) {
     }
     const makeTip = (openCounts) => ({
       boot,
-      sessionId: part.sessionId,
+      sessionId: headPart.sessionId,
       part: index,
       seq: currentSeq,
       roomSeq: currentRoomSeq,
@@ -468,7 +474,7 @@ export function install(rt) {
       && body.steps !== true
       && index === parts.length - 1
       && after.boot === boot
-      && after.sessionId === part.sessionId
+      && after.sessionId === headPart.sessionId
       && after.part === index
       && Number.isInteger(after.seq)
       && after.seq >= 0
@@ -506,11 +512,11 @@ export function install(rt) {
         const seqGap = currentSeq - after.seq
         if (seqGap <= ROOM_PAGE) {
           const deltaPage = await ctx.sessionController.page({
-            address: { kind: 'session', sessionId: part.sessionId },
-            ...(agent ? { throughSeq: currentSeq } : {}),
+            address: { kind: 'session', sessionId: headPart.sessionId },
+            ...(headThroughSeq !== undefined ? { throughSeq: headThroughSeq } : {}),
             maxMessages: Math.min(ROOM_PAGE, seqGap + 4),
           }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
-          const rawEvents = deltaPage.records.map(record => rt.projectGroupSessionEvent?.(part.sessionId, record.event) ?? record.event)
+          const rawEvents = deltaPage.records.map(record => rt.projectGroupSessionEvent?.(headPart.sessionId, record.event) ?? record.event)
           const covered = !deltaPage.hasMore || (rawEvents.length > 0 && rawEvents[0].seq <= after.seq + 1)
           if (covered) {
             const newEvents = rawEvents.filter(ev => Number.isInteger(ev?.seq) && ev.seq > after.seq)
@@ -518,8 +524,8 @@ export function install(rt) {
             const { items: deltaItems, open: deltaOpen } = roomItems(newEvents, (range) => {
               if (Number.isInteger(range?.from) && range.from < minNewRoundFrom) minNewRoundFrom = range.from
               return rt.groupRows?.(room.id, range.from, range.to, range.anchor) ?? []
-            }, turnAt(newEvents), seq => rt.sessionMentionRefs?.(part.sessionId, seq))
-            stampPartSession(deltaItems)
+            }, turnAt(headAgent?.session, newEvents), seq => rt.sessionMentionRefs?.(headPart.sessionId, seq))
+            stampPartSession(deltaItems, headPart.sessionId)
             const splicedCalls = new Set()
             for (const { callId, at } of deltaOpen.reverse()) {
               const round = rt.roomProgress.get(callId)
@@ -527,7 +533,7 @@ export function install(rt) {
               splicedCalls.add(callId)
               if (Number.isInteger(round.from) && round.from < minNewRoundFrom) minNewRoundFrom = round.from
               const said = Number.isInteger(round.from) ? rt.groupRows?.(room.id, round.from, undefined, round.anchor) ?? [] : round.replies ?? []
-              const live = stampPartSession(said.map((reply, idx) => replyItem(reply, `${callId}:${idx}`, { live: true })).filter(Boolean))
+              const live = stampPartSession(said.map((reply, idx) => replyItem(reply, `${callId}:${idx}`, { live: true })).filter(Boolean), headPart.sessionId)
               deltaItems.splice(at, 0, ...live)
             }
             const roomSeqCovered = currentRoomSeq === after.roomSeq || minNewRoundFrom <= after.roomSeq + 1
@@ -548,32 +554,93 @@ export function install(rt) {
       }
     }
 
-    const page = await ctx.sessionController.page({
-      address: { kind: 'session', sessionId: part.sessionId },
-      ...(agent ? { throughSeq: currentSeq } : {}),
-      ...(Number.isInteger(cursor?.beforeSeq) ? { beforeSeq: cursor.beforeSeq } : {}),
-      maxMessages: ROOM_PAGE,
-    }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
-    const events = page.records.map(record => rt.projectGroupSessionEvent?.(part.sessionId, record.event) ?? record.event)
-    const { items, open } = roomItems(events, range => rt.groupRows?.(room.id, range.from, range.to, range.anchor) ?? [], turnAt(events), seq => rt.sessionMentionRefs?.(part.sessionId, seq))
-    stampPartSession(items)
-    if (body.steps === true) await rt.applySteps?.(items, events, part.sessionId, { atTip: !Number.isInteger(cursor?.beforeSeq) && index === parts.length - 1 })
-    // The newest page shows what the running round has said so far, where its call sits.
-    if (cursor === undefined) {
-      for (const { callId, at } of open.reverse()) {
-        const round = rt.roomProgress.get(callId)
-        if (round === undefined) continue
-        const said = Number.isInteger(round.from) ? rt.groupRows?.(room.id, round.from, undefined, round.anchor) ?? [] : round.replies ?? []
-        const live = stampPartSession(said.map((reply, idx) => replyItem(reply, `${callId}:${idx}`, { live: true })).filter(Boolean))
-        items.splice(at, 0, ...live)
+    // Walk backward across consecutive empty pages (filtered/invisible records) or freshly
+    // rolled-over empty parts within a bounded scan budget; stop as soon as any display item
+    // is found, or pause with the next cursor so the client can continue loading.
+    const deadline = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
+    const settledCallIds = new Set()
+    let curIndex = index
+    let curBeforeSeq = Number.isInteger(cursor?.beforeSeq) ? cursor.beforeSeq : undefined
+    let cachedPartIndex = index
+    let curAgent = headAgent
+    let curLiveThrough = headThroughSeq
+    let items = []
+    let nextCursor = null
+
+    for (let scanned = 0; curIndex >= 0 && scanned < ROOM_EMPTY_SCAN_PAGES; scanned += 1) {
+      const curPart = parts[curIndex]
+      if (curIndex !== cachedPartIndex) {
+        cachedPartIndex = curIndex
+        curAgent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(curPart.sessionId).catch(() => undefined)
+        curLiveThrough = liveThroughSeqOf(curAgent)
       }
+      const boundThrough = Number.isInteger(curPart.throughSeq) ? curPart.throughSeq : undefined
+      const curThrough = curLiveThrough !== undefined && boundThrough !== undefined
+        ? Math.min(curLiveThrough, boundThrough)
+        : (boundThrough ?? curLiveThrough)
+
+      let events = []
+      let hasMore = false
+      if (curThrough === undefined || curThrough >= 0) {
+        const page = await ctx.sessionController.page({
+          address: { kind: 'session', sessionId: curPart.sessionId },
+          ...(curThrough !== undefined ? { throughSeq: curThrough } : {}),
+          ...(curBeforeSeq !== undefined ? { beforeSeq: curBeforeSeq } : {}),
+          maxMessages: ROOM_PAGE,
+        }, deadline)
+        events = page.records
+          .map(record => rt.projectGroupSessionEvent?.(curPart.sessionId, record.event) ?? record.event)
+          .filter(event => boundThrough === undefined || !Number.isInteger(event?.seq) || event.seq <= boundThrough)
+        hasMore = page.hasMore === true
+      }
+
+      const built = roomItems(
+        events,
+        range => rt.groupRows?.(room.id, range.from, range.to, range.anchor) ?? [],
+        turnAt(curAgent?.session, events),
+        seq => rt.sessionMentionRefs?.(curPart.sessionId, seq),
+      )
+      const partItems = stampPartSession(built.items, curPart.sessionId)
+      if (body.steps === true) {
+        await rt.applySteps?.(partItems, events, curPart.sessionId, {
+          atTip: curBeforeSeq === undefined && curIndex === parts.length - 1,
+        })
+      }
+      // The newest part shows what the running round has said so far, where its call sits.
+      if (cursor === undefined && curIndex === parts.length - 1) {
+        for (const { callId, at } of built.open.reverse()) {
+          if (settledCallIds.has(callId)) continue
+          const round = rt.roomProgress.get(callId)
+          if (round === undefined) continue
+          const said = Number.isInteger(round.from) ? rt.groupRows?.(room.id, round.from, undefined, round.anchor) ?? [] : round.replies ?? []
+          const live = stampPartSession(said.map((reply, idx) => replyItem(reply, `${callId}:${idx}`, { live: true })).filter(Boolean), curPart.sessionId)
+          partItems.splice(at, 0, ...live)
+        }
+        for (const event of events) {
+          if (event?.type !== 'tool/result') continue
+          const callId = event.data?.message?.toolCallId
+          if (typeof callId === 'string') settledCallIds.add(callId)
+        }
+      }
+
+      const firstSeq = events[0]?.seq
+      const more = hasMore && events.length > 0 && Number.isInteger(firstSeq)
+        && (curBeforeSeq === undefined || firstSeq < curBeforeSeq)
+      nextCursor = more ? { part: curIndex, beforeSeq: firstSeq } : curIndex > 0 ? { part: curIndex - 1 } : null
+
+      if (partItems.length > 0 || nextCursor === null) {
+        items = partItems
+        break
+      }
+      curIndex = nextCursor.part
+      curBeforeSeq = nextCursor.beforeSeq
     }
-    const more = page.hasMore && events.length > 0
+
     return {
       roomId: room.id,
       ...(cursor === undefined ? { tip: makeTip(collectOpenCounts(running)) } : {}),
       items,
-      cursor: more ? { part: index, beforeSeq: events[0].seq } : index > 0 ? { part: index - 1 } : null,
+      cursor: nextCursor,
       running: running.length > 0,
       speaking,
     }

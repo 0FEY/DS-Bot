@@ -59844,6 +59844,19 @@ function viewFromPrimed(sessionId, entries2, partIndexFor) {
   }
   return { sessionId, pages, cursor, loading: false, failed: false, startedAt };
 }
+var MAX_EARLIER_EMPTY_AUTO_PAGES = 8;
+function earlierCursorKey(cursor) {
+  if (!cursor) return null;
+  if (typeof cursor !== "object") return String(cursor);
+  if (Number.isInteger(cursor.part)) {
+    return `${cursor.part}:${Number.isInteger(cursor.beforeSeq) ? cursor.beforeSeq : "start"}`;
+  }
+  try {
+    return JSON.stringify(cursor);
+  } catch {
+    return null;
+  }
+}
 function EarlierParts({ sessionId, roster, actions, openFile, useUi, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply }) {
   const closedEarlier = earlierClosedKey(roster.byId[sessionId]?.parts, sessionId, roster.closedCards);
   const ownerId = roster.byId[sessionId]?.id ?? roster.roomsById[sessionId]?.id ?? null;
@@ -59863,6 +59876,7 @@ function EarlierParts({ sessionId, roster, actions, openFile, useUi, renderUserA
   const busy = (0, import_react54.useRef)(false);
   const generation = (0, import_react54.useRef)(0);
   const restore = (0, import_react54.useRef)(null);
+  const autoScan = (0, import_react54.useRef)({ empty: 0, tried: /* @__PURE__ */ new Set() });
   const prevOwnerRef = (0, import_react54.useRef)(ownerId);
   const prevSessionRef = (0, import_react54.useRef)(sessionId);
   const prevClosedRef = (0, import_react54.useRef)(closedEarlier);
@@ -59874,15 +59888,21 @@ function EarlierParts({ sessionId, roster, actions, openFile, useUi, renderUserA
       setView(viewFromPrimed(sessionId, primed, partIndexFor));
     }
   }
-  const load = (cursor, { replace = false, silent = false } = {}) => {
+  const load = (cursor, { replace = false, silent = false, auto = false } = {}) => {
     if (busy.current) return;
     const mine = generation.current;
     const partIndex = partIndexFor(cursor);
+    if (!auto) autoScan.current = { empty: 0, tried: /* @__PURE__ */ new Set() };
     busy.current = true;
     if (!silent) setView((current2) => ({ ...current2, loading: true, failed: false }));
     actions.earlier(sessionId, cursor, typeof renderDeliverables === "function").then((page) => {
       if (mine !== generation.current) return;
       busy.current = false;
+      const hasVisible = Array.isArray(page?.items) && page.items.some((item) => item?.kind !== "divider") || Array.isArray(page?.btw) && page.btw.length > 0;
+      if (auto) {
+        if (hasVisible) autoScan.current.empty = 0;
+        else autoScan.current.empty += 1;
+      }
       const scroller = top.current && scrollParent(top.current);
       if (scroller && !replace) restore.current = { scroller, fromEnd: scroller.scrollHeight - scroller.scrollTop };
       setView((current2) => ({
@@ -59909,6 +59929,7 @@ function EarlierParts({ sessionId, roster, actions, openFile, useUi, renderUserA
     prevClosedRef.current = closedEarlier;
     generation.current += 1;
     busy.current = false;
+    autoScan.current = { empty: 0, tried: /* @__PURE__ */ new Set() };
     if (consumedPrimeKeyRef.current === key) {
       consumedPrimeKeyRef.current = "";
       consumeEarlierPages(sessionId);
@@ -59943,9 +59964,15 @@ function EarlierParts({ sessionId, roster, actions, openFile, useUi, renderUserA
   }, [view.pages]);
   (0, import_react54.useEffect)(() => {
     const node = top.current;
-    if (!node || view.loading || view.failed || !view.cursor || typeof IntersectionObserver !== "function") return void 0;
+    const key = earlierCursorKey(view.cursor);
+    if (!node || view.loading || view.failed || !view.cursor || key === null || typeof IntersectionObserver !== "function") return void 0;
+    if (autoScan.current.empty >= MAX_EARLIER_EMPTY_AUTO_PAGES || autoScan.current.tried.has(key)) return void 0;
     const observer2 = new IntersectionObserver((entries2) => {
-      if (entries2.some((entry) => entry.isIntersecting)) load(view.cursor);
+      if (autoScan.current.empty >= MAX_EARLIER_EMPTY_AUTO_PAGES || autoScan.current.tried.has(key)) return;
+      if (entries2.some((entry) => entry.isIntersecting)) {
+        autoScan.current.tried.add(key);
+        load(view.cursor, { auto: true });
+      }
     }, { root: scrollParent(node), rootMargin: "600px 0px 0px 0px" });
     observer2.observe(node);
     return () => observer2.disconnect();

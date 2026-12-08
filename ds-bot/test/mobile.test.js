@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { MAX_AVATAR_IMAGE } from '../src/host/constants.js'
-import { API_VERSION, CAPABILITIES, roomItems } from '../src/host/mobile.js'
+import { API_VERSION, CAPABILITIES, ROOM_EMPTY_SCAN_PAGES, roomItems } from '../src/host/mobile.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 import jpeg from 'jpeg-js'
 import { PNG } from 'pngjs'
@@ -2285,4 +2285,180 @@ test('room-chat differential: incremental deltas match full pages across concurr
     }
     await verifyStep(`fuzz-${step}`)
   }
+})
+
+test('room-chat automatically walks across empty rolled-over parts while keeping tip anchored to the head part', async (t) => {
+  const { call, ctx, history, rt, stop } = start()
+  t.after(stop)
+  const { room } = await team(call)
+  history[room.id] = [
+    user(1, 'Earlier part first', 10),
+    user(2, 'Earlier part second', 20),
+  ]
+  const saved = rt.state.rooms[room.id]
+  saved.parts = [
+    { sessionId: room.id, endedAt: 30 },
+    { sessionId: 's-room-empty-mid', endedAt: 40 },
+  ]
+  saved.sessionId = 's-room-empty-head'
+  await rt.save()
+  await rt.load()
+  history['s-room-empty-mid'] = []
+  // Newest part contains only filtered/invisible non-display records (no visible user/bot messages).
+  history['s-room-empty-head'] = [
+    { seq: 1, time: 50, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, time: 51, type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: 'internal relay summary' }] } } },
+  ]
+  ctx.sessions.get = sid => ({ seq: (history[sid]?.at(-1)?.seq ?? 0) + 1 })
+
+  const first = (await call('room-chat', { roomId: room.id })).value
+  assert.deepEqual(first.items.map(item => [item.sessionId, item.id, item.text]), [
+    [room.id, '1', 'Earlier part first'],
+    [room.id, '2', 'Earlier part second'],
+  ])
+  assert.equal(first.cursor, null)
+  assert.equal(first.tip.sessionId, 's-room-empty-head', 'tip stays anchored to the live newest part')
+  assert.equal(first.tip.part, 2)
+  assert.equal(first.tip.seq, 2)
+
+  // Quiescent poll against the head tip stays incremental with zero extra items.
+  const quiet = (await call('room-chat', { roomId: room.id, after: first.tip })).value
+  assert.equal(quiet.incremental, true)
+  assert.deepEqual(quiet.items, [])
+
+  // First real message landing in the newest part streams via incremental delta with head sessionId.
+  history['s-room-empty-head'].push(user(3, 'First in head part', 60))
+  const delta = (await call('room-chat', { roomId: room.id, after: quiet.tip })).value
+  assert.equal(delta.incremental, true)
+  assert.deepEqual(delta.items.map(item => [item.sessionId, item.id, item.text]), [
+    ['s-room-empty-head', '3', 'First in head part'],
+  ])
+})
+
+test('room-chat skips consecutive filtered tail pages, splices open live rounds, and excludes already-settled callIds', async (t) => {
+  const { call, history, rt, stop } = start()
+  t.after(stop)
+  const { chief, room } = await team(call)
+  const events = [
+    user(1, 'Visible before hidden tail', 10),
+    relayCall(2, 'call-live'),
+    relayCall(3, 'call-settled'),
+  ]
+  // Append 140 invisible/filtered events (> 2 ROOM_PAGE windows of 60) plus the settled empty result on the newest page.
+  for (let seq = 4; seq <= 143; seq += 1) {
+    events.push({
+      seq,
+      time: seq,
+      type: 'user/message',
+      data: { source: { kind: 'bot', role: 'post', senderSessionId: chief, senderName: 'Chief', done: true }, content: [{ type: 'text', text: 'done' }] },
+    })
+  }
+  events.push(relayResult(144, 'call-settled', []))
+  history[room.id] = events
+  rt.roomProgress.set('call-live', {
+    roomId: room.id,
+    replies: [{ botId: chief, name: 'Chief', text: 'Still running', time: 150 }],
+  })
+  // Simulate a race where call-settled's tool/result already landed on page 1 while roomProgress has not deleted it yet.
+  rt.roomProgress.set('call-settled', {
+    roomId: room.id,
+    replies: [{ botId: chief, name: 'Chief', text: 'Stale settled reply', time: 145 }],
+  })
+
+  const page = (await call('room-chat', { roomId: room.id })).value
+  assert.deepEqual(page.items.map(item => [item.id, item.text, item.live ?? false]), [
+    ['1', 'Visible before hidden tail', false],
+    ['call-live:0', 'Still running', true],
+  ])
+  assert.equal(page.cursor, null)
+})
+
+test('room-chat bounds empty page scanning at ROOM_EMPTY_SCAN_PAGES and keeps cursor resumable', async (t) => {
+  const { call, ctx, history, stop } = start()
+  t.after(stop)
+  const { room } = await team(call)
+  const events = [user(1, 'Deep visible message', 1)]
+  // 10 full pages of 60 invisible events after seq 1 (exceeds ROOM_EMPTY_SCAN_PAGES = 8).
+  for (let seq = 2; seq <= 601; seq += 1) {
+    events.push({ seq, time: seq, type: 'step/end', data: {} })
+  }
+  history[room.id] = events
+
+  let pageCalls = 0
+  const origPage = ctx.sessionController.page
+  ctx.sessionController.page = async (req, signal) => {
+    pageCalls += 1
+    return origPage(req, signal)
+  }
+
+  const first = (await call('room-chat', { roomId: room.id })).value
+  assert.equal(pageCalls, ROOM_EMPTY_SCAN_PAGES, 'first scan stops cleanly at bounded page budget')
+  assert.deepEqual(first.items, [])
+  assert.deepEqual(first.cursor, { part: 0, beforeSeq: 602 - ROOM_EMPTY_SCAN_PAGES * 60 })
+
+  const resumed = (await call('room-chat', { roomId: room.id, cursor: first.cursor })).value
+  assert.deepEqual(resumed.items.map(item => [item.id, item.text]), [['1', 'Deep visible message']])
+  assert.equal(resumed.cursor, null)
+})
+
+test('room-chat terminates cleanly on non-advancing page cursors and omits throughSeq when live seq is missing', async (t) => {
+  const { call, ctx, history, stop } = start()
+  t.after(stop)
+  const { room } = await team(call)
+  history[room.id] = [user(1, 'Visible without seq', 1)]
+
+  const seenRequests = []
+  ctx.sessionController.resolveAgent = async sessionId => ({ agent: { session: { id: sessionId, seq: null } } })
+  const origPage = ctx.sessionController.page
+  ctx.sessionController.page = async (req, signal) => {
+    seenRequests.push(req)
+    return origPage(req, signal)
+  }
+
+  const okPage = (await call('room-chat', { roomId: room.id })).value
+  assert.equal('throughSeq' in seenRequests[0], false, 'missing/null agent.session.seq must not pass throughSeq: -1')
+  assert.deepEqual(okPage.items.map(item => item.text), ['Visible without seq'])
+
+  // Non-advancing page returning the same seq with hasMore: true must terminate instead of looping.
+  let stuckCalls = 0
+  ctx.sessionController.page = async () => {
+    stuckCalls += 1
+    return { records: [{ event: { seq: 50, time: 50, type: 'step/end', data: {} } }], hasMore: true }
+  }
+  const stalled = (await call('room-chat', { roomId: room.id, cursor: { part: 0, beforeSeq: 50 } })).value
+  assert.equal(stuckCalls, 1)
+  assert.deepEqual(stalled.items, [])
+  assert.equal(stalled.cursor, null)
+})
+
+test('room-chat skips calling sessionController.page on a freshly empty live part (seq === 0) and uses earlier part throughSeq', async (t) => {
+  const { call, ctx, history, rt, stop } = start()
+  t.after(stop)
+  const { room } = await team(call)
+  history[room.id] = [
+    user(1, 'Old part kept', 10),
+    user(2, 'Old part beyond bound', 20),
+  ]
+  const saved = rt.state.rooms[room.id]
+  saved.parts = [{ sessionId: room.id, endedAt: 30, throughSeq: 1 }]
+  saved.sessionId = 's-room-zero'
+  await rt.save()
+  await rt.load()
+  history['s-room-zero'] = []
+
+  ctx.sessionController.resolveAgent = async sessionId => ({
+    agent: { session: { id: sessionId, seq: sessionId === 's-room-zero' ? 0 : 10 } },
+  })
+  const calledSessions = []
+  const origPage = ctx.sessionController.page
+  ctx.sessionController.page = async (req, signal) => {
+    calledSessions.push([req.address.sessionId, req.throughSeq])
+    return origPage(req, signal)
+  }
+
+  const res = (await call('room-chat', { roomId: room.id })).value
+  assert.deepEqual(calledSessions, [[room.id, 1]])
+  assert.deepEqual(res.items.map(item => [item.sessionId, item.id, item.text]), [[room.id, '1', 'Old part kept']])
+  assert.equal(res.tip.sessionId, 's-room-zero')
+  assert.equal(res.tip.seq, -1)
 })
