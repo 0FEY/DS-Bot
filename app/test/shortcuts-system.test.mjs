@@ -47,7 +47,8 @@ class FakeWebContentsView {
 const { outputFiles } = await build({
   stdin: {
     contents: `
-      export { ShortcutsDialog, matchGlobalShortcut, resolveActiveModal } from './ui/src/shortcuts.js'
+      export { matchGlobalShortcut, resolveActiveModal } from './ui/src/shortcuts.js'
+      export { ShortcutsDialog } from './ui/src/shortcuts-dialog.js'
       export { closeActiveSurface, isSurfaceCloseKeyEvent, isSurfaceReloadKeyEvent, reloadActiveSurface } from './ui/src/surface-shortcuts.js'
       export { ShortcutsPage } from '../ds-bot/src/client/shortcuts-page.js'
       export { createShortcutStore, dispatchShortcutMouseRecord } from '../ds-bot/src/client/shortcuts-model.js'

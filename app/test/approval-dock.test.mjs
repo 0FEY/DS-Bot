@@ -8,7 +8,7 @@ const { outputFiles } = await build({
   stdin: {
     contents: `
       export * from './ui/src/approval-dock.js'
-      export { ShortcutsDialog } from './ui/src/shortcuts.js'
+      export { ShortcutsDialog } from './ui/src/shortcuts-dialog.js'
       export { ShortcutsPage } from '../ds-bot/src/client/shortcuts-page.js'
       export { createShortcutStore } from '../ds-bot/src/client/shortcuts-model.js'
       export { ApprovalCard as MemberApprovalCard, ApprovalIslandPod } from '../ds-bot/src/client/member-status.js'

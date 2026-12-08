@@ -40,7 +40,8 @@ const stubs = {
 const entryCode = `
   export { activeComposerTrigger, applyTriggerText, buildSlashCommands, buildComposerMenuItems, ComposerMenu } from './ui/src/composer-menus.js'
   export { foregroundApprovalsOf, ApprovalDock } from './ui/src/approval-dock.js'
-  export { matchGlobalShortcut, ShortcutsDialog } from './ui/src/shortcuts.js'
+  export { matchGlobalShortcut } from './ui/src/shortcuts.js'
+  export { ShortcutsDialog } from './ui/src/shortcuts-dialog.js'
   export { extractTurnFacts, buildSessionRows } from './ui/src/session-transcript.js'
   export { SessionTranscript } from './ui/src/session-chat.js'
   export { Chat, clearFailedSends } from './ui/src/chat.js'
