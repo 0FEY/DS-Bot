@@ -6,7 +6,7 @@ import * as Haptics from 'expo-haptics'
 import { downloadFile } from '../team/file-download'
 import { PreviewError, fileTarget, previewFormat, readFilePreview, type FilePreview, type FileRef } from '../team/file-preview.ts'
 import { shareFile } from '../team/share-file'
-import type { Agent, Approval, Bot, Question, Room } from '../connection.ts'
+import type { Agent, Approval, Bot, Room } from '../connection.ts'
 import { createChatCache, createChatHistory, refreshChatHistory, roomHeadPart } from '../team/chat-cache.ts'
 import { connectorCanConnectOnMobile } from '../team/connectors.ts'
 import { onPrefsChange, peekPrefs, readPrefs } from '../store.ts'
@@ -30,7 +30,7 @@ import { DocumentView } from './chat/document-view'
 import { Actions, Item, PhotoViewer, PhotoViewerCtx, type ChatItem, type ImageRef } from './chat/items.tsx'
 import { bumpMarkdownImageCache } from './chat/markdown.tsx'
 import { isComputerHandoff } from '../../../ds-bot/src/shared/mark-states.js'
-import { ownWorkOf, workMarkState } from '../team/mark-state.ts'
+import { directChatBlock, ownWorkOf, workMarkState } from '../team/mark-state.ts'
 
 // Feed events refresh the chat as things happen; the poll only catches what a
 // dropped event missed, so it runs rarely.
@@ -807,7 +807,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
           </Pressable>
         ) : null}
       </View>
-      {bot?.blocked != null ? <BlockedCard bot={bot} p={p} /> : null}
+      {bot && directChatBlock(bot) !== undefined ? <BlockedCard bot={bot} p={p} /> : null}
       {bot !== undefined || room !== undefined ? <ComputerCards bot={bot} room={room} p={p} /> : null}
       {running && doingBot ? <ActionRow bot={doingBot} doing={doingText} state={workMarkState(doing ?? roomWork[0])} p={p} dark={dark} /> : null}
       <ViewJumpStrip

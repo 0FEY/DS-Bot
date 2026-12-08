@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import { ANCHOR_LINE_MAX, HISTORY_PAGE, HISTORY_PAGES_MAX, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, OWN_CHAT_BRIEF, OWN_CHAT_LINE_MAX, OWN_CHAT_READ, OWN_CHAT_SEARCH, VAULT_SHELL_TOOL } from './constants.js'
 import { formatOwnChatBrief, isReplacementToolResult } from './context-pack.js'
 import { excerpt, textOf } from './text.js'
+import { isMissingSessionError } from './threads.js'
 
 const INDEX_VERSION = 7
 const ARCHIVE_LOOKUP_TOOL = 'read_own_chat'
@@ -313,7 +314,7 @@ export function install(rt) {
           maxMessages: HISTORY_PAGE,
         }, signal)
       } catch (error) {
-        if (beforeSeq === undefined && (error?.code === 'session/not-found' || error?.code === 'SESSION_QUERY_SESSION_NOT_FOUND')) {
+        if (beforeSeq === undefined && (isMissingSessionError(error) || error?.name === 'SessionPersistenceNotFoundError')) {
           if (read !== undefined) read.complete = true
           return
         }
@@ -877,7 +878,9 @@ export function install(rt) {
         failed = true
         rt.warn('ds-bot: indexing %s failed: %s', part.sessionId, error)
       })
-      if (includeTools && !disposed && index === chatIndex) {
+      // `tool_marks.through <= marks.through` holds for current indexes, so if `catchUp` failed
+      // to scan this part's event range, `catchUpToolOutputs` would scan a superset and fail identically.
+      if (includeTools && !failed && !disposed && index === chatIndex) {
         await catchUpToolOutputs(index, part).catch((error) => {
           failed = true
           rt.warn('ds-bot: indexing tool outputs for %s failed: %s', part.sessionId, error)

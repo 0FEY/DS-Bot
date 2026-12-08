@@ -2715,20 +2715,13 @@ export function install(rt) {
     }
 
     // Enforce strict 1:1 active claim mutual exclusion on every session (DSH & local CLI alike),
-    // never stealing a session already running a user turn, plus exclusive workspace boundary for local CLI engines.
+    // never stealing a session already running a user turn. Folder-level locks are intentionally
+    // absent so Bots (including multiple local CLI Bots) can work concurrently in a shared folder;
+    // file-level safety belongs to per-file locking and CAS version checks in the filesystem layer.
     const cliCap = rt.localAgentCapability?.(work.botId)
     if (pruneStaleActiveClaim(sessionId) !== undefined) {
       coordDb.requeueInterruptedWork(work.workId, { reason: cliCap?.serialPerSession ? 'cli_session_busy' : 'session_busy' })
       return 'deferred'
-    }
-    if (cliCap?.exclusiveWorkspace && work.kind !== 'foreground' && work.workspaceDir) {
-      for (const active of activeClaims.values()) {
-        const runningWork = coordDb.getWork(active.workId)
-        if (runningWork && runningWork.botId === work.botId && runningWork.workspaceDir === work.workspaceDir) {
-          coordDb.requeueInterruptedWork(work.workId, { reason: 'cli_workspace_busy' })
-          return 'deferred'
-        }
-      }
     }
 
     if (!explicitSessionId && sessionId !== work.sessionId) {
@@ -3072,7 +3065,6 @@ export function install(rt) {
                 if (rt.readOnly?.() !== undefined || isStopped(rt.coordDb)) return false
                 const claim = rt.coordDb.claimReady({
                   ...filter,
-                  respectWorkspaceLock: true,
                   excludeWorkIds: deferredWorkIds,
                   excludeSessionIds: collectBusySessions(),
                   candidateFilter: candidate => rt.startupDispatchHoldReason?.(candidate) === undefined,
@@ -4593,6 +4585,15 @@ export function install(rt) {
     adoptQueuedDelivery: (work, sessionId) => adoptActiveDelivery(work, sessionId, { status: 'queued' }),
     onWorkSettled,
     emitWorkSettled,
+    settleUnadmittedDelivery(sessionId, turn, info, failure) {
+      const active = activeClaims.get(sessionId)
+      if (active !== undefined && !infoMatchesClaim(info, active)) return
+      notifyTurnLifecycle({
+        type: failure === undefined ? 'turn/aborted' : 'turn/failed', sessionId, turn, info,
+        reasonKind: failure === undefined ? 'aborted' : 'error',
+        isUserTurn: false, hadUserMessage: false, ...(failure === undefined ? {} : { failure }),
+      })
+    },
     notifyTurnLifecycle,
   })
   const initialCoordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb

@@ -89,8 +89,11 @@ interface Tunnel {
 }
 
 const MAX_CALLS_PER_TUNNEL = 32
-const MAX_EMIT_PENDING = 64
+const MAX_EMIT_PENDING = 256
 const SERVER_SILENCE_MS = 75_000
+const HOST_WATCHDOG_INTERVAL_MS = 10_000
+const HOST_PROBE_SILENCE_MS = 35_000
+const HOST_PROBE_TIMEOUT_MS = 15_000
 const HANDSHAKE_TIMEOUT_MS = 15_000
 
 class TunnelError extends Error {
@@ -263,48 +266,115 @@ export class HostLink {
   }
 
   /** One control connection; resolves when it closes, with whether the Server accepted us. */
-  private connectOnce(): Promise<boolean> {
-    return new Promise(resolve => {
+  private async connectOnce(): Promise<boolean> {
+    const forceRefresh = this.forceRefreshNext
+    this.forceRefreshNext = false
+    let prefetchedToken: string | undefined = this.options.accountToken
+    if (this.options.getAccountToken !== undefined) {
+      let aborted = false
+      prefetchedToken = await new Promise<string | undefined>(resolve => {
+        let settled = false
+        const finish = (token: string | undefined): void => {
+          if (settled) return
+          settled = true
+          if (this.endAttempt === abort) this.endAttempt = undefined
+          resolve(token)
+        }
+        const abort = (): void => {
+          aborted = true
+          finish(undefined)
+        }
+        this.endAttempt = abort
+        void Promise.resolve()
+          .then(() => this.options.getAccountToken!({ forceRefresh }))
+          .then(token => finish(token || this.options.accountToken))
+          .catch(() => finish(this.options.accountToken))
+      })
+      if (aborted || !this.running || this.immediateReconnect) return false
+    }
+    return await new Promise(resolve => {
       let accepted = false
+      let ended = false
       let lastHeard = Date.now()
+      let lastTick = lastHeard
+      let probeAt = 0
+      let suspendGraceUsed = false
       const socket = this.options.createSocket?.(this.options.url) ?? new WebSocket(this.options.url)
       socket.binaryType = 'arraybuffer'
       this.socket = socket
       this.limits = {}
       this.serverBinaryRelay = false
-      const watchdog = setInterval(() => {
-        if (Date.now() - lastHeard > SERVER_SILENCE_MS) socket.close()
-      }, 15_000)
-      socket.onopen = () => {
-        const forceRefresh = this.forceRefreshNext
-        this.forceRefreshNext = false
-        const sendHello = (accountToken: string | undefined) => {
-          if (this.socket !== socket || socket.readyState !== 1) return
-          try {
-            this.sendControl('hello', {
-              role: 'host',
-              deviceId: this.options.identity.deviceId,
-              identityKey: this.options.identity.publicKey,
-              accessToken: this.options.accessToken,
-              ...(accountToken ? { accountToken } : {}),
-              protocols: [PROTOCOL_VERSION],
-              capabilities: [RELAY_CAPABILITY, RELAY_BINARY_CAPABILITY],
-            } satisfies HelloPayload)
-          } catch (error) {
-            this.lastError = error instanceof Error ? error.message : String(error)
-            socket.close()
-          }
+      let watchdog: ReturnType<typeof setInterval> | undefined
+      const end = (): void => {
+        if (ended) return
+        ended = true
+        if (watchdog !== undefined) clearInterval(watchdog)
+        socket.onopen = null
+        socket.onmessage = null
+        socket.onerror = null
+        socket.onclose = null
+        if (this.socket === socket) this.socket = undefined
+        if (this.endAttempt === end) this.endAttempt = undefined
+        resolve(accepted)
+      }
+      this.endAttempt = end
+      const closeAndEnd = (): void => {
+        try { socket.close() } catch {}
+        end()
+      }
+      const probeServer = (now: number): void => {
+        if (this.socket !== socket || socket.readyState !== 1) {
+          closeAndEnd()
+          return
         }
-        if (this.options.getAccountToken !== undefined) {
-          void Promise.resolve(this.options.getAccountToken({ forceRefresh }))
-            .then(token => sendHello(token || this.options.accountToken))
-            .catch(() => sendHello(this.options.accountToken))
-        } else {
-          sendHello(this.options.accountToken)
+        probeAt = now
+        try {
+          this.sendControl('ping', { nonce: now })
+        } catch {
+          closeAndEnd()
+        }
+      }
+      watchdog = setInterval(() => {
+        const now = Date.now()
+        const tickGap = now - lastTick
+        lastTick = now
+        if (!accepted) {
+          if (now - lastHeard > SERVER_SILENCE_MS) closeAndEnd()
+          return
+        }
+        if (tickGap >= HOST_WATCHDOG_INTERVAL_MS * 3 && !suspendGraceUsed) {
+          suspendGraceUsed = true
+          probeServer(now)
+          return
+        }
+        if (probeAt > 0) {
+          if (now - Math.max(lastHeard, probeAt) >= HOST_PROBE_TIMEOUT_MS) closeAndEnd()
+          return
+        }
+        if (now - lastHeard >= HOST_PROBE_SILENCE_MS) probeServer(now)
+      }, HOST_WATCHDOG_INTERVAL_MS)
+      ;(watchdog as { unref?: () => void }).unref?.()
+      socket.onopen = () => {
+        if (this.socket !== socket || socket.readyState !== 1) return
+        try {
+          this.sendControl('hello', {
+            role: 'host',
+            deviceId: this.options.identity.deviceId,
+            identityKey: this.options.identity.publicKey,
+            accessToken: this.options.accessToken,
+            ...(prefetchedToken ? { accountToken: prefetchedToken } : {}),
+            protocols: [PROTOCOL_VERSION],
+            capabilities: [RELAY_CAPABILITY, RELAY_BINARY_CAPABILITY],
+          } satisfies HelloPayload)
+        } catch (error) {
+          this.lastError = error instanceof Error ? error.message : String(error)
+          closeAndEnd()
         }
       }
       socket.onmessage = event => {
         lastHeard = Date.now()
+        probeAt = 0
+        suspendGraceUsed = false
         try {
           if (typeof event.data !== 'string') {
             if (!accepted || !this.serverBinaryRelay) throw new Error('Control frames must be text.')
@@ -345,20 +415,9 @@ export class HostLink {
           this.handleFrame(frame)
         } catch (error) {
           this.lastError = error instanceof Error ? error.message : String(error)
-          socket.close()
+          closeAndEnd()
         }
       }
-      const end = (): void => {
-        clearInterval(watchdog)
-        socket.onopen = null
-        socket.onmessage = null
-        socket.onerror = null
-        socket.onclose = null
-        if (this.socket === socket) this.socket = undefined
-        if (this.endAttempt === end) this.endAttempt = undefined
-        resolve(accepted)
-      }
-      this.endAttempt = end
       // An error ends the attempt here: on Node 22's WebSocket, close() on a socket that
       // failed while connecting fires error again and no close, so it is called once.
       let closing = false

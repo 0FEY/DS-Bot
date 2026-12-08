@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { readAvatar } from './avatar.js'
-import { carryPrefixReusableCompaction } from './cache-prefix.js'
+import { carryPrefixReusableCompaction, createSystemPromptPinner } from './cache-prefix.js'
 import {
   CATALOG_PACK_TOOLS,
   COLORS,
@@ -828,24 +828,9 @@ export function install(rt) {
           ? 'queued'
           : 'running'
       const retryReason = dispatchError?.code === 'coordination/dispatch-timeout' || dispatchError?.code === 'session/activation-timeout' ? 'delivery timed out before it reached the session' : 'a transient I/O error'
-      // A work queued behind another's write lock is not "busy": name the lock instead of the
-      // target, and resolve the holder to a display name — a Bot id stays on the host.
-      const workspaceHolder = finalStatus === 'queued' && !transientIo && finalWork?.workspaceMode === 'write'
-        ? rt.coordDb?.workspaceWriteHolder?.(finalWork?.workspaceDir, created.workId)
-        : undefined
-      const holderName = workspaceHolder === undefined
-        ? undefined
-        : rt.botOf?.(workspaceHolder.bot_id)?.name ?? 'another Bot'
-      // Only a lock held by someone else, while the target itself is free, makes the folder the
-      // reason. A busy target — or its own earlier work holding the folder — is just busy.
-      const holderIsTarget = workspaceHolder !== undefined
-        && (workspaceHolder.bot_id === target.id || workspaceHolder.bot_id === rt.chatOf?.(target.id))
-      const waitingOnOther = holderName !== undefined && !holderIsTarget && status === 'idle'
       const queuedReason = transientIo
         ? `queued for retry after ${retryReason}; not delivered yet`
-        : waitingOnOther
-          ? `queued for the write lock on ${finalWork?.workspaceDir}, held by ${holderName}`
-          : `queued while ${target.name} is busy`
+        : `queued while ${target.name} is busy`
       const ioLabel = dispatchError?.code === 'EIO' ? 'an I/O error' : 'a delivery error'
       const receipts = {
         needs_verification: `Delivery of${workNoun} to ${target.name} hit ${ioLabel} and could not be verified, so${theWork} is paused waiting for verification (the user can continue or cancel it from the paused work card once storage recovers). Do not re-send it (to avoid duplicate execution) and do not wait or poll.`,
@@ -858,10 +843,7 @@ export function install(rt) {
           ? `Queued${label} for ${target.name}: it will run and return the result once done. Do not wait or poll.`
           : `Delegated${label} to ${target.name}. Its result returns automatically and closes${theWork} when done; do not wait or poll.`,
       }
-      // The lock is already named in the receipt; only say what happens next.
-      const sent = holderName === undefined
-        ? receipts[receiptState]
-        : `${receipts[receiptState]} It starts on its own once that work finishes.`
+      const sent = receipts[receiptState]
       const notes = [
         status === 'idle' ? '' : `${target.name} now: ${status}.`,
         asker ? `When you have handed on everything, end your turn: each completed sub-work brings you back, and your answer goes to ${asker} once all of it is back.` : '',
@@ -2543,10 +2525,14 @@ export function install(rt) {
       }
     })
   }
+  const systemPromptPinner = createSystemPromptPinner({
+    getEpoch: id => rt.contextRuntime?.epochOf?.(id) ?? 0,
+  })
   ctx.effect(() => () => {
     disposed = true
     reapplyScheduled = false
     externalToolsChanged = false
+    systemPromptPinner.clear()
     withToolMutation(undefined, () => {
       for (const id of Array.from(scoped.keys())) unscope(id)
     }, { notify: false })
@@ -3447,7 +3433,9 @@ export function install(rt) {
         }
       }
     }
-    return filterAssembled(agent, id, assembled)
+    const filtered = filterAssembled(agent, id, assembled)
+    if (!rt.isBotSession(id) || rt.contextRuntime?.isLocal?.(agent?.session ?? id) === true) return filtered
+    return systemPromptPinner.stabilize(agent, id, filtered)
   })
 
   const plainSchemas = new WeakMap()
@@ -3526,6 +3514,9 @@ export function install(rt) {
   })
   ctx.on?.('agent/disposed', ({ agent }) => {
     const id = agent?.id ?? agent?.session?.id
+    const sessionId = agent?.session?.id
+    if (typeof sessionId === 'string') systemPromptPinner.forget(sessionId)
+    if (typeof id === 'string' && id !== sessionId) systemPromptPinner.forget(id)
     if (id === undefined) return
     liveRoomPartTurns.delete(id)
     if (scoped.get(id)?.agent === agent) unscope(id)
@@ -3533,6 +3524,7 @@ export function install(rt) {
     keptUp.delete(id)
   })
   rt.onSessionReleased?.((id) => {
+    if (typeof id === 'string') systemPromptPinner.forget(id)
     liveRoomPartTurns.delete(id)
     unscope(id)
     calledInPosts.delete(id)

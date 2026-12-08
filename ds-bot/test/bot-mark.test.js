@@ -141,6 +141,7 @@ test('a last turn failed until a later turn of that chat shows in its live outli
   assert.equal(lastTurnFailed({ id: 'b', failures: { b: { turn: -1, code: 'NETWORK' } } }, 5), true)
   // A block stands for the whole Bot, from wherever it came (a group, a task)...
   assert.equal(lastTurnFailed({ id: 'b', blocked: { code: 'QUOTA', provider: 'deepseek', at: 10 } }, 7), true)
+  assert.equal(lastTurnFailed({ id: 'b', blocked: { code: 'QUOTA', roomId: 'desk', sessionId: 'desk-b', at: 10 } }, 7), false)
   assert.equal(lastTurnFailed({ ...failed, blocked: { code: 'QUOTA', provider: 'deepseek', at: 12 } }, 4), true)
   // A block stands for the whole Bot until the host lifts it, even when a retry turn
   // starts or is manually stopped in the live outline.

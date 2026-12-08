@@ -1366,7 +1366,7 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
     assert.ok(['queued', 'running'].includes(env.rt.coordDb.getWork(parentTask.workId).status), 'original parent task must wake after child failure')
     assert.equal(mainAgent.followups.some(f => textOf(f.msg.content).includes('Session not found')), true, 'parent task failure notice must be dispatched to parent')
 
-    // Finish parentTask so workspace write lock does not defer child2 before dispatch.
+    // Finish parentTask before exercising the next standalone child dispatch.
     env.rt.coordDb.stopWork(parentTask.workId, { reason: 'done', notifyParents: false })
 
     // P2: transient EIO reconciles work to queued -> answer_work returns honest queued retry notice (not a tool error).

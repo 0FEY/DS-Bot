@@ -216,6 +216,7 @@ test('full confidential OAuth 2.0 + OIDC flow with Basic auth, PKCE, id_token, u
       headers: { cookie: `__Host-dsb_session=${sessionCookie}` },
     }), env, { nowMs: now + 3_000 })
     assert.equal(consentRes.status, 200)
+    assert.equal(consentRes.headers.get('referrer-policy'), 'same-origin')
     assert.ok(consentRes.headers.get('content-security-policy').includes("form-action 'self' https://partner.example"))
     const consentHtml = await consentRes.text()
     assert.ok(consentHtml.includes('Bob Chen'))
@@ -247,6 +248,8 @@ test('full confidential OAuth 2.0 + OIDC flow with Basic auth, PKCE, id_token, u
       method: 'POST',
       headers: {
         'content-type': 'application/x-www-form-urlencoded',
+        origin: ISSUER,
+        'sec-fetch-site': 'same-origin',
         cookie: `__Host-dsb_session=${sessionCookie}`,
       },
       body: new URLSearchParams({ tx: txId, csrf_token: csrfToken, decision: 'allow' }),
@@ -998,6 +1001,24 @@ test('rotates consent csrf_token on session binding so tx creator cannot forge c
     }), env, { nowMs: now + 2_580 })
     assert.equal(crossSiteFetchPost.status, 403)
 
+    // Origin: null without Sec-Fetch-Site: same-origin (sandboxed/cross-site) stays rejected
+    for (const badHeaders of [
+      { origin: 'null' },
+      { origin: 'null', 'sec-fetch-site': 'cross-site' },
+      { origin: 'null', 'sec-fetch-site': 'none' },
+    ]) {
+      const nullOriginRejected = await handleRequest(new Request(`${ISSUER}/oauth2/authorize`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          ...badHeaders,
+          cookie: `__Host-dsb_session=${victimSession}`,
+        },
+        body: new URLSearchParams({ tx: attackerTx, csrf_token: postBindCsrf, decision: 'allow' }),
+      }), env, { nowMs: now + 2_590 })
+      assert.equal(nullOriginRejected.status, 403)
+    }
+
     // Forged POST using pre-binding csrf_token is rejected with 403
     const forgedPost = await handleRequest(new Request(`${ISSUER}/oauth2/authorize`, {
       method: 'POST',
@@ -1009,12 +1030,12 @@ test('rotates consent csrf_token on session binding so tx creator cannot forge c
     }), env, { nowMs: now + 2_600 })
     assert.equal(forgedPost.status, 403)
 
-    // Genuine same-origin POST using rotated csrf_token succeeds
+    // Genuine same-origin POST with Origin: null + Sec-Fetch-Site: same-origin (e.g. privacy/no-referrer) succeeds
     const genuinePost = await handleRequest(new Request(`${ISSUER}/oauth2/authorize`, {
       method: 'POST',
       headers: {
         'content-type': 'application/x-www-form-urlencoded',
-        origin: ISSUER,
+        origin: 'null',
         'sec-fetch-site': 'same-origin',
         cookie: `__Host-dsb_session=${victimSession}`,
       },

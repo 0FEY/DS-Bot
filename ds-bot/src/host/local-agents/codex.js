@@ -30,16 +30,33 @@ function teamMcpConfig(mcp) {
 }
 
 export class CodexEngine {
-  constructor(route, engine, { findExecutable }) {
+  constructor(route, engine, { findExecutable, onQuotaUpdate }) {
     this.route = route
     this.engine = engine
     this.findExecutable = findExecutable
+    this.onQuotaUpdate = onQuotaUpdate
     this.child = undefined
     this.peer = undefined
     this.starting = undefined
     this.forkSupported = undefined
     this.threads = new Map()
     this.probeEngines = new Set()
+  }
+
+  // Reuses the already-running app-server peer for instant zero-spawn quota reads.
+  readRateLimits({ signal, timeout = 8_000 } = {}) {
+    if (this.peer === undefined || this.child === undefined) return Promise.resolve(undefined)
+    if (signal?.aborted) return Promise.reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+    const req = this.peer.request('account/rateLimits/read', {}, { timeout })
+    if (signal === undefined) return req
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+      signal.addEventListener('abort', onAbort, { once: true })
+      req.then(
+        (value) => { signal.removeEventListener('abort', onAbort); resolve(value) },
+        (error) => { signal.removeEventListener('abort', onAbort); reject(error) },
+      )
+    })
   }
 
   threadFor(dshSessionId) {
@@ -259,8 +276,11 @@ export class CodexEngine {
         thread.completedTurnId = turnId
         this.clearActiveTools(thread, turnId)
         if (turnId === undefined || thread.turnId === turnId) thread.turnId = undefined
-        if (turn.status === 'failed') thread.push({ type: 'error', error: new Error(turn.error?.message ?? 'the turn failed'), turnId })
-        else thread.push({ type: 'done', reason: 'stop', turnId })
+        if (turn.status === 'failed') {
+          const error = new Error(turn.error?.message ?? 'the turn failed')
+          if (turn.error !== null && typeof turn.error === 'object') error.data = turn.error
+          thread.push({ type: 'error', error, turnId })
+        } else thread.push({ type: 'done', reason: 'stop', turnId })
         break
       }
       case 'turn/failed':
@@ -281,6 +301,10 @@ export class CodexEngine {
           const turnId = params?.turnId
           if (this.clearActiveTools(thread, turnId)) thread.push({ type: 'idle', ...(turnId === undefined ? {} : { turnId }) })
         }
+        break
+      }
+      case 'account/rateLimits/updated': {
+        this.onQuotaUpdate?.(this.route, params)
         break
       }
       case 'thread/tokenUsage/updated': {

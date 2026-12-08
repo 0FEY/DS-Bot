@@ -28,7 +28,15 @@ import { buildCheckpointPack, extractToolTrail, toolArgSummary as summarizeToolA
 import { install as ensureContextRuntime } from './context-runtime.js'
 import { assembleLlmStream } from './models.js'
 import { isImageUrlRejection } from './overload.js'
-import { markPrefixReusableCompaction, unmarkPrefixReusableCompaction } from './cache-prefix.js'
+import {
+  assessPruneCacheImpact,
+  calibratedRetainTokens,
+  isSessionPrefixWarm,
+  lastSessionUsage,
+  markPrefixReusableCompaction,
+  shouldPruneForCache,
+  unmarkPrefixReusableCompaction,
+} from './cache-prefix.js'
 import { compressedRelayPreview, parseReplies, presentedFileName, presentedFiles, relayRange, stackReplies } from '../shared/group-replies.js'
 import { CHECKPOINT_PROMPT, DEFAULT_CHECK_RATIO, STEWARD_SYSTEM, checkpointCount, checkpointTail, checkpointTailNote, checkpointText, parseDecision, selectRetainedRange, stewardRequest } from './steward.js'
 import { RESUME_DELAY_MS } from './resume.js'
@@ -2019,7 +2027,12 @@ export function install(rt) {
     }
     const assembler = await (rt.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt.config?.llmRetryBackoff }))
     const finish = assembler.finish
-    if (finish.kind === 'error' || finish.kind === 'aborted') throw new Error(finish.failure?.message ?? finish.kind)
+    if (finish.kind === 'error' || finish.kind === 'aborted') {
+      const err = new Error(finish.failure?.message ?? finish.kind)
+      if (finish.failure?.code !== undefined) err.code = finish.failure.code
+      if (finish.failure?.status !== undefined) err.status = finish.failure.status
+      throw err
+    }
     return parseDecision(assembler.blocks().filter(block => block.type === 'text').map(block => block.text).join('\n'))
   }
 
@@ -2172,29 +2185,34 @@ export function install(rt) {
     return undefined
   }
 
-  // Read-only dry-run of how many tokens tool-result pruning would reclaim without
-  // mutating the Session or breaking the provider's KV prefix cache.
+  // Read-only dry-run of how many tokens tool-result pruning would reclaim and
+  // how much trailing cached suffix mutating the earliest prunable node would bust.
   function estimatePrunableSavings(session, pruner, { beforeSeq } = {}) {
-    if (typeof pruner?.pruneContent !== 'function' || typeof session?.eventAt !== 'function') return undefined
-    const nodes = session?.surface?.nodes
-    if (!Array.isArray(nodes)) return undefined
-    const meter = ctx.get?.('tokenMeter')
-    let count = 0
-    let saved = 0
-    for (const seq of nodes) {
-      if (beforeSeq !== undefined && seq >= beforeSeq) continue
-      const event = session.eventAt(seq)
-      if (event?.type !== 'tool/result') continue
-      const original = typeof session.deriveEventMessage === 'function' ? session.deriveEventMessage(event) : event.data?.message
-      if (!Array.isArray(original?.content)) continue
-      const pruned = pruner.pruneContent(original.content)
-      if (pruned === null) continue
-      count += 1
-      const before = meter?.estimateMessage?.(original) ?? fallbackMessageTokens(original)
-      const after = meter?.estimateMessage?.({ ...original, content: pruned }) ?? fallbackMessageTokens({ ...original, content: pruned })
-      saved += Math.max(0, before - after)
-    }
-    return { count, saved }
+    return assessPruneCacheImpact(session, pruner, {
+      beforeSeq,
+      meter: ctx.get?.('tokenMeter'),
+      fallbackMessageTokens,
+    })
+  }
+
+  // Returns true only when model-free tool-result pruning is net-positive for
+  // prompt cache (always allowed on cold caches; gated on warm caches so we
+  // never wipe 150k+ cached tokens to reclaim a tiny tool output before condense).
+  function allowCacheAwarePrune(session, pruner, { tokens, target, usable, beforeSeq } = {}) {
+    if (pruner === undefined) return false
+    const warm = isSessionPrefixWarm(session)
+    if (!warm) return true
+    const impact = estimatePrunableSavings(session, pruner, { beforeSeq })
+    if (impact === undefined) return false
+    return shouldPruneForCache({
+      warm,
+      tokens,
+      target,
+      usable,
+      saved: impact.saved,
+      invalidatedSuffix: impact.invalidatedSuffix,
+      count: impact.count,
+    })
   }
 
   // Prunes only tool results older than `beforeSeq`, matching ToolResultPruner's
@@ -2321,8 +2339,8 @@ export function install(rt) {
   }
 
   // Condenses the part through its own backend. `inTurn`: before a step of a running
-  // turn past the hard line, retains a balanced recent verbatim tail (~16% of the usable
-  // window, capped below the check line) via compactRegion and only falls back to
+  // turn past the hard line, retains a bounded recent verbatim tail (calibrated to real
+  // provider token density and capped at 16k tokens) via compactRegion and only falls back to
   // context-overflow when still at or above the hard line; otherwise runs as an idle
   // maintenance pass targeting below the check line, whose checkpoint carries recent
   // verbatim exchanges and tool activity. True when the part ended up below its target
@@ -2340,7 +2358,13 @@ export function install(rt) {
       // service gives the engine its own context, with the services it injects.
       let result = null
       if (inTurn) {
-        const retainTokens = Math.min(Math.floor(lines.usable * 0.16), Math.floor(lines.check * 0.35))
+        const retainTokens = calibratedRetainTokens({
+          usable: lines.usable,
+          check: lines.check,
+          session: agent.session,
+          meter: ctx.get?.('tokenMeter'),
+          fallbackMessageTokens,
+        })
         const range = typeof engine.compactRegion === 'function'
           ? selectRetainedRange(agent.session, measureOf(agent.session), retainTokens)
           : null
@@ -3275,8 +3299,12 @@ export function install(rt) {
     for (const entry of entries) {
       if (entry.sessionId === oldSessionId && entry.agent?.session !== undefined) sourceSession = entry.agent.session
       if (Array.isArray(entry.held)) recoveredHeld.push(...entry.held)
-      if (entry.owner?.runtimeLost === true && entry.agent?.session !== undefined) {
-        recoveredUnread.push(...unreadRequestsForRuntimeLost(entry.agent.session, entry.sessionId, entry.owner.runtimeLostContext ?? {}, { markOriginSent: false }))
+      if (entry.owner?.runtimeLost === true) {
+        if (entry.agent?.session !== undefined) {
+          recoveredUnread.push(...unreadRequestsForRuntimeLost(entry.agent.session, entry.sessionId, entry.owner.runtimeLostContext ?? {}, { markOriginSent: false }))
+        } else if (Array.isArray(entry.coldRuntimeLostUnread)) {
+          recoveredUnread.push(...entry.coldRuntimeLostUnread)
+        }
       }
     }
     const budgetSession = sourceSession ?? fresh.session
@@ -3739,26 +3767,51 @@ export function install(rt) {
         const orphanPending = await retireOrphanFresh(sessionId, owner)
         if (orphanPending) retryNeeded = true
         let wokeNow = false
-        if (owner.contentBlocked !== true && owner.woken !== true) {
-          const agent = await rt.resolveAgent(sessionId, partActivationOptions())
-          if (switches.has(sessionId)) continue
-          if (owner.toolHistoryRepair === true) {
-            const pending = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
-            const currentTurn = Math.max(lastTurnEnd(agent)?.data?.turn ?? 0, rt.live?.get(sessionId)?.turn ?? 0)
-            armToolHistoryRecovery(sessionId, {
-              minReleaseTurn: currentTurn + 1,
-              messages: pending,
-            })
-          }
+        let sourceMissing = false
+        if (owner.contentBlocked !== true && owner.woken !== true && owner.missing !== true) {
+          let agent
+          let sourceArchived = false
           try {
-            wake(agent)
+            agent = await rt.resolveAgent(sessionId, partActivationOptions())
+          } catch (error) {
+            if (isMissingSessionError(error)) {
+              sourceMissing = true
+              sourceArchived = error?.archived === true
+            } else {
+              throw error
+            }
+          }
+          if (sourceMissing) {
+            rt.warn('ds-bot: retiring %s switching part %s without wake', sourceArchived ? 'archived' : 'missing', sessionId)
             if (orphanPending) {
+              owner.missing = true
               owner.woken = true
               wokeNow = true
             }
-          } catch (error) { rt.warn('ds-bot: part %s could not be woken for its kept input: %s', sessionId, error) }
+          } else {
+            if (switches.has(sessionId)) continue
+            if (owner.toolHistoryRepair === true) {
+              const pending = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
+              const currentTurn = Math.max(lastTurnEnd(agent)?.data?.turn ?? 0, rt.live?.get(sessionId)?.turn ?? 0)
+              armToolHistoryRecovery(sessionId, {
+                minReleaseTurn: currentTurn + 1,
+                messages: pending,
+              })
+            }
+            try {
+              wake(agent)
+              if (orphanPending) {
+                owner.woken = true
+                wokeNow = true
+              }
+            } catch (error) { rt.warn('ds-bot: part %s could not be woken for its kept input: %s', sessionId, error) }
+          }
         }
         if (!orphanPending) {
+          if (owner.missing === true || sourceMissing) {
+            rt.forgetLocalAgentSession?.(sessionId)
+            rt.releaseSession?.(sessionId, { reason: 'part-switched' })
+          }
           delete state.switching[sessionId]
           await rt.save()
         } else if ((hadFresh && owner.freshId === undefined) || wokeNow) {
@@ -3803,6 +3856,82 @@ export function install(rt) {
             entry.sourceCorrupt = true
             entry.held = []
             continue
+          }
+          // `resumeOwnedAgent` reports `session/not-found` for both genuinely absent sessions and
+          // already-archived sessions whose persisted inbox/events are still readable. Cold-read
+          // first so archived sources never silently drop queued messages or runtimeLost prompts.
+          if (isMissingSessionError(error)) {
+            let coldInbox
+            let coldFailed = false
+            if (typeof rt.readSessionInbox === 'function') {
+              const coldTimeoutMs = Math.max(1, Number(partActivationOptions().activationTimeoutMs) || 30_000)
+              let timer
+              try {
+                coldInbox = await Promise.race([
+                  rt.readSessionInbox(entry.sessionId, { allowHydration: false }),
+                  new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(Object.assign(
+                      new Error(`Cold inbox read for ${entry.sessionId} did not finish within ${coldTimeoutMs}ms`),
+                      { code: 'session/activation-timeout', sessionId: entry.sessionId, timeoutMs: coldTimeoutMs },
+                    )), coldTimeoutMs)
+                  }),
+                ])
+              } catch {
+                coldFailed = true
+              } finally {
+                clearTimeout(timer)
+              }
+            }
+            if (!coldFailed && coldInbox !== undefined) {
+              if (coldInbox.live === true && coldInbox.agent !== undefined) {
+                if (switches.has(entry.sessionId)) {
+                  entry.active = true
+                  blockedIdx = i
+                  continue
+                }
+                entry.agent = coldInbox.agent
+                entry.held = [...coldInbox.nextStep, ...coldInbox.nextTurn]
+                continue
+              }
+              if (coldInbox.inboxPresent === true) {
+                let coldUnread
+                let runtimeLostUnreadable = false
+                if (entry.owner.runtimeLost === true) {
+                  if (typeof coldInbox.session?.deriveMessages === 'function') {
+                    coldUnread = unreadRequestsForRuntimeLost(coldInbox.session, entry.sessionId, entry.owner.runtimeLostContext ?? {}, { markOriginSent: false })
+                  } else if (typeof rt.inspectSession === 'function') {
+                    try {
+                      const inspected = await rt.inspectSession(
+                        entry.sessionId,
+                        session => unreadRequestsForRuntimeLost(session, entry.sessionId, entry.owner.runtimeLostContext ?? {}, { markOriginSent: false }),
+                        AbortSignal.timeout(Math.max(1, Number(partActivationOptions().activationTimeoutMs) || 30_000)),
+                      )
+                      if (inspected?.ok === true) coldUnread = inspected.value
+                      else runtimeLostUnreadable = true
+                    } catch {
+                      runtimeLostUnreadable = true
+                    }
+                  } else {
+                    runtimeLostUnreadable = true
+                  }
+                }
+                if (!runtimeLostUnreadable) {
+                  if (switches.has(entry.sessionId)) {
+                    entry.active = true
+                    blockedIdx = i
+                    continue
+                  }
+                  entry.sourceArchived = true
+                  entry.held = [...(coldInbox.nextStep ?? []), ...(coldInbox.nextTurn ?? [])]
+                  if (coldUnread !== undefined) entry.coldRuntimeLostUnread = coldUnread
+                  continue
+                }
+              }
+            } else if (!coldFailed && error?.archived !== true) {
+              entry.sourceMissing = true
+              entry.held = []
+              continue
+            }
           }
           entry.error = error
           blockedIdx = i
@@ -3901,8 +4030,11 @@ export function install(rt) {
         const heldOrigins = new Map()
         for (let i = 0; i < ready.length; i += 1) {
           const entry = ready[i]
-          if (entry.owner.runtimeLost === true && entry.agent?.session !== undefined) {
-            for (const unread of unreadRequestsForRuntimeLost(entry.agent.session, entry.sessionId, entry.owner.runtimeLostContext ?? {})) {
+          if (entry.owner.runtimeLost === true) {
+            const unreadList = entry.agent?.session !== undefined
+              ? unreadRequestsForRuntimeLost(entry.agent.session, entry.sessionId, entry.owner.runtimeLostContext ?? {})
+              : (entry.coldRuntimeLostUnread ?? [])
+            for (const unread of unreadList) {
               toForward.push(unread)
             }
           }
@@ -3936,7 +4068,7 @@ export function install(rt) {
         for (const entry of locked) activeHeldSources.delete(entry.sessionId)
       }
 
-      for (const { sessionId, owner } of ready) {
+      for (const { sessionId, owner, sourceMissing, sourceArchived } of ready) {
         try {
           // If the destination switched or started switching while handoff/forward ran,
           // defer silent-note/schedule migration and archive rather than moving reminders
@@ -3946,13 +4078,22 @@ export function install(rt) {
             retryNeeded = true
             continue
           }
-          if (owner.missing === true) {
-            if (target !== undefined && rt.botOf(owner.botId) !== undefined) {
+          if (owner.missing === true || sourceMissing === true || sourceArchived === true) {
+            const hasBotOwner = rt.botOf(owner.botId) !== undefined
+            const hasRoomRelayOwner = owner.botId === undefined && owner.roomId !== undefined && rt.roomOf?.(owner.roomId) !== undefined
+            if (target !== undefined && hasBotOwner) {
               await rt.moveSilentNotes?.(sessionId, target, { awaitFlush: true, rethrow: true })
+            }
+            if (target !== undefined && (hasBotOwner || hasRoomRelayOwner)) {
               await rt.moveSchedules?.(sessionId, target, {
                 resolveTarget: () => threadTargetOf(sessionId, owner),
               })
             }
+            if (sourceMissing === true && owner.missing !== true) {
+              rt.warn('ds-bot: settled switching part %s whose source session is missing; moved to %s', sessionId, target)
+            }
+            rt.forgetLocalAgentSession?.(sessionId)
+            rt.releaseSession?.(sessionId, { reason: 'part-switched' })
             delete state.switching[sessionId]
             await rt.save()
             continue
@@ -4010,7 +4151,7 @@ export function install(rt) {
     if (typeof id === 'string' && id !== '') autoSwitchChains.delete(id)
   }
 
-  function startSwitch(agent, { idle = false, resume = false, carry = [], carriedIds, info, joined, overflow = false, contentBlocked = false, manualClean = false, runtimeLost = false, toolHistoryRepair = false, failed, bare = false, folder = false, cutoff = false, engine = false, preset = false, hard = overflow || contentBlocked || manualClean || runtimeLost || toolHistoryRepair || folder || engine || cutoff || preset } = {}) {
+  function startSwitch(agent, { idle = false, resume = false, carry = [], carriedIds, info, joined, overflow = false, contentBlocked = false, blockedRoomSeq: recoveryRoomSeq, manualClean = false, runtimeLost = false, toolHistoryRepair = false, failed, bare = false, folder = false, cutoff = false, engine = false, preset = false, hard = overflow || contentBlocked || manualClean || runtimeLost || toolHistoryRepair || folder || engine || cutoff || preset } = {}) {
     const place = placeOf(agent.id)
     if (place === undefined || switches.has(agent.id) || readOnly()) return false
     if (idle && !isAgentIdle(agent)) return false
@@ -4022,7 +4163,11 @@ export function install(rt) {
       }
     }
     const resumeOrigin = resume || place.botId === undefined ? rt.holdImOrigin?.(agent.id) : undefined
-    const job = { ...place, carry: [...carry], carriedIds: new Set(carriedIds ?? []), info, joined, resume, resumeOrigin, overflow, contentBlocked, manualClean, runtimeLost, toolHistoryRepair, failed, bare, folder, engine, preset, hard, cutoff, since: Date.now() }
+    let blockedRoomSeq
+    if (contentBlocked && place.roomId !== undefined) {
+      blockedRoomSeq = Number.isSafeInteger(recoveryRoomSeq) ? recoveryRoomSeq : rt.roomOf(place.roomId)?.seq
+    }
+    const job = { ...place, carry: [...carry], carriedIds: new Set(carriedIds ?? []), info, joined, resume, resumeOrigin, overflow, contentBlocked, blockedRoomSeq, manualClean, runtimeLost, toolHistoryRepair, failed, bare, folder, engine, preset, hard, cutoff, since: Date.now() }
     switches.set(agent.id, job)
     const done = runSwitch(agent, job)
       .catch(error => {
@@ -4550,6 +4695,13 @@ export function install(rt) {
         room.segments ??= {}
         ;(room.segments[bot.id] ??= []).push(segment)
         room.sessions[bot.id] = freshId
+        if (job.contentBlocked === true && Number.isSafeInteger(room.seq)) {
+          // The provider did not identify which earlier group line it rejected.
+          const anchorSeq = Number.isSafeInteger(job.blockedRoomSeq) ? Math.min(room.seq, job.blockedRoomSeq) : room.seq
+          room.seen ??= {}
+          room.seen[bot.id] = Math.max(room.seen[bot.id] ?? 0, anchorSeq)
+        }
+        if (bot.blocked?.roomId === room.id && bot.blocked.sessionId === agent.id) delete bot.blocked
       } else if (!foregroundRecovery) {
         pushThreadPart(bot, agent.id, freshId, segment)
         // Read the thread again: a part the user opened meanwhile turned this one into a
@@ -4600,6 +4752,11 @@ export function install(rt) {
         snap(room, 'segments')
         snap(room.sessions, bot.id)
         snap(room, 'sessions')
+        if (job.contentBlocked === true) {
+          snap(room.seen, bot.id)
+          snap(room, 'seen')
+        }
+        if (bot.blocked?.roomId === room.id && bot.blocked.sessionId === agent.id) snap(bot, 'blocked')
       } else if (!foregroundRecovery) {
         // Re-resolve live thread here: an earlier await may have moved foreground
         // to a background task or shifted task indexes since `moveOn` started.
@@ -5113,22 +5270,69 @@ export function install(rt) {
     const lines = await contextLines(agent.session, { route: payload.modelSelection }).catch(() => undefined)
     let tokens = tokensOf(agent.session)
     if (fresh === undefined && tokens !== undefined && tokens > 0) lowerPartBase(agent.id, tokens)
+    // Cold-cache opportunistic cleanup: when a session wakes up after its KV
+    // cache has already expired, reclaiming old oversized tool outputs and
+    // earlier-turn images incurs zero extra cache-invalidation penalty and
+    // directly shrinks the cold reload.
+    if (
+      !readOnly()
+      && payload.step === 1
+      && lines !== undefined
+      && tokens !== undefined
+      && !localPart(agent.session)
+      && tokens >= Math.floor(lines.check * 0.5)
+      && lastSessionUsage(agent.session) !== undefined
+      && !isSessionPrefixWarm(agent.session)
+    ) {
+      try {
+        const cutoff = protectedPruneCutoff(agent.session)
+        if (cutoff !== undefined) {
+          const offloaded = await rt.offloadColdImages?.(agent.session, { beforeSeq: cutoff })
+          if (Number.isFinite(offloaded) && offloaded > 0) {
+            const afterImages = tokensOf(agent.session)
+            if (afterImages !== undefined) {
+              tokens = afterImages
+              lowerPartBase(agent.id, afterImages)
+            }
+          }
+        }
+        const pruner = prunerOf(agent)
+        const coldDry = pruner === undefined ? undefined : estimatePrunableSavings(agent.session, pruner, { beforeSeq: cutoff })
+        if (tokens >= Math.floor(lines.check * 0.5) && coldDry !== undefined && coldDry.count > 0 && coldDry.saved >= 4_000) {
+          const reclaimed = await pruneToolResults(agent, { inTurn: true, target: Math.floor(lines.check * 0.5), signal: payload.signal })
+          if (reclaimed.pruned > 0) {
+            const afterCold = tokensOf(agent.session)
+            if (afterCold !== undefined) {
+              tokens = afterCold
+              lowerPartBase(agent.id, afterCold)
+            }
+          }
+        }
+      } catch (error) {
+        if (payload.signal?.aborted) throw error
+      }
+    }
     if (deferredPrune.has(agent.id)) {
       if (lines !== undefined && tokens !== undefined && tokens < lines.check) {
         deferredPrune.delete(agent.id)
       } else if (!readOnly() && lines !== undefined && tokens !== undefined && tokens >= lines.check) {
         deferredPrune.delete(agent.id)
-        const deferred = await pruneToolResults(agent, { inTurn: true, target: lines.check, signal: payload.signal })
-        if (deferred.pruned > 0) {
-          const afterDeferred = tokensOf(agent.session)
-          if (afterDeferred !== undefined) {
-            tokens = afterDeferred
-            if (afterDeferred < lines.check) partBase.set(agent.id, afterDeferred)
-            else lowerPartBase(agent.id, afterDeferred)
+        const pruner = prunerOf(agent)
+        const canCompact = engineOf(agent) !== undefined
+        if (!canCompact || allowCacheAwarePrune(agent.session, pruner, { tokens, target: lines.check, usable: lines.usable })) {
+          const deferred = await pruneToolResults(agent, { inTurn: true, target: lines.check, signal: payload.signal })
+          if (deferred.pruned > 0) {
+            const afterDeferred = tokensOf(agent.session)
+            if (afterDeferred !== undefined) {
+              tokens = afterDeferred
+              if (afterDeferred < lines.check) partBase.set(agent.id, afterDeferred)
+              else lowerPartBase(agent.id, afterDeferred)
+            }
           }
         }
-        // If deferred pruning still leaves the part at/above check, ensure turn-end
-        // checkContext runs instead of being blocked by the C/4 growth gate.
+        // If deferred pruning was skipped to preserve warm cache or still leaves
+        // the part at/above check, ensure turn-end checkContext runs instead of
+        // being blocked by the C/4 growth gate.
         if (tokens >= lines.check) midTurnCondensed.add(agent.id)
       }
     }
@@ -5142,15 +5346,33 @@ export function install(rt) {
     // When an explicit binding checkTokens cap lowers check well below hard, condense
     // in place past the mid-turn soft line without tearing down the active turn.
     if (tokens < lines.hard) {
-      const pruned = await pruneToolResults(agent, { inTurn: true, target: midTurnSoft, signal: payload.signal })
-      const afterPrune = pruned.pruned > 0 ? tokensOf(agent.session) : tokens
+      const pruner = prunerOf(agent)
+      const canCompact = engineOf(agent) !== undefined
+      const skipPruneForWarmCache = canCompact
+        && pruner !== undefined
+        && !allowCacheAwarePrune(agent.session, pruner, { tokens, target: midTurnSoft, usable: lines.usable })
+      const pruned = skipPruneForWarmCache
+        ? { pruned: 0 }
+        : await pruneToolResults(agent, { inTurn: true, target: midTurnSoft, signal: payload.signal })
+      let afterPrune = pruned.pruned > 0 ? tokensOf(agent.session) : tokens
       if (afterPrune !== undefined && afterPrune < midTurnSoft) {
         if (afterPrune < lines.check) partBase.set(agent.id, afterPrune)
         else lowerPartBase(agent.id, afterPrune)
         return next()
       }
-      const condensed = engineOf(agent) !== undefined
+      const condensed = canCompact
         && await condense(agent, lines, { inTurn: true, signal: payload.signal, outcome: { overflow: false } })
+      if (!condensed && skipPruneForWarmCache) {
+        const fallback = await pruneToolResults(agent, { inTurn: true, target: midTurnSoft, signal: payload.signal })
+        if (fallback.pruned > 0) {
+          afterPrune = tokensOf(agent.session)
+          if (afterPrune !== undefined && afterPrune < midTurnSoft) {
+            if (afterPrune < lines.check) partBase.set(agent.id, afterPrune)
+            else lowerPartBase(agent.id, afterPrune)
+            return next()
+          }
+        }
+      }
       if (!condensed) {
         partBase.set(agent.id, afterPrune ?? tokens)
         // Throttle further mid-turn retries below hard without suppressing the idle
@@ -5159,7 +5381,14 @@ export function install(rt) {
       }
       return next()
     }
-    const pruned = await pruneToolResults(agent, { inTurn: true, target: lines.hard, signal: payload.signal })
+    const hardPruner = prunerOf(agent)
+    const hardCanCompact = engineOf(agent) !== undefined && !hardPreStepBackoff.has(agent.id)
+    const skipHardPruneForWarmCache = hardCanCompact
+      && hardPruner !== undefined
+      && !allowCacheAwarePrune(agent.session, hardPruner, { tokens, target: lines.hard, usable: lines.usable })
+    const pruned = skipHardPruneForWarmCache
+      ? { pruned: 0 }
+      : await pruneToolResults(agent, { inTurn: true, target: lines.hard, signal: payload.signal })
     if (pruned.pruned > 0) {
       const afterPrune = tokensOf(agent.session)
       if (afterPrune !== undefined && afterPrune < lines.hard) {
@@ -5179,6 +5408,20 @@ export function install(rt) {
     }
     const outcome = { overflow: false }
     if (await decide(agent, { midTurn: payload.step > 1 }) === 'compact' && await condense(agent, lines, { inTurn: true, signal: payload.signal, outcome })) return next()
+    // Safety valve: if warm-cache gating skipped pruning expecting condense to run
+    // on the hot prefix, but condense declined or failed, fall back to pruning before
+    // forcing a part switch or risking a provider overflow.
+    if (skipHardPruneForWarmCache) {
+      const fallback = await pruneToolResults(agent, { inTurn: true, target: lines.hard, signal: payload.signal })
+      if (fallback.pruned > 0) {
+        const afterFallback = tokensOf(agent.session)
+        if (afterFallback !== undefined && afterFallback < lines.hard) {
+          if (afterFallback < lines.check) partBase.set(agent.id, afterFallback)
+          else lowerPartBase(agent.id, afterFallback)
+          return next()
+        }
+      }
+    }
     const midTurn = payload.step > 1 || rt.liveOf(agent.id).carried === true
     if (midTurn && (autoSwitchChains.get(agent.id)?.resumeSwitches ?? 0) >= AUTO_SWITCH_RESUME_LIMIT) {
       autoSwitchChains.delete(agent.id)
@@ -5578,11 +5821,24 @@ export function install(rt) {
       // dry-run predicts pruning alone will drop below lines.check; otherwise keep the
       // prefix cache intact so writeNote / writeCheckpoint run on the hot KV prefix.
       const pruner = prunerOf(agent)
-      const dry = pruner === undefined ? { count: 0, saved: 0 } : estimatePrunableSavings(agent.session, pruner)
-      // Defer only when the dry run positively says pruning alone would land below the line:
-      // an unknown saving is not that promise, and treating it as one would skip every idle
-      // maintenance pass for a part this check cannot measure.
-      const prunableOnly = pruner !== undefined && dry !== undefined && dry.count > 0 && tokens - dry.saved < lines.check
+      const dry = pruner === undefined ? { count: 0, saved: 0, invalidatedSuffix: 0 } : estimatePrunableSavings(agent.session, pruner)
+      // Defer only when the dry run positively says pruning alone would land below the
+      // check line AND is cache-positive (or no compaction engine exists to make room,
+      // in which case deferred pruning avoids an unnecessary context switch).
+      const canCompact = engineOf(agent) !== undefined
+      const prunableOnly = pruner !== undefined
+        && dry !== undefined
+        && dry.count > 0
+        && tokens - dry.saved < lines.check
+        && (!canCompact || shouldPruneForCache({
+          warm: isSessionPrefixWarm(agent.session),
+          tokens,
+          target: lines.check,
+          usable: lines.usable,
+          saved: dry.saved,
+          invalidatedSuffix: dry.invalidatedSuffix,
+          count: dry.count,
+        }))
       if (prunableOnly) {
         // Pruning alone may land below the line, but its replacement records may only be
         // written inside an open turn (see turnIsOpen): leave the history alone here and let
@@ -5699,6 +5955,7 @@ export function install(rt) {
     // non-blocking here as the LOCAL_AGENT_BUSY turnFailure already yields (#2555).
     const failError = end?.data?.reason?.error ?? end?.data?.reason?.failure
     const failCode = failError === undefined || failError === null ? undefined : normalizeFailureCode(failError)
+    if (failCode === 'UNSUPPORTED_REASONING_EFFORT') return
     if ((failCode !== undefined && (BLOCKING_CODES.has(failCode) || PAUSED_CODES.has(failCode) || failCode === 'LOCAL_AGENT_SESSION_LOST' || failCode === OVERFLOW || failCode === REQUEST_TOO_LARGE || failCode === TOOL_HISTORY_INVALID || failCode === INPUT_CONTENT_BLOCKED)) || isOrphanToolUseError(failError)) return
     const id = agent.id
     if (!rt.isBotSession(id) || switches.has(id) || rt.live.get(id)?.lastSwitched || rt.isHandingOff?.(id)) return
@@ -6722,16 +6979,17 @@ export function install(rt) {
     const isCurrent = () => place?.botId === bot.id && threadTargetOf(targetId, place) === targetId
     if (!isCurrent()) throw new Error('Unknown conversation part')
     if (switches.has(targetId)) throw new Error('This conversation is already moving to a new part')
+    const blockedRoomSeq = place.roomId !== undefined ? rt.roomOf(place.roomId)?.seq : undefined
     const agent = await rt.resolveAgent(targetId)
     if (!isAgentIdle(agent)) throw new Error('Wait for the current turn to finish before starting a new part')
     const end = lastTurnEnd(agent)
     const reason = end?.data?.reason
-    const lastFailure = reason?.kind === 'error' ? reason.error : undefined
+    const lastFailure = reason?.kind === 'error' ? (reason.error ?? reason.failure) : undefined
     const recorded = bot.failures?.[targetId]
     const normalizedLast = lastFailure === undefined ? undefined : normalizeFailureCode(lastFailure)
     const canUseRecorded = end === undefined || reason?.kind === 'error'
     const contentBlocked = normalizedLast === INPUT_CONTENT_BLOCKED
-      || (end === undefined && recorded?.code === INPUT_CONTENT_BLOCKED)
+      || (end === undefined && normalizeFailureCode(recorded) === INPUT_CONTENT_BLOCKED)
     const overflow = !contentBlocked
       && ((canUseRecorded && (recorded?.code === OVERFLOW || recorded?.code === REQUEST_TOO_LARGE)) || await overflowed(agent, lastFailure))
     const toolHistoryBroken = !contentBlocked && !overflow && (
@@ -6764,7 +7022,7 @@ export function install(rt) {
     const moved = manualClean
       ? await startSwitch(agent, { hard: true, idle: true, manualClean: true, bare: true, resume: false })
       : contentBlocked
-        ? await startSwitch(agent, { hard: true, idle: true, contentBlocked: true, bare: true, resume: false })
+        ? await startSwitch(agent, { hard: true, idle: true, contentBlocked: true, blockedRoomSeq, bare: true, resume: false })
         : await startSwitch(agent, { hard: true, idle: true, overflow, contentBlocked, toolHistoryRepair: toolHistoryBroken, bare: !toolHistoryBroken, resume: false })
     if (moved !== true) throw new Error('Could not start a new part right now')
     if (bot.failures?.[targetId] !== undefined) {
@@ -6892,5 +7150,5 @@ export function install(rt) {
     }
   }
 
-  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, hasHeldPartDelivery, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverMissingSession, redriveInbox, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearToolHistoryRecovery })
+  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, hasHeldPartDelivery, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverMissingSession, restoreStepInput: restore, redriveInbox, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearToolHistoryRecovery })
 }

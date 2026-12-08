@@ -97,7 +97,7 @@ interface ClientPeer {
 
 const SERVER_VERSION = 'ds-bot-direct/0.1.0'
 const MAX_CALLS_PER_TUNNEL = 32
-const MAX_EMIT_PENDING = 64
+const MAX_EMIT_PENDING = 256
 const HEARTBEAT_MS = 25_000
 const HELLO_TIMEOUT_MS = 10_000
 const CONNECT_TIMEOUT_MS = 15_000

@@ -11562,8 +11562,11 @@ async function waitForRelayCapacity(socket, wireBytes = 0) {
 
 // src/host.ts
 var MAX_CALLS_PER_TUNNEL = 32;
-var MAX_EMIT_PENDING = 64;
+var MAX_EMIT_PENDING = 256;
 var SERVER_SILENCE_MS = 75e3;
+var HOST_WATCHDOG_INTERVAL_MS = 1e4;
+var HOST_PROBE_SILENCE_MS = 35e3;
+var HOST_PROBE_TIMEOUT_MS = 15e3;
 var HANDSHAKE_TIMEOUT_MS = 15e3;
 var TunnelError = class extends Error {
   code;
@@ -11711,46 +11714,115 @@ var HostLink = class {
     this.setStatus("stopped");
   }
   /** One control connection; resolves when it closes, with whether the Server accepted us. */
-  connectOnce() {
-    return new Promise((resolve) => {
+  async connectOnce() {
+    const forceRefresh = this.forceRefreshNext;
+    this.forceRefreshNext = false;
+    let prefetchedToken = this.options.accountToken;
+    if (this.options.getAccountToken !== void 0) {
+      let aborted = false;
+      prefetchedToken = await new Promise((resolve) => {
+        let settled = false;
+        const finish = (token) => {
+          if (settled) return;
+          settled = true;
+          if (this.endAttempt === abort) this.endAttempt = void 0;
+          resolve(token);
+        };
+        const abort = () => {
+          aborted = true;
+          finish(void 0);
+        };
+        this.endAttempt = abort;
+        void Promise.resolve().then(() => this.options.getAccountToken({ forceRefresh })).then((token) => finish(token || this.options.accountToken)).catch(() => finish(this.options.accountToken));
+      });
+      if (aborted || !this.running || this.immediateReconnect) return false;
+    }
+    return await new Promise((resolve) => {
       let accepted = false;
+      let ended = false;
       let lastHeard = Date.now();
+      let lastTick = lastHeard;
+      let probeAt = 0;
+      let suspendGraceUsed = false;
       const socket = this.options.createSocket?.(this.options.url) ?? new WebSocket(this.options.url);
       socket.binaryType = "arraybuffer";
       this.socket = socket;
       this.limits = {};
       this.serverBinaryRelay = false;
-      const watchdog = setInterval(() => {
-        if (Date.now() - lastHeard > SERVER_SILENCE_MS) socket.close();
-      }, 15e3);
+      let watchdog;
+      const end = () => {
+        if (ended) return;
+        ended = true;
+        if (watchdog !== void 0) clearInterval(watchdog);
+        socket.onopen = null;
+        socket.onmessage = null;
+        socket.onerror = null;
+        socket.onclose = null;
+        if (this.socket === socket) this.socket = void 0;
+        if (this.endAttempt === end) this.endAttempt = void 0;
+        resolve(accepted);
+      };
+      this.endAttempt = end;
+      const closeAndEnd = () => {
+        try {
+          socket.close();
+        } catch {
+        }
+        end();
+      };
+      const probeServer = (now) => {
+        if (this.socket !== socket || socket.readyState !== 1) {
+          closeAndEnd();
+          return;
+        }
+        probeAt = now;
+        try {
+          this.sendControl("ping", { nonce: now });
+        } catch {
+          closeAndEnd();
+        }
+      };
+      watchdog = setInterval(() => {
+        const now = Date.now();
+        const tickGap = now - lastTick;
+        lastTick = now;
+        if (!accepted) {
+          if (now - lastHeard > SERVER_SILENCE_MS) closeAndEnd();
+          return;
+        }
+        if (tickGap >= HOST_WATCHDOG_INTERVAL_MS * 3 && !suspendGraceUsed) {
+          suspendGraceUsed = true;
+          probeServer(now);
+          return;
+        }
+        if (probeAt > 0) {
+          if (now - Math.max(lastHeard, probeAt) >= HOST_PROBE_TIMEOUT_MS) closeAndEnd();
+          return;
+        }
+        if (now - lastHeard >= HOST_PROBE_SILENCE_MS) probeServer(now);
+      }, HOST_WATCHDOG_INTERVAL_MS);
+      watchdog.unref?.();
       socket.onopen = () => {
-        const forceRefresh = this.forceRefreshNext;
-        this.forceRefreshNext = false;
-        const sendHello = (accountToken) => {
-          if (this.socket !== socket || socket.readyState !== 1) return;
-          try {
-            this.sendControl("hello", {
-              role: "host",
-              deviceId: this.options.identity.deviceId,
-              identityKey: this.options.identity.publicKey,
-              accessToken: this.options.accessToken,
-              ...accountToken ? { accountToken } : {},
-              protocols: [PROTOCOL_VERSION],
-              capabilities: [RELAY_CAPABILITY, RELAY_BINARY_CAPABILITY]
-            });
-          } catch (error) {
-            this.lastError = error instanceof Error ? error.message : String(error);
-            socket.close();
-          }
-        };
-        if (this.options.getAccountToken !== void 0) {
-          void Promise.resolve(this.options.getAccountToken({ forceRefresh })).then((token) => sendHello(token || this.options.accountToken)).catch(() => sendHello(this.options.accountToken));
-        } else {
-          sendHello(this.options.accountToken);
+        if (this.socket !== socket || socket.readyState !== 1) return;
+        try {
+          this.sendControl("hello", {
+            role: "host",
+            deviceId: this.options.identity.deviceId,
+            identityKey: this.options.identity.publicKey,
+            accessToken: this.options.accessToken,
+            ...prefetchedToken ? { accountToken: prefetchedToken } : {},
+            protocols: [PROTOCOL_VERSION],
+            capabilities: [RELAY_CAPABILITY, RELAY_BINARY_CAPABILITY]
+          });
+        } catch (error) {
+          this.lastError = error instanceof Error ? error.message : String(error);
+          closeAndEnd();
         }
       };
       socket.onmessage = (event) => {
         lastHeard = Date.now();
+        probeAt = 0;
+        suspendGraceUsed = false;
         try {
           if (typeof event.data !== "string") {
             if (!accepted || !this.serverBinaryRelay) throw new Error("Control frames must be text.");
@@ -11791,20 +11863,9 @@ var HostLink = class {
           this.handleFrame(frame);
         } catch (error) {
           this.lastError = error instanceof Error ? error.message : String(error);
-          socket.close();
+          closeAndEnd();
         }
       };
-      const end = () => {
-        clearInterval(watchdog);
-        socket.onopen = null;
-        socket.onmessage = null;
-        socket.onerror = null;
-        socket.onclose = null;
-        if (this.socket === socket) this.socket = void 0;
-        if (this.endAttempt === end) this.endAttempt = void 0;
-        resolve(accepted);
-      };
-      this.endAttempt = end;
       let closing = false;
       socket.onerror = () => {
         this.lastError = "The Server did not answer the connection.";
@@ -13067,6 +13128,9 @@ var RelayTransport = class extends BaseTransport {
   readyReject;
   handshakeTimer;
   controlFrameLimits = {};
+  connectGen = 0;
+  connecting = false;
+  abortPreConnect;
   /** Last frame heard from the current socket, unanswered probe start/last ping timestamps (0 = none), and its timer. */
   lastHeard = 0;
   probeAt = 0;
@@ -13083,7 +13147,33 @@ var RelayTransport = class extends BaseTransport {
     this.options = options;
   }
   async connect() {
-    if (this.socket !== void 0) return;
+    if (this.socket !== void 0 || this.connecting) return;
+    const gen = ++this.connectGen;
+    let prefetchedToken = this.options.accountToken;
+    if (this.options.getAccountToken !== void 0) {
+      this.connecting = true;
+      try {
+        const fetched = await new Promise((resolve, reject) => {
+          let settled = false;
+          const finish = (err, value) => {
+            if (settled) return;
+            settled = true;
+            if (this.abortPreConnect === onAbort) this.abortPreConnect = void 0;
+            if (err !== void 0) reject(err);
+            else resolve(value);
+          };
+          const onAbort = () => finish(Object.assign(new Error("Relay connection closed"), { code: "SERVER_UNREACHABLE" }));
+          this.abortPreConnect = onAbort;
+          void Promise.resolve().then(() => this.options.getAccountToken()).then((token) => finish(void 0, token || this.options.accountToken)).catch(() => finish(void 0, this.options.accountToken));
+        });
+        if (this.connectGen !== gen) {
+          throw Object.assign(new Error("Relay connection closed"), { code: "SERVER_UNREACHABLE" });
+        }
+        prefetchedToken = fetched;
+      } finally {
+        if (this.connectGen === gen) this.connecting = false;
+      }
+    }
     this.socket = this.options.createSocket?.(this.url) ?? new WebSocket(this.url);
     this.controlFrameLimits = {};
     this.relayCounter = 0;
@@ -13104,6 +13194,7 @@ var RelayTransport = class extends BaseTransport {
       const socket = this.socket;
       const stale = () => this.socket !== socket;
       let ended = false;
+      let suspendGraceUsed = false;
       let watchdog;
       const detachHandlers = () => {
         socket.onopen = null;
@@ -13135,32 +13226,25 @@ var RelayTransport = class extends BaseTransport {
       socket.onmessage = (event) => {
         if (!stale()) {
           this.lastHeard = Date.now();
+          suspendGraceUsed = false;
           this.clearProbe();
           this.handleSocketMessage(event.data);
         }
       };
       socket.onopen = () => {
-        if (stale()) return;
-        const sendHello = (accountToken) => {
-          if (stale() || socket.readyState !== 1) return;
-          try {
-            this.sendControl("hello", {
-              role: "client",
-              deviceId: this.options.deviceId,
-              identityKey: this.options.identityKey,
-              accessToken: this.options.accessToken,
-              ...accountToken ? { accountToken } : {},
-              protocols: [PROTOCOL_VERSION],
-              capabilities: this.offeredCapabilities()
-            });
-          } catch (error) {
-            this.failConnection(error instanceof Error ? error : new Error("Failed to send hello frame"));
-          }
-        };
-        if (this.options.getAccountToken !== void 0) {
-          void Promise.resolve(this.options.getAccountToken()).then((token) => sendHello(token || this.options.accountToken)).catch(() => sendHello(this.options.accountToken));
-        } else {
-          sendHello(this.options.accountToken);
+        if (stale() || socket.readyState !== 1) return;
+        try {
+          this.sendControl("hello", {
+            role: "client",
+            deviceId: this.options.deviceId,
+            identityKey: this.options.identityKey,
+            accessToken: this.options.accessToken,
+            ...prefetchedToken ? { accountToken: prefetchedToken } : {},
+            protocols: [PROTOCOL_VERSION],
+            capabilities: this.offeredCapabilities()
+          });
+        } catch (error) {
+          this.failConnection(error instanceof Error ? error : new Error("Failed to send hello frame"));
         }
       };
       socket.onerror = () => {
@@ -13181,17 +13265,33 @@ var RelayTransport = class extends BaseTransport {
         this.binaryRelay = false;
         this.emitClose();
       };
+      const watchdogIntervalMs = this.options.watchdogIntervalMs ?? 5e3;
+      const probeTimeoutMs = this.options.probeTimeoutMs ?? 1e4;
+      const silenceMs = this.options.watchdogSilenceMs ?? 15e3;
+      const suspendJumpMs = Math.max(watchdogIntervalMs * 3, probeTimeoutMs);
+      let lastTick = Date.now();
       watchdog = setInterval(() => {
-        if (ended || this.socket !== socket || this.connectionId === void 0) return;
+        if (ended || this.socket !== socket) return;
         const now = Date.now();
+        const tickGap = now - lastTick;
+        lastTick = now;
+        if (this.connectionId === void 0) return;
+        if (tickGap >= suspendJumpMs && !suspendGraceUsed) {
+          suspendGraceUsed = true;
+          if (this.probeTimer === void 0 || now >= this.probeDeadline) {
+            this.clearProbe();
+            this.probe(probeTimeoutMs);
+          }
+          return;
+        }
         if (this.probeAt > 0) {
-          if (now - Math.max(this.lastHeard, this.probeAt) >= (this.options.probeTimeoutMs ?? 1e4)) {
+          if (now - Math.max(this.lastHeard, this.probeAt) >= probeTimeoutMs) {
             endSocket(Object.assign(new Error("The Server stopped answering"), { code: "SERVER_UNREACHABLE" }));
           }
           return;
         }
-        if (now - this.lastHeard >= (this.options.watchdogSilenceMs ?? 15e3)) this.probeNow();
-      }, this.options.watchdogIntervalMs ?? 5e3);
+        if (now - this.lastHeard >= silenceMs) this.probeNow(now);
+      }, watchdogIntervalMs);
     });
   }
   async send(data) {
@@ -13283,6 +13383,13 @@ var RelayTransport = class extends BaseTransport {
     }
   }
   async close() {
+    this.connectGen += 1;
+    this.connecting = false;
+    this.abortPreConnect?.();
+    if (this.readyReject !== void 0) {
+      this.failConnection(Object.assign(new Error("Relay connection closed"), { code: "SERVER_UNREACHABLE" }));
+      return;
+    }
     this.clearHandshake();
     this.clearProbe();
     const end = this.endCurrent;
@@ -13745,7 +13852,7 @@ var import_websocket_server = __toESM(require_websocket_server(), 1);
 // src/direct-host.ts
 var SERVER_VERSION = "ds-bot-direct/0.1.0";
 var MAX_CALLS_PER_TUNNEL2 = 32;
-var MAX_EMIT_PENDING2 = 64;
+var MAX_EMIT_PENDING2 = 256;
 var HEARTBEAT_MS = 25e3;
 var HELLO_TIMEOUT_MS = 1e4;
 var CONNECT_TIMEOUT_MS = 15e3;

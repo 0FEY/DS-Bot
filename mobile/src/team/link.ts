@@ -18,9 +18,12 @@ const POLL_MS = 15_000
 const RETRY_MS = 2_000
 export const AUTH_RETRY_MS = 30_000
 // Grace window before closing the foreground socket when backgrounded in non-keepalive mode,
-// long enough to survive transient permission dialogs while releasing the relay session before
-// Android freezes the process (preventing 75s offline-push blackholes and blocked periodic sync).
-export const BACKGROUND_DISCONNECT_MS = 4_000
+// long enough to survive photo/file pickers and quick app switches while releasing the relay
+// session before Android freezes the process.
+export const BACKGROUND_DISCONNECT_MS = 15_000
+// Liveness probe budget on returning to foreground: short enough to catch half-open links,
+// generous enough to survive cellular radio wakeups and cross-region relay RTT.
+export const FOREGROUND_PROBE_MS = 5_000
 // Writes that settle pending items without always bumping state.revision.
 const PENDING_MUTATING = new Set([
   'approval-answer',
@@ -76,6 +79,10 @@ const TRANSFER_ENDPOINTS = new Set([
 export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, hooks?: TeamLinkHooks) {
   const hooksRef = useRef(hooks)
   hooksRef.current = hooks
+  const computerRef = useRef(computer)
+  computerRef.current = computer
+  const identityRef = useRef(identity)
+  identityRef.current = identity
   const [team, setTeam] = useState<TeamState | null>(null)
   const [online, setOnline] = useState(false)
   // The encrypted link is up (calls can go), before the handshake says the computer is current.
@@ -207,7 +214,11 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
   useEffect(() => {
     let stopped = false
     let connecting = false
+    let connectAttempt = 0
+    let dialAbort: AbortController | undefined
     let reconnectAfterConnect = false
+    let pendingReconnect = false
+    let leftForeground = false
     let hadLink = false
     let failStreak = 0
     let bgDisconnectPending = false
@@ -248,7 +259,18 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
       bgDisconnectPending = false
       clearTimeout(timer)
       const client = activeClient
-      if (client === undefined) return
+      if (client === undefined) {
+        if (connecting) {
+          connectAttempt += 1
+          dialAbort?.abort()
+          dialAbort = undefined
+          connecting = false
+          pendingReconnect = false
+          reconnectAfterConnect = false
+          bgDisconnected = true
+        }
+        return
+      }
       bgDisconnected = true
       activeClient = undefined
       if (clientRef.current === client) clientRef.current = undefined
@@ -289,14 +311,27 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     }
     pollRef.current = () => void poll()
     const connect = async () => {
-      if (stopped || connecting || clientRef.current !== undefined) return
+      if (stopped || clientRef.current !== undefined) return
       if (appStatus === 'background' && hooksRef.current?.keepAliveInBackground?.() !== true) return
+      if (connecting) {
+        // Never drop a reconnect requested while the previous attempt is still unwinding
+        // (e.g. socket closed while hello/loadCursor was pending and the 0 ms retry fired early).
+        pendingReconnect = true
+        return
+      }
       bgDisconnected = false
+      pendingReconnect = false
       connecting = true
+      const myAttempt = ++connectAttempt
+      const controller = new AbortController()
+      dialAbort = controller
+      const superseded = () => stopped || myAttempt !== connectAttempt
       let client: RpcClient | undefined
+      let notifiedConnected = false
       try {
-        client = await openLink(computer, identity)
-        if (stopped || (appStatus === 'background' && hooksRef.current?.keepAliveInBackground?.() !== true)) {
+        client = await openLink(computerRef.current, identityRef.current, undefined, { signal: controller.signal })
+        if (dialAbort === controller) dialAbort = undefined
+        if (superseded() || (appStatus === 'background' && hooksRef.current?.keepAliveInBackground?.() !== true)) {
           void client.close()
           return
         }
@@ -369,7 +404,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
           callBot<Hello>(client, 'hello', {}),
           hooksRef.current?.loadCursor?.().catch(() => null) ?? Promise.resolve(null),
         ])
-        if (stopped || clientRef.current !== client) { void client.close(); return }
+        if (superseded() || clientRef.current !== client) { void client.close(); return }
         if (helloResult.api === null) {
           if (activeClient === client) activeClient = undefined
           if (clientRef.current === client) clientRef.current = undefined
@@ -388,6 +423,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
         setOnline(true)
         setError(null)
         setAuthError(null)
+        notifiedConnected = true
         hooksRef.current?.onConnected?.(helloResult, (endpoint, payload) => callBot(client!, endpoint, payload))
         // Seed memory cursor from persisted cursor so notices already delivered via offline
         // push or periodic sync are not replayed as duplicates.
@@ -445,7 +481,10 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
           catchingUp = false
         })
       } catch (failure) {
-        if (stopped) return
+        if (superseded()) {
+          if (client !== undefined && clientRef.current !== client) void client.close()
+          return
+        }
         const closedAlready = client !== undefined && clientRef.current !== client
         if (client !== undefined && clientRef.current === client) {
           if (activeClient === client) activeClient = undefined
@@ -453,6 +492,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
           setOnline(false)
           setLinked(false)
           setSupportsBinary(false)
+          if (notifiedConnected) hooksRef.current?.onDisconnected?.()
           void client.close()
         }
         const intentionalBgClose = bgDisconnected && closedAlready && !rejected(failure)
@@ -462,9 +502,12 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
           setError(code === 'bot/not-found' ? t('Update DS Bot on the computer to use this phone.') : errorText(failure))
           setAuthError(authFailed && typeof code === 'string' ? code : null)
         }
-        if (rejected(failure)) setTeam(null)
-        else if (!closedAlready && (appStatus !== 'background' || hooksRef.current?.keepAliveInBackground?.() === true)) {
+        if (rejected(failure)) {
+          pendingReconnect = false
+          setTeam(null)
+        } else if (!closedAlready && (appStatus !== 'background' || hooksRef.current?.keepAliveInBackground?.() === true)) {
           connecting = false
+          pendingReconnect = false
           if (reconnectAfterConnect) {
             reconnectAfterConnect = false
             failStreak = 0
@@ -475,9 +518,12 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
           }
         }
       } finally {
+        if (dialAbort === controller) dialAbort = undefined
+        if (myAttempt !== connectAttempt) return
         connecting = false
         if (reconnectAfterConnect && !stopped) {
           reconnectAfterConnect = false
+          pendingReconnect = false
           failStreak = 0
           clearTimeout(timer)
           const current = activeClient
@@ -486,9 +532,17 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
             if (clientRef.current === current) clientRef.current = undefined
             setOnline(false)
             setLinked(false)
+            setSupportsBinary(false)
+            hooksRef.current?.onDisconnected?.()
             void current.close()
           }
           if (appStatus !== 'background' || hooksRef.current?.keepAliveInBackground?.() === true) {
+            void connect()
+          }
+        } else if (pendingReconnect && !stopped && clientRef.current === undefined && !bgDisconnected) {
+          pendingReconnect = false
+          if (appStatus !== 'background' || hooksRef.current?.keepAliveInBackground?.() === true) {
+            clearTimeout(timer)
             void connect()
           }
         }
@@ -509,6 +563,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
         if (clientRef.current === current) clientRef.current = undefined
         setOnline(false)
         setLinked(false)
+        setSupportsBinary(false)
         hooksRef.current?.onDisconnected?.()
         void current.close()
       }
@@ -520,6 +575,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     const foreground = AppState.addEventListener('change', status => {
       appStatus = status
       if (status !== 'active') {
+        if (status === 'background') leftForeground = true
         if (hooksRef.current?.keepAliveInBackground?.() !== true) {
           clearTimeout(timer)
           if (status === 'background' && bgTimer === undefined) {
@@ -528,6 +584,8 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
         }
         return
       }
+      const resumedFromBg = leftForeground
+      leftForeground = false
       bgDisconnectPending = false
       bgDisconnected = false
       if (bgTimer !== undefined) {
@@ -536,14 +594,31 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
       }
       failStreak = 0
       const client = clientRef.current
-      if (client === undefined) { clearTimeout(timer); void connect(); return }
-      // Waking is the common half-open case: probe quickly so a dead socket
-      // declares itself instead of letting the poll hang.
-      client.probe(2_500)
+      if (client === undefined) {
+        clearTimeout(timer)
+        if (connecting && resumedFromBg) {
+          // Abort and supersede any pre-background dial so it cannot finish later
+          // and evict the new foreground socket with CONNECTION_REPLACED.
+          connectAttempt += 1
+          dialAbort?.abort()
+          dialAbort = undefined
+          connecting = false
+          pendingReconnect = false
+          reconnectAfterConnect = false
+        }
+        void connect()
+        return
+      }
+      // Waking is the common half-open case: probe so a dead socket declares
+      // itself without killing healthy links over slower cellular wakeups.
+      client.probe(FOREGROUND_PROBE_MS)
       void poll()
     })
     return () => {
       stopped = true
+      connectAttempt += 1
+      dialAbort?.abort()
+      dialAbort = undefined
       clearTimeout(timer)
       clearTimeout(bgTimer)
       offTransfersIdle()
@@ -555,7 +630,16 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
         if (clientRef.current === activeClient) clientRef.current = undefined
       }
     }
-  }, [computer, identity, apply])
+  }, [
+    computer.server,
+    computer.hostDeviceId,
+    computer.hostKey,
+    identity.deviceId,
+    identity.publicKey,
+    identity.privateKey,
+    identity.accessToken,
+    apply,
+  ])
 
   const refresh = useCallback(() => pollRef.current(), [])
 

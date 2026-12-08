@@ -600,6 +600,33 @@ test('an input-content block neither auto-recovers as overflow nor wakes queued 
   assert.equal(wakes, 0)
 })
 
+test('a first local policy refusal leaves queued input unwoken and starts a clean part without replay', async () => {
+  const failure = { code: 'LOCAL_AGENT_ERROR', message: 'Your prompt was blocked by the safety system.' }
+  const end = { type: 'turn/end', data: { reason: { kind: 'error', failure } } }
+  for (const fromLedger of [false, true]) {
+    const { rt, ctx, bot, agent, followed, notes } = makePartsHarness({ lastEnd: fromLedger ? undefined : end })
+    bot.failures = { s1: { ...failure, consecutive: 1 } }
+    const queued = user('queued', 'Queued input must not go to the clean part')
+    agent.inbox.nextTurn.push(queued)
+    const lifecycle = []
+    rt.stopBlockedPartRuns = input => lifecycle.push(['stop', ...input.map(message => message.id)])
+    rt.closeLocalAgentSession = async id => { lifecycle.push(['close', id]) }
+    rt.forgetLocalAgentSession = id => lifecycle.push(['forget', id])
+    agent.inbox.remove = () => true
+    agent.send = () => lifecycle.push(['wake'])
+    if (!fromLedger) {
+      ctx.emit('agent/status', { agent, status: 'idle' })
+      await Promise.resolve()
+    }
+    assert.deepEqual(await rt.recoverNewPart('b1', 's1'), { sessionId: 's2' })
+    assert.deepEqual(notes, [])
+    assert.deepEqual(followed, [])
+    assert.deepEqual(lifecycle.filter(([step]) => step === 'stop' || step === 'wake'), [['stop', 'queued']])
+    assert.ok(lifecycle.some(([step, id]) => step === 'close' && id === 's1'))
+    assert.ok(lifecycle.some(([step, id]) => step === 'forget' && id === 's1'))
+  }
+})
+
 test('clean recovery can use a saved content block, but rejects unrelated failures and stale records', async () => {
   for (const code of ['CONTENT_REFUSED', 'CONTENT_POLICY', 'INVALID_REQUEST']) {
     const parts = makePartsHarness({ local: false })
