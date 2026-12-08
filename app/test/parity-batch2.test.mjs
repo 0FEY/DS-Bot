@@ -866,6 +866,13 @@ test('projects and renders Classic automated turn triggers, expandable schedule 
   }
 })
 
+test('the context popover styles do not reach the injected-context row', () => {
+  const css = readFileSync(new URL('../ui/src/composer-classic.css', import.meta.url), 'utf8')
+  const selectors = css.split('\n').filter(line => /\.dsb-ctx-row(?!s)/.test(line.split('{')[0]) && !line.startsWith('/*'))
+  assert.ok(selectors.length > 0)
+  for (const line of selectors) assert.match(line, /^\.dsb-ctx-rows /, 'popover rules stay inside the popover list')
+})
+
 // ---------------------------------------------------------------------------
 // 9. Scroll Restoration & Classic Feedback Polish
 

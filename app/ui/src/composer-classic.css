@@ -163,9 +163,10 @@
 .dsb-ctx-bar-fill[data-tone=warn]{background:var(--bt-warn)}
 .dsb-ctx-bar-fill[data-tone=danger]{background:var(--bt-danger)}
 .dsb-ctx-rows{margin:0;display:flex;flex-direction:column;gap:4px}
-.dsb-ctx-row{display:flex;align-items:center;justify-content:space-between;font-size:12px;line-height:17px}
-.dsb-ctx-row dt{color:var(--bt-ink-3)}
-.dsb-ctx-row dd{margin:0;color:var(--bt-ink);font-variant-numeric:tabular-nums}
+/* Scoped to the popover: the transcript's injected-context row is also a .dsb-ctx-row. */
+.dsb-ctx-rows .dsb-ctx-row{display:flex;align-items:center;justify-content:space-between;font-size:12px;line-height:17px}
+.dsb-ctx-rows .dsb-ctx-row dt{color:var(--bt-ink-3)}
+.dsb-ctx-rows .dsb-ctx-row dd{margin:0;color:var(--bt-ink);font-variant-numeric:tabular-nums}
 .dsb-ctx-compact{display:inline-flex;align-items:center;justify-content:center;gap:6px;width:100%;height:30px;padding:0 10px;border:0;border-radius:8px;background:var(--bt-hover);color:var(--bt-ink);font:inherit;font-size:12px;font-weight:500;cursor:pointer;transition:background-color .12s ease}
 .dsb-ctx-compact:hover:not(:disabled){background:var(--bt-active)}
 .dsb-ctx-compact:disabled{opacity:.45;cursor:default}
