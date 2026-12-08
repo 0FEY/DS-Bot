@@ -14,7 +14,7 @@ import { ALL_NOTICE_KINDS, readNotifyPrefsFromRecord, type NoticeEntry, type Ope
 import { bannerNotice, dismissNotice, noticeAccessibilityLabel, noticeSender, noticeTarget, type BannerNotice } from './notice-banner.ts'
 import { ErrorBoundary } from '../ui/error-boundary.tsx'
 import { t } from '../ui/i18n.ts'
-import { roomTitle, workPhrase } from '../ui/phrases.ts'
+import { roomTitle } from '../ui/phrases.ts'
 import { shadow, type as typeScale, useTheme } from '../ui/tokens.ts'
 import { Avatar, RoomAvatar } from '../ui/marks.tsx'
 import { FishLogo, GearIcon, PeopleIcon, PlusIcon, SearchIcon, SidebarIcon, SideIcon } from '../ui/icons.tsx'
@@ -31,7 +31,7 @@ import { Side } from '../screens/side.tsx'
 import { BotBrowser } from '../screens/manage.tsx'
 import type { Agent, Bot, Room } from '../connection.ts'
 import { pendingCountOf } from './pending.ts'
-import { botMarkState, ownWorkOf } from '../team/mark-state.ts'
+import { botMarkState } from '../team/mark-state.ts'
 import { activeChatTarget, openChat } from './open-chat.ts'
 import { Sheet, SheetHeader } from './sheet.tsx'
 
@@ -157,17 +157,10 @@ function DrawerContent() {
 function Pill({ title, bot, room, agent, bots }: { title: string; bot?: Parameters<typeof Avatar>[0]['bot']; room?: Room; agent?: Agent; bots: Bot[] }) {
   const { p, dark } = useTheme()
   const { team } = useTeam()
-  const own = bot !== undefined ? ownWorkOf(team, bot.id) : undefined
-  const roomWork = room !== undefined ? (team?.work?.rooms?.[room.id] ?? []) : []
-  const roomBot = roomWork[0] !== undefined ? bots.find(entry => entry.id === roomWork[0].botId) : undefined
-  const activity = own !== undefined ? workPhrase(own) : roomWork[0] !== undefined ? `${roomBot?.name ?? ''} · ${workPhrase(roomWork[0])}` : ''
   return (
-    <View style={[activity === '' ? styles.pill : styles.pillActive, { backgroundColor: p.card, borderColor: p.line2 }]}>
+    <View style={[styles.pill, { backgroundColor: p.card, borderColor: p.line2 }]}>
       {bot ? <Avatar bot={bot} dark={dark} size={24} ring={p.card} state={botMarkState(team, bot)} badge={false} live /> : room ? <RoomAvatar room={room} bots={bots} dark={dark} size={24} ring={p.card} /> : agent ? <FishLogo size={22} /> : null}
-      <View style={{ marginLeft: bot || room || agent ? 8 : 0, flexShrink: 1, minWidth: 0 }}>
-        <Text style={{ color: p.ink, fontSize: 14, lineHeight: 20, fontWeight: '500' }} numberOfLines={1}>{title}</Text>
-        {activity !== '' ? <Text style={{ color: p.ink2, fontSize: 11, lineHeight: 15 }} numberOfLines={1}>{activity}…</Text> : null}
-      </View>
+      <Text style={{ color: p.ink, fontSize: 14, lineHeight: 20, fontWeight: '500', marginLeft: bot || room || agent ? 8 : 0, flexShrink: 1 }} numberOfLines={1}>{title}</Text>
     </View>
   )
 }
@@ -530,5 +523,4 @@ const styles = StyleSheet.create({
   pill: { flexDirection: 'row', alignItems: 'center', height: 40, borderRadius: 20, paddingHorizontal: 14, borderWidth: 0.5, maxWidth: '100%', ...shadow(1) },
   computer: { alignItems: 'center', paddingBottom: 6, paddingHorizontal: 16 },
   computerStop: { minHeight: 32, justifyContent: 'center', paddingHorizontal: 10, marginLeft: 6 },
-  pillActive: { flexDirection: 'row', alignItems: 'center', minHeight: 40, borderRadius: 20, paddingHorizontal: 14, paddingVertical: 4, borderWidth: 0.5, maxWidth: '100%', ...shadow(1) },
 })

@@ -480,11 +480,14 @@ function DataTable({ columns, rows, p }: { columns: string[]; rows: unknown[][];
   )
 }
 
+// Every card keeps the same left edge as a Bot's bubble and leaves room on the right.
+const inFlow = { alignSelf: 'flex-start', width: '92%', maxWidth: 560 } as const
+
 const styles = StyleSheet.create({
-  card: { alignSelf: 'stretch', width: '100%', borderRadius: radius.card, borderWidth: 1, padding: 14, gap: 10, marginVertical: 4 },
-  settled: { alignSelf: 'stretch', width: '100%', borderRadius: radius.dialog, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 16, paddingVertical: 12, marginVertical: 6, gap: 8 },
+  card: { ...inFlow, borderRadius: radius.card, borderWidth: 1, padding: 14, gap: 10, marginVertical: 4 },
+  settled: { ...inFlow, borderRadius: radius.dialog, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 16, paddingVertical: 12, marginVertical: 6, gap: 8 },
   head: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10 },
-  unframed: { alignSelf: 'stretch', width: '100%', gap: 10, marginVertical: 6 },
+  unframed: { ...inFlow, gap: 10, marginVertical: 6 },
   track: { height: 6, borderRadius: 3 },
   knob: { position: 'absolute', top: 4, width: 14, height: 14, borderRadius: 7, marginLeft: -7 },
   callout: { borderLeftWidth: 3, borderRadius: radius.item, padding: 8 },

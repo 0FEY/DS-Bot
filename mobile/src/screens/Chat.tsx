@@ -19,8 +19,8 @@ import { ErrorBoundary } from '../ui/error-boundary.tsx'
 import { shadow, useTheme } from '../ui/tokens.ts'
 import { Avatar, RoomAvatar } from '../ui/marks.tsx'
 import { ArrowDownIcon, FishLogo } from '../ui/icons.tsx'
-import { roomTitle } from '../ui/phrases.ts'
-import { PendingTailCard, pendingTailCards, type PendingCardEntry } from './chat/pending-tail.tsx'
+import { roomTitle, workPhrase } from '../ui/phrases.ts'
+import { ActionRow, PendingTailCard, pendingTailCards, type PendingCardEntry } from './chat/pending-tail.tsx'
 import { DeepView } from './chat/view.tsx'
 import { DraftProvider, keepDrafts, type Drafts } from './chat/draft-state.ts'
 import { splitChatViews, viewFocusKey, viewReminderLabel } from './chat/inline-views.ts'
@@ -31,7 +31,7 @@ import { DocumentView } from './chat/document-view'
 import { Actions, Item, PhotoViewer, PhotoViewerCtx, type ChatItem, type ImageRef } from './chat/items.tsx'
 import { bumpMarkdownImageCache } from './chat/markdown.tsx'
 import { isComputerHandoff } from '../../../ds-bot/src/shared/mark-states.js'
-import { ownWorkOf } from '../team/mark-state.ts'
+import { ownWorkOf, workMarkState } from '../team/mark-state.ts'
 
 // Feed events refresh the chat as things happen; the poll only catches what a
 // dropped event missed, so it runs rarely.
@@ -336,6 +336,8 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   const roomWork = room !== undefined ? (team?.work?.rooms?.[room.id] ?? []) : []
   const agentWork = agent !== undefined ? team?.work?.agents?.[agent.id] : undefined
   const running = doing !== undefined || roomWork.length > 0 || agentWork !== undefined
+  const doingBot = bot ?? (roomWork[0] !== undefined ? team?.bots?.find(b => b.id === roomWork[0].botId) : undefined)
+  const doingText = doing !== undefined ? workPhrase(doing) : roomWork[0] !== undefined ? `${doingBot?.name ?? ''} · ${workPhrase(roomWork[0])}` : ''
   const flat = team?.prefs?.layout === 'flat'
   const width = Math.min(100, Math.max(50, team?.prefs?.width ?? 80))
   const [chatWidth, setChatWidth] = useState(() => Math.max(0, Dimensions.get('window').width - 24))
@@ -767,6 +769,8 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
           </Pressable>
         ) : null}
       </View>
+      {/* What the Bots are doing stays at the bottom of the chat; it is a status line, not a card. */}
+      {running && doingBot ? <ActionRow bot={doingBot} doing={doingText} state={workMarkState(doing ?? roomWork[0])} p={p} dark={dark} /> : null}
       <Composer key={chatKey} chatKey={chatKey} name={bot?.name ?? (room && roomTitle(room)) ?? agent?.name ?? ''} running={running} canStop={canStop} canAttach={hello?.capabilities?.includes('send-images') === true} sends={sends} onSend={send} onStop={stop} p={p} />
       <Actions visible={menuText !== null} text={menuText ?? ''} p={p}
         onClose={() => setMenuText(null)}
