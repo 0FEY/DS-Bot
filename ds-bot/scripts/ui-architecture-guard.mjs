@@ -108,6 +108,7 @@ const CARD_FRAME_CLASS_RE = /\bclassName\s*:[^\n;]*?['"`\s](bt-q|dv-q|bt-mw-card
 // The answer buttons of a tool approval or app-access ask; only approval-card.js draws them.
 const APPROVAL_ANSWER_RE = /\bt\(\s*['"](Allow once|Always allow|This time)['"]\s*\)/g
 const TOP_BANNER_RE = /\bdsb-conn-banner\b|\bbt-top-banner\b/g
+const COMPOSER_STATUS_DOCK_RE = /\b(TodoDock|ClassicGoalDock|dsb-todo-dock|dsb-goal-dock|data-todo-dock|data-goal-dock)\b/g
 const CURVE_RE = /\bcubic-bezier\([^)]*\)/g
 
 export const checks = {
@@ -146,6 +147,7 @@ export const checks = {
   topBanners: (file, text) => (
     file === 'ds-bot/src/client/ui/island.js' ? [] : [...text.matchAll(TOP_BANNER_RE)].map(m => m[0])
   ),
+  composerStatusDocks: (_file, text) => [...text.matchAll(COMPOSER_STATUS_DOCK_RE)].map(m => m[1]),
   curves: (file, text) => {
     if (isUiCarrier(file) || file === 'ds-bot/src/client/motion.js' || file.startsWith('ds-bot/src/client/avatar/')) return []
     return [...text.matchAll(CURVE_RE)].map(m => m[0].replace(/\s+/g, ''))

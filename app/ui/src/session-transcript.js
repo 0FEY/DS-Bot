@@ -357,7 +357,9 @@ export function extractTurnFacts(events, { roster, sessionId } = {}) {
   const lastAssistantText = new Map()
   const closingReplies = new Map()
   const userMessages = []
+  const bareHandoffTurns = cachedBareHandoffState(events).bare
   const hidden = turn => (roster?.exchangeTurns && sessionId ? isHiddenTurn(roster, sessionId, turn) : false)
+    || (Number.isInteger(turn) && bareHandoffTurns.has(turn))
   let openTurn
   let currentTurn
   for (const event of Array.isArray(events) ? events : []) {
@@ -413,6 +415,89 @@ export function extractTurnFacts(events, { roster, sessionId } = {}) {
 }
 
 const hiddenTurn = (roster, sessionId, turn) => (roster?.exchangeTurns && sessionId ? isHiddenTurn(roster, sessionId, turn) : false)
+
+const isBareHandoffSource = source => source?.kind === 'bot' && source.handoff === true && source.resume !== true
+
+const isRealTurnOverrideSource = (source) => {
+  if (!source || typeof source !== 'object') return false
+  if (source.kind === 'user' || source.kind === 'user-question-reply' || source.kind === 'schedule') return true
+  if (source.kind === 'bot') {
+    return !isBareHandoffSource(source)
+      && source.silent !== true
+      && source.role !== 'task-handoff'
+      && source.role !== 'note'
+      && source.role !== 'cancelled'
+      && source.role !== 'stopped'
+  }
+  return false
+}
+
+// Identifies idle bare-handoff turns directly from the session's own events so the UI
+// never flashes `HANDOFF_ACK` text or a Stop button while waiting for `roster.exchangeTurns`.
+function bareHandoffStateOf(events) {
+  const bare = new Set()
+  const overridden = new Set()
+  let currentTurn
+  let pendingBare = false
+  let pendingOverride = false
+  for (const event of Array.isArray(events) ? events : []) {
+    if (event?.type === 'turn/start') {
+      currentTurn = Number.isInteger(event.data?.turn) ? event.data.turn : undefined
+      if (Number.isInteger(currentTurn)) {
+        if (pendingOverride) {
+          overridden.add(currentTurn)
+          bare.delete(currentTurn)
+        } else if (pendingBare && !overridden.has(currentTurn)) {
+          bare.add(currentTurn)
+        }
+      }
+      pendingBare = false
+      pendingOverride = false
+    } else if (event?.type === 'turn/end') {
+      currentTurn = undefined
+      pendingBare = false
+      pendingOverride = false
+    } else if (event?.type === 'user/message') {
+      const turn = Number.isInteger(event.data?.turn) ? event.data.turn : currentTurn
+      const source = event.data?.source
+      if (!Number.isInteger(turn)) {
+        if (isBareHandoffSource(source)) {
+          if (!pendingOverride) pendingBare = true
+        } else if (isRealTurnOverrideSource(source)) {
+          pendingOverride = true
+          pendingBare = false
+        }
+        continue
+      }
+      if (isBareHandoffSource(source)) {
+        if (!overridden.has(turn)) bare.add(turn)
+      } else if (isRealTurnOverrideSource(source)) {
+        overridden.add(turn)
+        bare.delete(turn)
+      }
+    }
+  }
+  return { bare, openTurn: currentTurn }
+}
+
+const bareHandoffCache = new WeakMap()
+const EMPTY_BARE_STATE = { bare: new Set(), openTurn: undefined }
+
+function cachedBareHandoffState(events) {
+  if (!Array.isArray(events) || events.length === 0) return EMPTY_BARE_STATE
+  let state = bareHandoffCache.get(events)
+  if (state === undefined) {
+    state = bareHandoffStateOf(events)
+    bareHandoffCache.set(events, state)
+  }
+  return state
+}
+
+export function isBareHandoffTurn(log, turn) {
+  const state = cachedBareHandoffState(log?.events)
+  const target = Number.isInteger(turn) ? turn : state.openTurn
+  return Number.isInteger(target) && state.bare.has(target)
+}
 
 // Committed rows of one events array never change afterwards: a stream chunk only grows
 // the reply being written, it never touches the events the window already holds. They
@@ -502,7 +587,13 @@ function buildCommittedRows(events, roster, sessionId, classic = false) {
   let minSeenTurn
   let currentTurn
   let currentStep
-  const hidden = turn => hiddenTurn(roster, sessionId, turn)
+  let bareHandoffState = bareHandoffCache.get(events)
+  if (bareHandoffState === undefined) {
+    bareHandoffState = bareHandoffStateOf(events)
+    bareHandoffCache.set(events, bareHandoffState)
+  }
+  const bareHandoffTurns = bareHandoffState.bare
+  const hidden = turn => hiddenTurn(roster, sessionId, turn) || (Number.isInteger(turn) && bareHandoffTurns.has(turn))
 
   const settleOpenRetries = ({ turn, step, nextState }) => {
     for (const row of retriesById.values()) {
@@ -1138,7 +1229,7 @@ function buildCommittedRows(events, roster, sessionId, classic = false) {
     }
   }
 
-  return { rows, callsById, turnReasoningTotals, turnAssistantSteps }
+  return { rows, callsById, turnReasoningTotals, turnAssistantSteps, bareHandoffTurns, openTurn: bareHandoffState.openTurn }
 }
 
 // Live in-progress reply rows from DSH's BlockAssembler, rebuilt per stream chunk. They
@@ -1150,7 +1241,12 @@ function writingRows(log, committed, roster, sessionId, classic = false) {
   const writing = writingBlocks(log)
   const writingTurn = log.writing?.turn
   const writingStep = log.writing?.step
-  if (writing.length === 0 || hiddenTurn(roster, sessionId, writingTurn)) return { rows, suppressedCommittedKeys: null }
+  const effectiveWritingTurn = Number.isInteger(writingTurn) ? writingTurn : committed.openTurn
+  if (
+    writing.length === 0
+    || hiddenTurn(roster, sessionId, writingTurn)
+    || (Number.isInteger(effectiveWritingTurn) && committed.bareHandoffTurns?.has(effectiveWritingTurn))
+  ) return { rows, suppressedCommittedKeys: null }
   const taken = new Set()
   const attemptId = log.writing?.attemptId ?? 'live'
   const { reasoning: liveReasoning, activity: liveActivity } = splitReasoning(writing)

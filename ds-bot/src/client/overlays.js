@@ -3,6 +3,7 @@ import { NotificationWatcher } from './notifications.js'
 import { createPortal } from 'react-dom'
 import { CommandPalette } from './palette.js'
 import { GroupSearch } from './group-search.js'
+import { GroupActivityDialog } from './group-activity.js'
 import { NewChat } from './new-chat.js'
 import { InboxPane } from './inbox.js'
 import { ExchangeDialog } from './exchange.js'
@@ -35,6 +36,9 @@ export const coversConversation = ui => Boolean(ui.newChat) || ui.inbox === true
 export function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity, useWork, useComputer, useRegistry, useBrowserPages, useBrowserTabs, useBrowserHolds, useBotCompletions, useUpdate, useFrame, useSidebarPref, useSettingsShellHeld, dsh, actions, workspace }) {
   const roster = useRoster(value => value)
   const ui = useUi(value => value)
+  const groupActivity = ui.groupActivity
+  const activityRoom = roster.roomsById[groupActivity?.roomId]
+  const activityBot = roster.byId[groupActivity?.botId]
   useRegistry(value => value)
   const useReadFrame = useFrame ?? useDefaultFrame
   const useReadSidebarPref = useSidebarPref ?? useDefaultSidebarPref
@@ -246,6 +250,9 @@ export function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useA
       name: 'exchange', reset: Array.isArray(ui.exchange) ? ui.exchange.join(':') : String(ui.exchange),
       onDismiss: () => (actions.closeExchange ?? actions.closeOverlay)?.(), actions,
     }, createPortal(h(ExchangeDialog, { pair: ui.exchange, paneLeft: layout.column, roster, actions, useWork }), document.body)) : null,
+    activityBot && activityRoom?.members.includes(activityBot.id) ? h(OverlayBoundary, {
+      name: 'group-activity', reset: groupActivity, onDismiss: actions.closeGroupActivity, actions,
+    }, createPortal(h(GroupActivityDialog, { selection: groupActivity, room: activityRoom, bot: activityBot, actions, useWork, useComputer, readOnly: Boolean(roster.readOnly) }), document.body)) : null,
     ui.voice ? h(OverlayBoundary, {
       name: 'voice', reset: ui.voice,
       onDismiss: () => actions.closeVoice?.(), actions,

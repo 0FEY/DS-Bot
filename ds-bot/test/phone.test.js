@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -7,7 +8,8 @@ import { apply } from '../index.js'
 import { RelayTransport, RpcClient, SecureTransport, deviceIdFor, generateKeyPair, parsePairingUri, randomToken } from '../link.js'
 import { startRelayServer } from '../../link/server/server.ts'
 import { fakeContext } from './fake-ctx.js'
-import { BROWSER_ALLOWED, DEFAULT_SERVER, install as installPhone, remoteAccessError } from '../src/host/phone.js'
+import { makeFakeTailscale, rejectServeWrites } from './fake-tailscale.js'
+import { BROWSER_ALLOWED, DEFAULT_SERVER, install as installPhone, remoteAccessError, resolveRelayCloudIssuer } from '../src/host/phone.js'
 import { COMPUTER_ONLY_ENDPOINTS, COMPUTER_ONLY_PREFIXES, TEAM_COMPUTER_PREFIX_EXCEPTIONS, TEAM_ENDPOINTS, isClassifiedEndpoint, isComputerOnlyEndpoint, isTeamEndpoint } from '../src/shared/remote-endpoints.js'
 
 const TEAM = {
@@ -59,7 +61,13 @@ test('a phone pairs with the QR code and calls the same endpoints as the window'
   t.after(async () => { await desk.ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
 
   const first = await desk.call('state', {})
-  assert.deepEqual(first.value.phone, { server: DEFAULT_SERVER, on: false, status: 'off', phones: [], pairing: null })
+  assert.equal(first.value.phone.mode, 'official')
+  assert.equal(first.value.phone.server, DEFAULT_SERVER)
+  assert.equal(first.value.phone.on, false)
+  assert.equal(first.value.phone.status, 'off')
+  assert.equal(first.value.phone.webSupported, true)
+  assert.deepEqual(first.value.phone.phones, [])
+  assert.equal(first.value.phone.pairing, null)
   assert.equal((await desk.call('phone-set', { server: 'http://relay.test' })).error.code, 'bot/invalid')
   assert.equal((await desk.call('phone-pair', {})).ok, false)
 
@@ -81,6 +89,8 @@ test('a phone pairs with the QR code and calls the same endpoints as the window'
   assert.equal(refused.error.code, 'bot/refused')
   const quota = await link.client.rpc('bot', { endpoint: 'local-agent-quota', payload: { route: 'local-antigravity' } })
   assert.equal(quota.error.code, 'bot/refused')
+  const quotas = await link.client.rpc('bot', { endpoint: 'local-agent-quotas', payload: {} })
+  assert.equal(quotas.error.code, 'bot/refused')
   // Migrated domain routes stay subject to the same remote boundary over the live link.
   const diag = await link.client.rpc('bot', { endpoint: 'diagnostics', payload: {} })
   assert.equal(diag.ok, true)
@@ -121,6 +131,9 @@ test('local agent quota is readable in a read-only computer window', async t => 
   const quota = await call('local-agent-quota', { route: 'local-claude-code', refresh: true })
   assert.equal(quota.ok, true)
   assert.equal(quota.value.status, 'unsupported')
+  const quotas = await call('local-agent-quotas', { cachedOnly: true })
+  assert.equal(quotas.ok, true)
+  assert.equal(typeof quotas.value.quotas, 'object')
 })
 
 test('a browser pairs with its own code and is listed by authenticated kind', async (t) => {
@@ -255,7 +268,7 @@ test('the host enforces a default-deny browser allowlist across every channel ro
     'secret-encrypt', 'secret-decrypt', 'secret-unlock', 'secret-store',
     'provider-models', 'provider-save', 'provider-detail', 'provider-add', 'provider-key', 'provider-remove',
     'im-add', 'im-update', 'im-remove', 'im-pair', 'im-unpair', 'im-chat', 'im-retry', 'im-login-start', 'im-login-wait',
-    'local-agents', 'local-agent-models', 'local-agent-quota', 'local-agent-refresh', 'local-agent-add', 'local-agent-update', 'local-agent-remove',
+    'local-agents', 'local-agent-models', 'local-agent-quota', 'local-agent-quotas', 'local-agent-refresh', 'local-agent-add', 'local-agent-update', 'local-agent-remove',
     'mail-account-add', 'mail-account-remove', 'mail-rule-set', 'mail-send-answer', 'mail-sign-in-code',
     ...computerRoutes,
     'future-unlisted-endpoint',
@@ -388,7 +401,7 @@ test('the link strips pairing offers from feed events without changing the deskt
     tap('live', data)
     const event = await until(async () => events[0], Boolean)
     assert.equal(event.event, 'live')
-    const { pairing, ...remote } = desktop
+    const { pairing, customServer: _cs, ssh: _ssh, tailscale: _ts, probe: _probe, listening: _listening, ...remote } = desktop
     assert.deepEqual(event.data, { ...data, phone: remote })
     assert.ok(data.phone.pairing.uri)
     assert.ok(data.phone.pairing.browserUri)
@@ -614,4 +627,261 @@ test('paired phones and browsers cannot opt into IM-only Antigravity artifacts (
     assert.equal(result.error?.message, 'Image outside workspace', key)
     await client.close()
   }
+})
+
+// Minimal harness around install() for Tailscale Serve persistence tests: the phone
+// module runs against a stateful fake `tailscale` CLI and a real loopback DirectHostLink.
+function tailscaleHarness(t, home, execFileFn) {
+  const ctx = fakeContext()
+  const rt = {
+    home,
+    ctx,
+    state: { revision: 1 },
+    load: async () => {},
+    readOnly: () => undefined,
+    feedTap: () => () => {},
+    notifyLive: () => {},
+  }
+  installPhone(rt, {
+    probeTailscaleFn: async () => ({
+      installed: true,
+      cliPath: '/usr/local/bin/tailscale',
+      running: true,
+      backendState: 'Running',
+      ip: '100.77.8.9',
+      dnsName: 'desk.tail99.ts.net',
+      nodeName: 'desk',
+      httpsEnabled: true,
+    }),
+    probeSshFn: async () => ({ available: true, version: 'OpenSSH_9.9' }),
+    execFileFn,
+  })
+  rt.phoneServe(async (endpoint) => ({ ok: true, value: { endpoint, ok: true } }))
+  t.after(async () => { await ctx.dispose() })
+  return { ctx, rt }
+}
+
+function phoneJson(home) {
+  return JSON.parse(readFileSync(join(home, 'phone.json'), 'utf8'))
+}
+
+function writeServeOwner(home, patch) {
+  writeFileSync(join(home, 'phone.json'), JSON.stringify({
+    mode: 'tailscale',
+    tailscale: { useServe: true, servePort: 8443, localPort: 0, publicUrl: '' },
+    on: true,
+    ...patch,
+  }))
+}
+
+test('tailscale serve ownership persists in phone.json and recovers the ephemeral-port route after an unclean exit', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-phone-serve-owned-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  const fake = makeFakeTailscale()
+  let teardownKilled = false
+  const execFileFn = async (bin, args) => {
+    if (teardownKilled && args[args.length - 1] === 'off') {
+      throw Object.assign(new Error('tailscaled offline'), { stderr: 'error: tailscaled offline\n' })
+    }
+    return fake.execFileFn(bin, args)
+  }
+
+  // Run 1: the bridge comes online on an OS-assigned ephemeral port and phone.json
+  // records which loopback proxy it owns on the serve port.
+  const run1 = tailscaleHarness(t, home, execFileFn)
+  await run1.rt.phoneEndpoint('phone-set', { mode: 'tailscale', tailscale: { useServe: true, servePort: 8443, localPort: 0 }, on: true })
+  const view1 = await until(async () => run1.rt.phoneView(), v => v.status === 'online')
+  const target1 = `http://127.0.0.1:${view1.listening.port}`
+  assert.deepEqual(phoneJson(home).tailscaleServeOwned, { byPort: { '8443': [target1] } })
+  assert.deepEqual(fake.state.config.Web['desk.tail99.ts.net:8443'].Handlers['/'], { Proxy: target1 })
+
+  // Unclean exit: teardown never runs its `serve off`, so the `--bg` route and the
+  // ownership record survive exactly as a crash or SIGKILL would leave them.
+  teardownKilled = true
+  await run1.ctx.dispose()
+  teardownKilled = false
+  assert.deepEqual(fake.state.config.Web['desk.tail99.ts.net:8443'].Handlers['/'], { Proxy: target1 }, 'stale route survived the unclean exit')
+
+  // Restart: the ephemeral port moves. The stale route matches the persisted record
+  // instead of blocking as a foreign app, and is replaced with the new target.
+  const blocker = createServer()
+  await new Promise((resolve, reject) => {
+    blocker.once('error', reject)
+    blocker.listen(view1.listening.port, '127.0.0.1', resolve)
+  })
+  t.after(() => new Promise(resolve => blocker.close(() => resolve())))
+  const run2 = tailscaleHarness(t, home, execFileFn)
+  const view2 = await until(async () => run2.rt.phoneView(), v => v.status === 'online')
+  assert.notEqual(view2.listening.port, view1.listening.port, 'the restart binds a fresh ephemeral port')
+  const target2 = `http://127.0.0.1:${view2.listening.port}`
+  assert.deepEqual(
+    fake.state.config.Web['desk.tail99.ts.net:8443'].Handlers['/'],
+    { Proxy: target2 },
+    'the stale ephemeral-port route is replaced instead of blocking recovery',
+  )
+  assert.deepEqual(phoneJson(home).tailscaleServeOwned, { byPort: { '8443': [target2] } }, 'the record collapses to the live target')
+
+  // A clean stop removes the route and clears the record.
+  await run2.ctx.dispose()
+  assert.equal(fake.state.config.Web, undefined, 'clean stop removes the owned route')
+  assert.equal(phoneJson(home).tailscaleServeOwned, undefined, 'clean stop clears the ownership record')
+})
+
+test('a foreign or off-port serve route still blocks recovery despite a persisted ownership record', async (t) => {
+  // The user replaced `/` with their own app while DS Bot was down: the persisted
+  // record must never authorize overwriting it.
+  const homeForeign = mkdtempSync(join(tmpdir(), 'dsb-phone-serve-foreign-'))
+  t.after(() => rmSync(homeForeign, { recursive: true, force: true, maxRetries: 5 }))
+  writeServeOwner(homeForeign, { tailscaleServeOwned: { servePort: 8443, targets: ['http://127.0.0.1:40001'] } })
+  const foreignFake = makeFakeTailscale({
+    config: { TCP: { 8443: { HTTPS: true } }, Web: { 'desk.tail99.ts.net:8443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:9000' } } } } },
+  })
+  const runA = tailscaleHarness(t, homeForeign, foreignFake.execFileFn)
+  const viewA = await until(async () => runA.rt.phoneView(), v => v.status === 'offline' && typeof v.error === 'string' && v.error.length > 0)
+  assert.match(viewA.error, /already serves another app at \//)
+  assert.equal(
+    foreignFake.state.calls.some(([, args]) => args.includes('--bg')),
+    false,
+    'never writes over the user app despite the persisted record',
+  )
+  assert.deepEqual(foreignFake.state.config.Web['desk.tail99.ts.net:8443'].Handlers['/'], { Proxy: 'http://127.0.0.1:9000' }, 'user app untouched')
+  assert.equal(
+    foreignFake.state.calls.some(([, args]) => args[args.length - 1] === 'off'),
+    false,
+    'a refused bridge never tears anything down either',
+  )
+
+  // Ownership is scoped to its serve port: a record written for 8443 does not
+  // authorize overwriting a route on 8444, even one that looks like ours.
+  const homePort = mkdtempSync(join(tmpdir(), 'dsb-phone-serve-port-'))
+  t.after(() => rmSync(homePort, { recursive: true, force: true, maxRetries: 5 }))
+  writeServeOwner(homePort, {
+    tailscale: { useServe: true, servePort: 8444, localPort: 0, publicUrl: '' },
+    tailscaleServeOwned: { servePort: 8443, targets: ['http://127.0.0.1:40001'] },
+  })
+  const portFake = makeFakeTailscale({
+    config: { TCP: { 8444: { HTTPS: true } }, Web: { 'desk.tail99.ts.net:8444': { Handlers: { '/': { Proxy: 'http://127.0.0.1:40001' } } } } },
+  })
+  const runB = tailscaleHarness(t, homePort, portFake.execFileFn)
+  const viewB = await until(async () => runB.rt.phoneView(), v => v.status === 'offline' && typeof v.error === 'string' && v.error.length > 0)
+  assert.match(viewB.error, /already serves another app at \//)
+  assert.equal(
+    portFake.state.calls.some(([, args]) => args.includes('--bg')),
+    false,
+    'the 8443 record never authorizes a write on 8444',
+  )
+  assert.deepEqual(portFake.state.config.Web['desk.tail99.ts.net:8444'].Handlers['/'], { Proxy: 'http://127.0.0.1:40001' }, 'other-port route untouched')
+
+  // A malformed record in an existing phone.json is ignored safely and never
+  // authorizes anything.
+  const homeBad = mkdtempSync(join(tmpdir(), 'dsb-phone-serve-bad-'))
+  t.after(() => rmSync(homeBad, { recursive: true, force: true, maxRetries: 5 }))
+  writeServeOwner(homeBad, { tailscaleServeOwned: { servePort: 8443, targets: 'http://127.0.0.1:40001' } })
+  const badFake = makeFakeTailscale({
+    config: { TCP: { 8443: { HTTPS: true } }, Web: { 'desk.tail99.ts.net:8443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:40001' } } } } },
+  })
+  const runC = tailscaleHarness(t, homeBad, badFake.execFileFn)
+  const viewC = await until(async () => runC.rt.phoneView(), v => v.status === 'offline' && typeof v.error === 'string' && v.error.length > 0)
+  assert.match(viewC.error, /already serves another app at \//)
+  assert.equal(badFake.state.calls.some(([, args]) => args.includes('--bg')), false, 'malformed records authorize nothing')
+})
+
+test('a rejected tailscale serve write preserves the stale route and the persisted targets for the next retry', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-phone-serve-rejected-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  writeServeOwner(home, { tailscaleServeOwned: { servePort: 8443, targets: ['http://127.0.0.1:40001'] } })
+  const fake = makeFakeTailscale({
+    config: { TCP: { 8443: { HTTPS: true } }, Web: { 'desk.tail99.ts.net:8443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:40001' } } } } },
+  })
+  const run = tailscaleHarness(t, home, rejectServeWrites(fake.execFileFn))
+  const view = await until(async () => run.rt.phoneView(), v => v.status === 'offline' && typeof v.error === 'string' && v.error.length > 0)
+  assert.match(view.error, /Tailscale Serve failed/)
+  assert.deepEqual(
+    fake.state.config.Web['desk.tail99.ts.net:8443'].Handlers['/'],
+    { Proxy: 'http://127.0.0.1:40001' },
+    'the rejected write never touched the stale route',
+  )
+  assert.equal(
+    fake.state.calls.some(([, args]) => args[args.length - 1] === 'off'),
+    false,
+    'stop after the rejection never deletes the untouched previous-generation target',
+  )
+  const record = phoneJson(home).tailscaleServeOwned
+  const targets8443 = record?.byPort?.['8443']
+  assert.equal(targets8443?.length, 2)
+  assert.ok(targets8443.includes('http://127.0.0.1:40001'), 'the stale target stays recorded so the next retry can still adopt it')
+  assert.ok(
+    targets8443.some(target => target !== 'http://127.0.0.1:40001' && /^http:\/\/127\.0\.0\.1:\d+$/.test(target)),
+    'the new ephemeral target was recorded before the write, so a crash at any point stays recoverable',
+  )
+})
+
+test('switching serve ports after an unclean exit preserves the old port ownership record for later recovery', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-phone-serve-port-switch-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  // Legacy single-port record for 8443 survives migration into per-port storage when starting on 8444.
+  writeServeOwner(home, {
+    tailscale: { useServe: true, servePort: 8444, localPort: 0, publicUrl: '' },
+    tailscaleServeOwned: { servePort: 8443, targets: ['http://127.0.0.1:40001'] },
+  })
+  const fake = makeFakeTailscale({
+    config: { TCP: { 8443: { HTTPS: true } }, Web: { 'desk.tail99.ts.net:8443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:40001' } } } } },
+  })
+  const run1 = tailscaleHarness(t, home, fake.execFileFn)
+  await until(async () => run1.rt.phoneView(), v => v.status === 'online')
+  assert.deepEqual(phoneJson(home).tailscaleServeOwned?.byPort?.['8443'], ['http://127.0.0.1:40001'], 'starting on 8444 preserves 8443 ownership record')
+
+  // Switching back to 8443 still recognizes and replaces the stale 40001 route.
+  await run1.rt.phoneEndpoint('phone-set', { mode: 'tailscale', tailscale: { useServe: true, servePort: 8443, localPort: 0 }, on: true })
+  const viewBack = await until(async () => run1.rt.phoneView(), v => v.status === 'online' && v.tailscale?.servePort === 8443)
+  const targetBack = `http://127.0.0.1:${viewBack.listening.port}`
+  assert.deepEqual(fake.state.config.Web['desk.tail99.ts.net:8443'].Handlers['/'], { Proxy: targetBack })
+  assert.deepEqual(phoneJson(home).tailscaleServeOwned, { byPort: { '8443': [targetBack] } })
+})
+
+test('phone link coalesces rapid stream text deltas and flushes strictly before phase end', async (t) => {
+  const localServer = await startRelayServer()
+  t.after(() => localServer.close())
+  const home = mkdtempSync(join(tmpdir(), 'dsb-phone-stream-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
+  const desk = open(home)
+  t.after(async () => { await desk.ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await desk.call('phone-set', { on: true, server: localServer.url })
+  await until(() => desk.call('state', {}), state => state.value.phone.status === 'online')
+  const offered = await desk.call('phone-pair', {})
+  const offer = parsePairingUri(offered.value.pairing.uri)
+  const peer = phone(offer, { pairingCode: offer.code, name: 'Android' })
+  await peer.client.connect()
+
+  const received = []
+  peer.client.onEvent(({ event, data }) => {
+    if (event === 'stream') received.push(data)
+  })
+
+  desk.rt.publishFeed('stream', { botId: 'm1', sessionId: 'm1', attemptId: 'att-1', phase: 'start' })
+  for (let i = 0; i < 80; i += 1) {
+    desk.rt.publishFeed('stream', { botId: 'm1', sessionId: 'm1', attemptId: 'att-1', text: 'x' })
+  }
+  desk.rt.publishFeed('stream', { botId: 'm1', sessionId: 'm1', attemptId: 'att-1', phase: 'end' })
+
+  await until(() => received, list => list.some(ev => ev.phase === 'end'))
+  assert.equal(received[0].phase, 'start')
+  assert.equal(received.at(-1).phase, 'end')
+  const deltas = received.filter(ev => ev.phase === undefined)
+  assert.ok(deltas.length < 10, `expected coalesced deltas, got ${deltas.length}`)
+  assert.equal(deltas.map(ev => ev.text).join(''), 'x'.repeat(80), 'all text preserved in exact order before end')
+})
+
+test('resolveRelayCloudIssuer caches HTTP 404 responses for /v1/auth-info', async () => {
+  const cache = new Map()
+  let hits = 0
+  const fetch404 = async () => {
+    hits += 1
+    return new Response(null, { status: 404 })
+  }
+  const first = await resolveRelayCloudIssuer('wss://relay.dsbot.app/v1/link', { fetchFn: fetch404, cache })
+  const second = await resolveRelayCloudIssuer('wss://relay.dsbot.app/v1/link', { fetchFn: fetch404, cache })
+  assert.equal(first, 'https://auth.dsbot.app')
+  assert.equal(second, 'https://auth.dsbot.app')
+  assert.equal(hits, 1, '404 auth-info response should be cached across reconnects')
 })

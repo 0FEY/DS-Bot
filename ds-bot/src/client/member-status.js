@@ -93,6 +93,8 @@ function dockModel(sessionId, roster, work, computer) {
     const hasRoomApproval = roomApprovals(room, work, computer, roster).length > 0
     return {
       open: hasRoomApproval ? { approval: room.id, details: room.id } : { details: room.id },
+      activity: !hasRoomApproval && busy.length === 1 && busy[0].here
+        ? { roomId: room.id, botId: busy[0].bot.id, since: busy[0].doing?.since, switching: busy[0].doing?.switching === true } : undefined,
       faces: busy.slice(0, FACES_MAX).map(entry => ({ id: entry.id, ask: entry.state === 'ask', state: workState(entry.doing) })),
       waiting, doing,
     }
@@ -124,9 +126,7 @@ function useFitWidth(inner, key) {
   return width
 }
 
-// Above the composer, one capsule for everything at work: it opens the group's details
-// (or the header approval island when an approval waits here), or from a Bot's own chat
-// the group it is at work in.
+// Above the composer, a capsule for work and approvals.
 export function MemberDock({ sessionId, useRoster, useWork, useComputer, actions }) {
   const roster = useRoster(value => value)
   const work = useWork(value => value)
@@ -140,9 +140,10 @@ export function MemberDock({ sessionId, useRoster, useWork, useComputer, actions
   const faces = model.faces.map(face => ({ ...face, bot: roster.byId[face.id] })).filter(face => face.bot)
   const label = [model.waiting, model.doing].filter(Boolean).join(' · ')
   const open = () => (
-    model.open.approval && typeof actions.openApproval === 'function' ? actions.openApproval(model.open.approval)
-      : model.open.details ? actions.showDetails(model.open.details)
-        : actions.openSession(model.open.session)
+    model.activity && actions.openGroupActivity ? actions.openGroupActivity(model.activity.roomId, model.activity.botId, model.activity.since, model.activity.switching)
+      : model.open.approval && typeof actions.openApproval === 'function' ? actions.openApproval(model.open.approval)
+        : model.open.details ? actions.showDetails(model.open.details)
+          : actions.openSession(model.open.session)
   )
   return h('div', { className: 'bt-mw-dock', 'data-leaving': leaving || undefined },
     h('button', { type: 'button', className: 'bt-mw-pill', 'aria-label': label, onClick: open, disabled: leaving, style: width ? { width } : undefined },

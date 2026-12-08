@@ -13,7 +13,16 @@ import { sessionComplete } from '../src/host/browser/session-model.js'
 import { install as installExtraFolders } from '../src/host/extra-folders.js'
 import { install as installBuiltinPacks } from '../src/host/builtin-packs.js'
 import { stableCacheKey } from '../src/host/cache-key.js'
-import { isPrefixReusableCompaction, markPrefixReusableCompaction } from '../src/host/cache-prefix.js'
+import {
+  assessPruneCacheImpact,
+  calibratedRetainTokens,
+  createSystemPromptPinner,
+  isPrefixReusableCompaction,
+  isSessionPrefixWarm,
+  markPrefixReusableCompaction,
+  shouldPruneForCache,
+} from '../src/host/cache-prefix.js'
+import { install as installImages } from '../src/host/images.js'
 import { install as installUsage } from '../src/host/usage.js'
 import { fakeContext } from './fake-ctx.js'
 import { inspect, review, setupV2 } from './approval-v2-helpers.js'
@@ -607,5 +616,437 @@ test('prefix-reusable compaction mark survives earlier llm/stream cloning hooks 
     observed[1].sessionId,
     observed[0].sessionId,
     'full-prefix compaction cloned by builtin-packs must preserve its h:session: cache key instead of degrading to h:compact:',
+  )
+})
+
+test('createSystemPromptPinner keeps node-0 byte-identical across mid-session plugin rule injection and MCP section flaps', () => {
+  let epoch = 0
+  const pinner = createSystemPromptPinner({ getEpoch: () => epoch })
+  const events = []
+  const session = {
+    id: 's1',
+    surface: { nodes: [] },
+    eventAt: seq => events[seq],
+  }
+  const agent = { id: 's1', session }
+
+  // Step 1 before system/message is committed establishes the baseline.
+  const step1 = pinner.stabilize(agent, 's1', {
+    sections: [
+      { name: 'deployment:persona-prefix', text: 'Model A' },
+      { name: 'mcp-resource-servers', text: '## MCP resource servers\ngithub' },
+      { name: 'mcp:github', text: '### MCP server: github\nGuidance' },
+      { name: 'plugin:ego-browser:rules', text: '' },
+      { name: 'bot-identity', text: 'You are Bot A.' },
+    ],
+    contexts: [],
+  })
+  assert.equal(step1.sections.find(s => s.name === 'plugin:ego-browser:rules').text, '')
+
+  // Commit surface node 0 as system/message.
+  events.push({ seq: 0, type: 'system/message', data: { message: { role: 'system', content: [{ type: 'text', text: 'committed' }] } } })
+  session.surface.nodes.push(0)
+
+  // Step 68: ego-browser lazily injects its rules (with `interpolate: false` and `{{var}}`)
+  // AND both github MCP sections transiently disappear together.
+  const step68 = pinner.stabilize(agent, 's1', {
+    sections: [
+      { name: 'deployment:persona-prefix', text: 'Model A' },
+      { name: 'plugin:ego-browser:rules', text: 'Browser rules with {{element}} placeholder', interpolate: false },
+      { name: 'bot-identity', text: 'You are Bot A.' },
+    ],
+    contexts: [{ name: 'working-directory:current', text: 'cwd' }],
+  })
+  // Node-0 sections stay byte-identical and preserve exact baseline order across multi-section drops!
+  assert.deepEqual(
+    step68.sections.map(s => [s.name, s.text]),
+    [
+      ['deployment:persona-prefix', 'Model A'],
+      ['mcp-resource-servers', '## MCP resource servers\ngithub'],
+      ['mcp:github', '### MCP server: github\nGuidance'],
+      ['plugin:ego-browser:rules', ''],
+      ['bot-identity', 'You are Bot A.'],
+    ],
+  )
+  // Late plugin rules preserve `interpolate: false` so `{{var}}` never crashes DSH rendering.
+  assert.deepEqual(
+    step68.contexts.find(c => c.name === 'deferred-section:plugin:ego-browser:rules'),
+    {
+      name: 'deferred-section:plugin:ego-browser:rules',
+      text: 'Browser rules with {{element}} placeholder',
+      interpolate: false,
+    },
+  )
+
+  // Permanent removal: once a volatile section stays absent past maxTransientAbsenceSteps (2),
+  // it is retired from baseline instead of haunting the session for the entire epoch.
+  const missingBoth = {
+    sections: [
+      { name: 'deployment:persona-prefix', text: 'Model A' },
+      { name: 'plugin:ego-browser:rules', text: '' },
+      { name: 'bot-identity', text: 'You are Bot A.' },
+    ],
+    contexts: [],
+  }
+  const miss2 = pinner.stabilize(agent, 's1', missingBoth)
+  assert.ok(miss2.sections.some(s => s.name === 'mcp:github'), '2nd transient miss still preserved')
+  const miss3 = pinner.stabilize(agent, 's1', missingBoth)
+  assert.equal(miss3.sections.some(s => s.name === 'mcp:github'), false, 'permanent removal retires after grace window')
+  assert.equal(miss3.sections.some(s => s.name === 'mcp-resources'), false, 'permanent removal retires after grace window')
+
+  // Core identity changes still reach node 0 immediately.
+  const identityEdit = pinner.stabilize(agent, 's1', {
+    sections: [
+      { name: 'deployment:persona-prefix', text: 'Model A' },
+      { name: 'plugin:ego-browser:rules', text: 'Browser operating rules' },
+      { name: 'bot-identity', text: 'You are Bot A (updated).' },
+    ],
+    contexts: [],
+  })
+  assert.equal(identityEdit.sections.find(s => s.name === 'bot-identity').text, 'You are Bot A (updated).')
+
+  // Advancing context epoch (e.g. after compaction) resets the pinned baseline.
+  epoch = 1
+  const postCompact = pinner.stabilize(agent, 's1', {
+    sections: [
+      { name: 'deployment:persona-prefix', text: 'Model A' },
+      { name: 'plugin:ego-browser:rules', text: 'Browser operating rules' },
+      { name: 'bot-identity', text: 'You are Bot A (updated).' },
+    ],
+    contexts: [],
+  })
+  assert.equal(postCompact.sections.find(s => s.name === 'plugin:ego-browser:rules').text, 'Browser operating rules')
+  assert.equal(postCompact.sections.find(s => s.name === 'mcp:github'), undefined)
+})
+
+test('cache-aware pruning gate blocks warm mid-prefix thrashing and allows cold-cache or high-ROI tail pruning', () => {
+  const now = 1_700_000_000_000
+  const warmSession = {
+    seq: 2,
+    eventAt: seq => (seq === 1 ? { type: 'assistant/message', time: now - 30_000, data: { usage: { inputTokens: 800, cacheReadTokens: 185_000 } } } : undefined),
+  }
+  const coldSession = {
+    seq: 2,
+    eventAt: seq => (seq === 1 ? { type: 'assistant/message', time: now - 10 * 60_000, data: { usage: { inputTokens: 800, cacheReadTokens: 185_000 } } } : undefined),
+  }
+  assert.equal(isSessionPrefixWarm(warmSession, { now }), true)
+  assert.equal(isSessionPrefixWarm(coldSession, { now }), false)
+
+  // Real-world failure mode: warm 186k session pruning an early 12.5k tool output busts 165k suffix -> blocked!
+  assert.equal(shouldPruneForCache({
+    warm: true,
+    tokens: 186_000,
+    target: 186_700,
+    usable: 196_600,
+    saved: 12_500,
+    invalidatedSuffix: 165_000,
+    count: 1,
+  }), false)
+
+  // Warm giant tail output: saves 24k while only invalidating 1.3k suffix -> allowed!
+  assert.equal(shouldPruneForCache({
+    warm: true,
+    tokens: 36_600,
+    target: 18_400,
+    usable: 46_000,
+    saved: 23_700,
+    invalidatedSuffix: 1_300,
+    count: 1,
+  }), true)
+
+  // Cold cache: zero extra invalidation cost -> allowed!
+  assert.equal(shouldPruneForCache({
+    warm: false,
+    tokens: 145_000,
+    target: 157_000,
+    usable: 196_600,
+    saved: 12_500,
+    invalidatedSuffix: 120_000,
+    count: 1,
+  }), true)
+
+  // assessPruneCacheImpact computes exact invalidatedSuffix from earliest pruned node onward.
+  const events = [
+    { seq: 0, type: 'system/message', data: { message: { role: 'system', content: [{ type: 'text', text: 'sys' }] } } },
+    { seq: 1, type: 'tool/result', data: { message: { role: 'tool', content: [{ type: 'text', text: 'A'.repeat(40_000) }] } } },
+    { seq: 2, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'B'.repeat(80_000) }] } } },
+  ]
+  const fakeSession = {
+    surface: { nodes: [0, 1, 2] },
+    eventAt: seq => events[seq],
+    deriveEventMessage: ev => ev.data.message,
+  }
+  const fakePruner = { pruneContent: blocks => (blocks[0].text.length > 8192 ? [{ type: 'text', text: blocks[0].text.slice(0, 4000) }] : null) }
+  const impact = assessPruneCacheImpact(fakeSession, fakePruner, {
+    meter: { estimateMessage: m => Math.ceil(m.content[0].text.length / 4) },
+  })
+  assert.equal(impact.count, 1)
+  assert.equal(impact.saved, 9_000)
+  assert.equal(impact.invalidatedSuffix, 21_000)
+})
+
+test('calibratedRetainTokens caps large-window retained tail and scales via usage deltas without overhead distortion', () => {
+  const meter = { estimateMessage: m => Math.ceil((m.content?.[0]?.text?.length ?? 0) / 4) }
+
+  // 1) Accurate 1:1 meter with large fixed system+tools overhead (55k):
+  //    deltaReal = 155k - 55k = 100k, deltaHeuristic = 100k -> scale MUST stay 1.0 (no overhead distortion!).
+  const accurateEvents = [
+    { seq: 0, type: 'assistant/message', time: Date.now() - 60_000, data: { message: { role: 'assistant', content: [{ type: 'text', text: '' }] }, usage: { inputTokens: 55_000 } } },
+    { seq: 1, type: 'tool/result', data: { message: { role: 'tool', content: [{ type: 'text', text: 'X'.repeat(400_000) }] } } },
+    { seq: 2, type: 'assistant/message', time: Date.now(), data: { message: { role: 'assistant', content: [{ type: 'text', text: '' }] }, usage: { inputTokens: 1_000, cacheReadTokens: 154_000 } } },
+  ]
+  const accurateSession = {
+    seq: accurateEvents.length,
+    surface: { nodes: [0, 1, 2] },
+    eventAt: seq => accurateEvents[seq],
+    deriveEventMessage: ev => ev.data.message,
+  }
+  const accurateRetain = calibratedRetainTokens({
+    usable: 196_608,
+    check: 157_286,
+    session: accurateSession,
+    meter,
+  })
+  assert.equal(accurateRetain, 16_000, 'fixed system+tools overhead must not shrink accurate retainTokens below the 16k cap')
+
+  // Small/medium windows (100k) keep the ~16% verbatim tail without over-shrinking.
+  assert.equal(calibratedRetainTokens({ usable: 96_000, check: 76_800 }), Math.floor(96_000 * 0.16))
+
+  // 2) Dense tokenizer (2x real tokens per heuristic token):
+  //    deltaReal = 135k - 55k = 80k, deltaHeuristic = 40k -> scale = 0.5 -> ~7,864 heuristic tokens (~15.7k real).
+  const denseEvents = [
+    { seq: 0, type: 'assistant/message', time: Date.now() - 60_000, data: { message: { role: 'assistant', content: [{ type: 'text', text: '' }] }, usage: { inputTokens: 55_000 } } },
+    { seq: 1, type: 'tool/result', data: { message: { role: 'tool', content: [{ type: 'text', text: '中'.repeat(160_000) }] } } },
+    { seq: 2, type: 'assistant/message', time: Date.now(), data: { message: { role: 'assistant', content: [{ type: 'text', text: '' }] }, usage: { inputTokens: 1_000, cacheReadTokens: 134_000 } } },
+  ]
+  const denseSession = {
+    seq: denseEvents.length,
+    surface: { nodes: [0, 1, 2] },
+    eventAt: seq => denseEvents[seq],
+    deriveEventMessage: ev => ev.data.message,
+  }
+  const scaled = calibratedRetainTokens({
+    usable: 196_608,
+    check: 157_286,
+    session: denseSession,
+    meter,
+  })
+  assert.ok(scaled <= 8_500 && scaled >= 7_500, `expected 2x dense retainTokens around 7.8k, got ${scaled}`)
+
+  // 3) Without usage drift, large windows still cap at 16k rather than 31k+.
+  const capped = calibratedRetainTokens({ usable: 400_000, check: 320_000 })
+  assert.equal(capped, 16_000)
+})
+
+test('images idle offload preserves warm KV prefix below high warm thresholds and offloads once cold', async t => {
+  const ctx = fakeContext()
+  const appended = []
+  let flushed = 0
+  ctx.sessions = {
+    messageProjections: [{ type: 'image/offload' }],
+    flush: async () => { flushed += 1 },
+  }
+  const now = Date.now()
+  let lastUsageTime = now - 20_000 // warm (20s ago)
+  const makeImageEvent = seq => ({
+    seq,
+    type: 'user/message',
+    data: {
+      role: 'user',
+      content: [{ type: 'image', attachment: { attachmentId: `img-${seq}` } }],
+    },
+  })
+  const events = [
+    makeImageEvent(0),
+    makeImageEvent(1),
+    makeImageEvent(2),
+    makeImageEvent(3),
+    makeImageEvent(4),
+    {
+      seq: 5,
+      type: 'assistant/message',
+      get time() { return lastUsageTime },
+      data: { usage: { inputTokens: 500, cacheReadTokens: 120_000 } },
+    },
+    { seq: 6, type: 'turn/end', data: { reason: { kind: 'stop' } } },
+  ]
+  const session = {
+    id: 'bot-warm-img',
+    seq: events.length,
+    surface: { nodes: [0, 1, 2, 3, 4, 5] },
+    eventAt: seq => events[seq],
+    deriveEventMessage: ev => ev.data,
+    append(type, data) { appended.push({ type, data }) },
+  }
+  const rt = {
+    ctx,
+    config: {},
+    home: mkdtempSync(join(tmpdir(), 'dsb-img-warm-')),
+    readOnly: () => undefined,
+    isBotSession: () => true,
+    contextRuntime: {
+      measure: () => ({ workingTokens: 90_000 }), // 57% of check=157k (> 50% cold ratio, < 90% warm ratio)
+      linesForSession: async () => ({ check: 157_000, hard: 186_000, usable: 196_000 }),
+    },
+    warn: () => {},
+  }
+  t.after(() => { ctx.dispose(); rmSync(rt.home, { recursive: true, force: true }) })
+  installImages(rt)
+  const agent = { id: 'bot-warm-img', status: 'idle', session }
+
+  // Warm cache: 5 images and 57% pressure must NOT mutate history and bust 120k warm prefix.
+  await ctx.emit('agent/status', { agent, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(appended.length, 0, 'warm session must not offload images at 50% pressure / 5 images')
+
+  // Cold cache (idle 10m): offload now runs cleanly with zero extra cache miss.
+  lastUsageTime = now - 10 * 60_000
+  await ctx.emit('agent/status', { agent, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(appended.length, 1, 'cold session should offload images once cache has expired')
+  assert.equal(appended[0].type, 'image/offload')
+  assert.equal(flushed, 1)
+})
+
+test('llm-pi-ai/request-headers attaches hashed session affinity headers without overriding explicit user headers', () => {
+  const headerListeners = []
+  const ctx = {
+    on(name, listener) { if (name === 'llm-pi-ai/request-headers') headerListeners.push(listener) },
+    llm: {},
+  }
+  installChatGPT({ ctx }, { env: {}, request: async () => ({ state: 'unsupported' }), ipc: { on() {}, off() {} } })
+  const listener = headerListeners.find(fn => fn.name === 'sessionAffinityHeaders')
+  assert.ok(listener, 'sessionAffinityHeaders must register on llm-pi-ai/request-headers')
+
+  // 1. Pre-hashed cache key passes through unchanged into x-session-affinity & x-session-id.
+  const hashed = stableCacheKey('session', 'bot-1')
+  const h1 = new Headers()
+  const out1 = listener({ provider: 'custom', model: 'm1', sessionId: hashed }, h1, () => h1)
+  assert.equal(out1.get('x-session-affinity'), hashed)
+  assert.equal(out1.get('x-session-id'), hashed)
+
+  // 2. Raw session id (including lookalikes shaped like `h:...:hex` not issued by stableCacheKey)
+  //    is always one-way hashed so raw IDs never leak on the wire.
+  const h2 = new Headers()
+  listener({ provider: 'custom', model: 'm1', sessionId: 'raw-secret-session-42' }, h2, () => h2)
+  assert.equal(h2.get('x-session-affinity'), stableCacheKey('session', 'raw-secret-session-42'))
+  assert.equal(h2.get('x-session-id'), stableCacheKey('session', 'raw-secret-session-42'))
+  assert.equal(h2.get('x-session-affinity')?.includes('raw-secret-session-42'), false)
+
+  const lookalike = 'h:session:deadbeef0123456789'
+  const h2b = new Headers()
+  listener({ provider: 'custom', model: 'm1', sessionId: lookalike }, h2b, () => h2b)
+  assert.notEqual(h2b.get('x-session-affinity'), lookalike, 'unissued lookalike IDs must still be hashed')
+  assert.equal(h2b.get('x-session-affinity'), stableCacheKey('session', lookalike))
+
+  // 3. User-configured explicit headers always take precedence.
+  const h3 = new Headers({ 'x-session-affinity': 'user-custom-affinity' })
+  listener({ provider: 'custom', model: 'm1', sessionId: hashed }, h3, () => h3)
+  assert.equal(h3.get('x-session-affinity'), 'user-custom-affinity')
+  assert.equal(h3.get('x-session-id'), hashed)
+
+  // 4. Requests without a sessionId leave headers untouched.
+  const h4 = new Headers()
+  listener({ provider: 'custom', model: 'm1' }, h4, () => h4)
+  assert.equal(h4.has('x-session-affinity'), false)
+  assert.equal(h4.has('x-session-id'), false)
+})
+
+test('createSystemPromptPinner never pins security/computer-use sections, explicit clears, or unexpanded {{template}} sections', () => {
+  const agent = {
+    session: {
+      seq: 2,
+      surface: { nodes: [0, 1] },
+      eventAt: seq => (seq === 0
+        ? { type: 'system/message', data: { content: [{ type: 'text', text: 'sys' }] } }
+        : { type: 'assistant/message', time: Date.now() - 10_000, data: { usage: { inputTokens: 800, cacheReadTokens: 80_000 } } }),
+    },
+  }
+  const pinner = createSystemPromptPinner({ getEpoch: () => 0 })
+
+  // Baseline includes computer-use:ds-bot (security/permission), a templated plugin section
+  // with `{{pluginVar}}`, and a literal plugin section (`interpolate: false`).
+  pinner.stabilize(agent, 's-sec', {
+    sections: [
+      { name: 'deployment:persona-prefix', text: 'Model A' },
+      { name: 'computer-use:ds-bot', text: 'Computer Use: FULL CONTROL granted.' },
+      { name: 'plugin:templated', text: 'Hello {{pluginVar}}' },
+      { name: 'plugin:literal', text: 'Literal plugin rules', interpolate: false },
+    ],
+    contexts: [],
+  })
+
+  // 1) Downgrading computer-use:ds-bot to view-only or off (`text: ''`) MUST update node 0 immediately!
+  const viewOnly = pinner.stabilize(agent, 's-sec', {
+    sections: [
+      { name: 'deployment:persona-prefix', text: 'Model A' },
+      { name: 'computer-use:ds-bot', text: 'Computer Use: VIEW ONLY.' },
+      { name: 'plugin:templated', text: 'Hello {{pluginVar}}' },
+      { name: 'plugin:literal', text: 'Literal plugin rules', interpolate: false },
+    ],
+    contexts: [],
+  })
+  assert.equal(viewOnly.sections.find(s => s.name === 'computer-use:ds-bot').text, 'Computer Use: VIEW ONLY.')
+
+  const turnedOff = pinner.stabilize(agent, 's-sec', {
+    sections: [
+      { name: 'deployment:persona-prefix', text: 'Model A' },
+      { name: 'computer-use:ds-bot', text: '' },
+      // Entering Plan Mode adds DSH's real `plan:policy` section mid-session:
+      // MUST enter surface node 0 directly (never deferred to runtime-context!).
+      { name: 'plan:policy', text: 'Plan mode active: read-only, do not execute commands or modify files.' },
+      // Unloading templated plugin removes its section AND variables: MUST NOT be re-inserted!
+      // Explicitly clearing literal plugin (`text: ''`) MUST clear node 0 immediately!
+      { name: 'plugin:literal', text: '', interpolate: false },
+    ],
+    contexts: [],
+  })
+  assert.equal(turnedOff.sections.find(s => s.name === 'computer-use:ds-bot').text, '')
+  assert.equal(
+    turnedOff.sections.find(s => s.name === 'plan:policy')?.text,
+    'Plan mode active: read-only, do not execute commands or modify files.',
+    'plan:policy must reach node 0 directly on entering Plan Mode',
+  )
+  assert.equal(turnedOff.contexts.some(c => c.name === 'deferred-section:plan:policy'), false)
+  assert.equal(turnedOff.sections.find(s => s.name === 'plugin:templated'), undefined, 'templated {{var}} section must never be re-inserted after plugin unload')
+  assert.equal(turnedOff.sections.find(s => s.name === 'plugin:literal').text, '', 'explicit empty clear must retire pinned literal section immediately')
+})
+
+test('calibratedRetainTokens ignores usage spans crossed or followed by real DSH header/prune/summary mutations', () => {
+  const meter = { estimateMessage: m => Math.ceil((m.content?.[0]?.text?.length ?? 0) / 4) }
+
+  // 1) Intervening request/header between two usage snapshots -> not comparable -> stays 16k.
+  const headerEvents = [
+    { seq: 0, type: 'assistant/message', time: Date.now() - 60_000, data: { message: { role: 'assistant', content: [{ type: 'text', text: '' }] }, usage: { inputTokens: 55_000 } } },
+    { seq: 1, type: 'request/header', data: { reason: 'model-switch' } },
+    { seq: 2, type: 'tool/result', data: { message: { role: 'tool', content: [{ type: 'text', text: '中'.repeat(160_000) }] } } },
+    { seq: 3, type: 'assistant/message', time: Date.now(), data: { message: { role: 'assistant', content: [{ type: 'text', text: '' }] }, usage: { inputTokens: 1_000, cacheReadTokens: 134_000 } } },
+  ]
+  const headerSession = {
+    seq: headerEvents.length,
+    surface: { nodes: [0, 2, 3] },
+    eventAt: seq => headerEvents[seq],
+    deriveEventMessage: ev => ev.data.message,
+  }
+  assert.equal(calibratedRetainTokens({ usable: 196_608, check: 157_286, session: headerSession, meter }), 16_000)
+
+  // 2) Real DSH `compaction/prune` (`surfaceOp: { op: 'replace' }`) occurring AFTER the latest usage
+  //    record shrinks the surface messages below what `lastPrompt` measured -> MUST fall back to 16k!
+  const postPruneEvents = [
+    { seq: 0, type: 'assistant/message', time: Date.now() - 60_000, data: { message: { role: 'assistant', content: [{ type: 'text', text: '' }] }, usage: { inputTokens: 55_000 } } },
+    { seq: 1, type: 'tool/result', data: { message: { role: 'tool', content: [{ type: 'text', text: 'X'.repeat(160_000) }] } } },
+    { seq: 2, type: 'assistant/message', time: Date.now() - 5_000, data: { message: { role: 'assistant', content: [{ type: 'text', text: '' }] }, usage: { inputTokens: 1_000, cacheReadTokens: 134_000 } } },
+    { seq: 3, type: 'compaction/prune', surfaceOp: { op: 'replace' }, data: {} },
+  ]
+  const postPruneSession = {
+    seq: postPruneEvents.length,
+    surface: { nodes: [0, 1, 2] },
+    eventAt: seq => postPruneEvents[seq],
+    deriveEventMessage: ev => ev.data.message,
+  }
+  assert.equal(
+    calibratedRetainTokens({ usable: 196_608, check: 157_286, session: postPruneSession, meter }),
+    16_000,
+    'post-usage compaction/prune must invalidate density calibration and keep 16k budget',
   )
 })

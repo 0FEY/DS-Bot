@@ -1038,12 +1038,52 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-la-actions{gap:8px;flex-wrap:wrap}
 .bt-la-state{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:16px;color:var(--bt-ink-2);white-space:nowrap}
 .bt-la-state[data-state=true] .bt-cli-dot{background:var(--bt-green)}
-.bt-la-quota{padding:10px 16px 12px;border-top:.5px solid var(--bt-line)}
-.bt-la-quota-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
-.bt-la-quota-group{margin-top:10px;overflow-wrap:anywhere}
-.bt-la-quota-label{margin:0;font-size:13px;line-height:18px;font-weight:500}
-.bt-la-quota-windows{list-style:none;margin:4px 0 0;padding:0;font-size:12px;line-height:16px;color:var(--bt-ink-2)}
-.bt-la-quota-windows>li{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 12px;padding:3px 0}
+.bt-la-item{display:flex;flex-direction:column}
+.bt-la-hover-quota>.bt-la-row{transition:background-color .12s ease}
+.bt-la-hover-quota>.bt-la-row:hover{background:var(--bt-hover)}
+.bt-la-q-pop{position:fixed;z-index:95;width:min(360px,calc(100vw - 24px));max-height:min(320px,calc(100vh - 24px));overflow-y:auto;box-sizing:border-box;padding:10px 12px;border-radius:12px;background:var(--bt-card);border:.5px solid var(--bt-line-2);box-shadow:var(--bt-glass-shadow);animation:bt-veil-in .12s ease-out}
+.bt-la-quota{padding:10px 16px 12px 60px;border-top:.5px solid var(--bt-line)}
+.bt-la-quota-compact{padding:0;border-top:0}
+.bt-la-q-inline{display:flex;align-items:center;gap:10px;min-width:0}
+.bt-la-q-groups{display:flex;flex-direction:column;gap:8px}
+.bt-la-quota-group{display:flex;flex-direction:column;gap:4px;min-width:0}
+.bt-la-q-group-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.bt-la-quota-label{margin:0;font-size:11px;line-height:16px;font-weight:500;color:var(--bt-ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-la-q-meters{flex:1;min-width:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(176px,1fr));gap:6px 16px}
+.bt-la-q-meter{display:flex;align-items:center;gap:8px;min-width:0;font-size:12px;line-height:16px}
+.bt-la-q-name{flex:none;min-width:44px;color:var(--bt-ink-2);white-space:nowrap;max-width:96px;overflow:hidden;text-overflow:ellipsis}
+.bt-la-q-track{flex:1 1 56px;min-width:44px;height:4px;border-radius:999px;background:var(--bt-hover);overflow:hidden}
+.bt-la-q-fill{display:block;height:100%;border-radius:999px;background:var(--bt-accent);transition:width .24s ease,background-color .18s ease}
+.bt-la-q-meter[data-tone=warn] .bt-la-q-fill{background:var(--bt-warn)}
+.bt-la-q-meter[data-tone=danger] .bt-la-q-fill{background:var(--bt-danger)}
+.bt-la-q-meter[data-tone=muted] .bt-la-q-fill{background:var(--bt-ink-3)}
+.bt-la-q-pct{flex:none;min-width:34px;text-align:right;font-size:12px;line-height:16px;font-weight:500;color:var(--bt-ink);font-variant-numeric:tabular-nums;white-space:nowrap}
+.bt-la-q-meter[data-tone=warn] .bt-la-q-pct{color:var(--bt-warn)}
+.bt-la-q-meter[data-tone=danger] .bt-la-q-pct{color:var(--bt-danger)}
+.bt-la-q-meter[data-tone=muted] .bt-la-q-pct{color:var(--bt-ink-3);font-weight:400}
+.bt-la-q-reset{flex:none;min-width:46px;text-align:right;font-size:11px;line-height:16px;color:var(--bt-ink-3);font-variant-numeric:tabular-nums;white-space:nowrap}
+.bt-la-q-meta{flex:none;display:inline-flex;align-items:center;gap:6px}
+.bt-la-q-plan,.bt-la-q-stale{padding:0 6px;border-radius:6px;background:var(--bt-tag-bg);color:var(--bt-tag-ink);font-size:11px;line-height:18px;font-weight:500;white-space:nowrap}
+.bt-la-q-stale{color:var(--bt-warn)}
+.bt-la-q-refresh{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;padding:0;border:0;border-radius:6px;background:none;color:var(--bt-ink-3);cursor:pointer;transition:background-color .12s ease,color .12s ease}
+.bt-la-q-refresh:hover{background:var(--bt-hover);color:var(--bt-ink)}
+.bt-la-q-refresh:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
+.bt-la-q-refresh:disabled{opacity:.5;cursor:default}
+.bt-la-q-refresh svg{width:13px;height:13px}
+.bt-la-q-refresh[data-spinning] svg{animation:bt-la-spin .8s linear infinite}
+.bt-la-q-status,.bt-la-q-loading{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:22px}
+.bt-la-q-loading{justify-content:flex-start}
+.bt-la-q-hint{font-size:11px;line-height:16px;color:var(--bt-ink-3)}
+.bt-la-q-retry{padding:0 6px;height:22px;border:0;border-radius:6px;background:none;color:var(--bt-ink-2);font:inherit;font-size:11px;line-height:22px;font-weight:500;cursor:pointer;transition:background-color .12s ease,color .12s ease}
+.bt-la-q-retry:hover{background:var(--bt-hover);color:var(--bt-ink)}
+.bt-la-q-retry:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
+.bt-la-q-skel{display:inline-block;width:96px;height:4px;border-radius:999px;background:var(--bt-hover);position:relative;overflow:hidden}
+.bt-la-q-skel::after{content:'';position:absolute;inset:0;background:linear-gradient(90deg,transparent,var(--bt-active),transparent);transform:translateX(-100%);animation:bt-la-skel 1.2s ease-in-out infinite}
+@keyframes bt-la-spin{to{transform:rotate(360deg)}}
+@keyframes bt-la-skel{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
+[data-bt-effects=off] .bt-la-q-refresh[data-spinning] svg,[data-bt-effects=off] .bt-la-q-skel::after,[data-bt-effects=off] .bt-us-card-btn[data-spinning] svg{animation:none!important}
+@media (prefers-reduced-motion:reduce){.bt-la-q-refresh[data-spinning] svg,.bt-la-q-skel::after,.bt-us-card-btn[data-spinning] svg{animation:none}}
+@media(max-width:600px){.bt-la-quota{padding:0 16px 12px}.bt-la-q-meters{grid-template-columns:1fr}}
 .bt-set-form{display:flex;flex-direction:column;gap:12px;padding:14px 16px}
 .bt-set-form-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .bt-set-field{display:flex;flex-direction:column;gap:6px;min-width:0;font-size:12px;line-height:16px;font-weight:500;color:var(--bt-ink-2)}
@@ -1056,9 +1096,18 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-phone{display:flex;flex-direction:column;gap:20px}
 .bt-phone-server{gap:8px}
 .bt-set-card>.bt-set-row.bt-phone-server{border-top:0;padding-top:0}
-.bt-phone-server .bt-input{flex:1;min-width:0}
+.bt-phone-server .bt-input{flex:1;min-width:0;background:var(--bt-main)}
+.bt-set-card>.bt-set-row.bt-phone-test{border-top:0;padding-top:0}
+.bt-phone-ok .bt-set-hint{color:var(--bt-green)}
 .bt-phone-warn .bt-set-hint{color:var(--bt-danger)}
 .bt-phone-error{padding:0 4px}
+.bt-phone-fields{display:flex;flex-direction:column;gap:12px;padding:12px 16px;border-top:.5px solid var(--bt-line)}
+.bt-phone-port-url{display:grid;grid-template-columns:136px minmax(0,1fr);gap:10px}
+@media(max-width:600px){.bt-phone-port-url{grid-template-columns:1fr}}
+.bt-phone-form-foot{display:flex;justify-content:flex-end}
+.bt-phone-cmd{gap:10px;align-items:center}
+.bt-phone-code{flex:1;min-width:0;font-family:var(--bt-mono);font-size:12px;line-height:18px;color:var(--bt-ink-2);background:var(--bt-main);border:1px solid var(--bt-line);border-radius:8px;padding:6px 10px;overflow-x:auto;white-space:nowrap;user-select:all}
+.bt-phone-via{font-family:var(--bt-mono)}
 .bt-phone-pair{display:flex;align-items:center;gap:20px;padding:16px}
 .bt-phone-qr{flex:none;width:184px;height:184px;border-radius:8px}
 .bt-mcp{display:flex;flex-direction:column;gap:20px}
@@ -1212,12 +1261,9 @@ html:not([data-windows-titlebar]) .bt-title-toggle{position:fixed;left:12px;top:
 /* The indent of earlier rows comes out of their line, so their toolbar keeps its 82px too. */
 .bt-astack[data-lead]>.bt-msg:not(:last-child)>.bt-msg-line{max-width:calc(100% - 30px)}
 .bt-tools{position:absolute;bottom:5px;z-index:0;left:100%;margin-left:6px;display:flex;gap:2px;opacity:0;visibility:hidden;transition:opacity .12s ease,visibility .12s}
-/* The hover bridge spans only the 6px gap (plus a little overlap) between the
-   bubble's edge and the toolbar: wider, it sits over the bubble's tail and
-   blocks text selection and link clicks there. Its z-index:-1 only stays under
-   the toolbar, not under the full-width .bt-astack, because z-index:0 above
-   gives the toolbar its own stacking context. */
-.bt-tools::after{content:"";position:absolute;top:-8px;bottom:-8px;right:100%;width:10px;z-index:-1}
+/* A below-message toolbar bridges only its 2px gap. The bridge stays under the
+   toolbar in its stacking context, clear of the message text and reactions. */
+.bt-tools::after{position:absolute;inset:-2px 0 auto;height:2px;z-index:-1}
 .bt-msg:hover>.bt-msg-line>.bt-tools,.bt-msg:focus-within>.bt-msg-line>.bt-tools,.bt-tools[data-open]{opacity:1;visibility:visible}
 /* The flat layout: a Bot's text has no bubble and takes its own share of the column
    (the whole of it unless set). The toolbar hangs below the message's bottom right,
@@ -1228,7 +1274,16 @@ body[data-bt-layout=flat] .bt-msg{position:relative}
 body[data-bt-layout=flat] .bt-msg-line{position:static}
 body[data-bt-layout=flat] .bt-bubble{background:none;padding:0;border-radius:0}
 body[data-bt-layout=flat] .bt-tools{top:100%;bottom:auto;right:0;left:auto;margin-left:0;margin-top:2px;transform:none;padding:2px;border-radius:999px;background:var(--bt-card);box-shadow:inset 0 0 0 .5px var(--bt-line-2),0 4px 14px rgba(0,0,0,.14)}
-body[data-bt-layout=flat] .bt-tools::after{display:none}
+@media (hover:hover){
+  body[data-bt-layout=flat] .bt-tools::after{content:""}
+  .bt-astack>.bt-msg:has(+.bt-utime:hover){z-index:2}
+  .bt-astack>.bt-msg:has(+.bt-utime:hover)>.bt-msg-line>.bt-tools{opacity:1;visibility:visible}
+}
+/* Keep a diagonal approach within the already reserved toolbar gutter. The row
+   must be active first so empty space cannot reveal another message's tools. */
+@media (hover:hover) and (width > 640px){
+  body:not([data-bt-layout=flat]) .bt-msg:is(:hover,:has(+.bt-utime:hover)):not(.bt-exchange *)>.bt-msg-line:has(>.bt-tools)::after{content:"";position:absolute;inset:0 auto 0 100%;width:82px;z-index:-1}
+}
 /* Flat layout and touch both hang the toolbar below a position:relative message.
    The next message is position:relative too, so it paints over that toolbar and
    takes the tap. The active message stays above its neighbors. */
@@ -1597,6 +1652,9 @@ body[data-ds-dark-theme] .bt-cli-logo{background:var(--bt-cli-tile);filter:brigh
 @media (max-width:768px){
   .bt-settings-layer{align-items:stretch;justify-content:stretch}
   .bt-settings{--bt-set-w:100vw;--bt-set-h:100vh;width:100vw;height:100vh;height:100dvh;border-radius:0;border-width:0;flex-direction:column}
+  :root[data-dsh-app-layout="drawer"] .bt-settings-layer{top:max(var(--bt-chrome-top,0px),var(--dsh-app-inset-top,0px),env(safe-area-inset-top,0px));bottom:max(var(--dsh-app-inset-bottom,0px),env(safe-area-inset-bottom,0px))}
+  :root[data-dsh-app-layout="drawer"] .bt-settings{width:100%;height:100%}
+  :root[data-dsh-app-layout="drawer"] .bt-ov-search{flex-shrink:0}
   :is(html[data-windows-titlebar],html[data-platform=darwin]):not([data-fullscreen]) .bt-settings{padding-top:var(--bt-modal-drag-h,0px);box-sizing:border-box}
   :is(html[data-windows-titlebar],html[data-platform=darwin]):not([data-fullscreen]) .bt-settings::before{content:"";position:absolute;inset:0 0 auto;height:var(--bt-modal-drag-h,0px);z-index:1;-webkit-app-region:drag;app-region:drag}
   :is(html[data-windows-titlebar],html[data-platform=darwin]):not([data-fullscreen]) .bt-settings-layer[data-leaving] .bt-settings::before{-webkit-app-region:initial;app-region:initial}
@@ -1646,10 +1704,11 @@ body[data-ds-dark-theme] .bt-cli-logo{background:var(--bt-cli-tile);filter:brigh
   .bt-input,.bt-bs-input,.bt-browser-address input,.bt-folder-input,.bt-secret-input,.bt-q-input,.bt-to input,.bt-palette-head input,.bt-mem-input,.bt-set-search-input{font-size:16px}
 }
 @media (prefers-reduced-motion:reduce){:root{--bt-fx-blur-2:none;--bt-fx-blur-3:none;--bt-fx-blur-4:none;--bt-fx-blur-5:none;--bt-fx-blur-6:none}}
+/* Windows: one backdrop-filter on the page turns all of its ClearType text to grayscale, which reads as blurry. */
 body[data-bt-effects=reduced],body[data-bt-effects=off],body[data-bt-os=windows]{--dsw-menu-backdrop-filter:none;--dsw-mask-blur:none;--dsw-specific-menu:var(--bt-main);--dsw-menu-surface-fill:var(--bt-main);--bt-glass-bg:var(--bt-card);--bt-fx-blur-2:none;--bt-fx-blur-3:none;--bt-fx-blur-4:none;--bt-fx-blur-5:none;--bt-fx-blur-6:none}
 body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) :is(.bt-pill,.bt-island,.bt-drop,.bt-avedit,.bt-scrim,.bt-react-strip,.bt-menu,.bt-palette,.bt-import-menu,.bt-cbar,.bt-pmenu-pop,.bt-update-pop,.bt-bcard-x,.bt-us-tip,.bt-reading){-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
-/* Windows: one backdrop-filter on the page turns all of its ClearType text to grayscale, which reads as blurry. */
-body[data-bt-os=windows] :is([data-bt-composer],.bt-to-bottom){-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+/* Blurring the composer backdrop can make the chat flicker during button hover. */
+body :is([data-bt-composer],.bt-to-bottom){-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
 body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-bcard-x{background:var(--bt-main)}
 body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-us-tip,body:is([data-bt-effects=reduced],[data-bt-effects=off],[data-bt-os=windows]) .bt-menu.bt-sel-menu{background:var(--bt-card)}
 body:is([data-bt-effects=reduced],[data-bt-effects=off]) :is(.bt-pill-mem-in,.bt-pill-go,.bt-pill-swap>*,.bt-typing-bg,.bt-toast[data-leaving]){filter:none!important}
@@ -1876,7 +1935,6 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-msg{position:relative}
 .bt-msg-line{position:static}
 .bt-tools{top:100%;bottom:auto;left:auto;right:4px;margin-left:0;margin-top:2px;border-radius:999px;padding:2px;background:var(--bt-card);box-shadow:inset 0 0 0 .5px var(--bt-line-2),0 4px 14px rgba(0,0,0,.14)}
-.bt-tools::after{top:-6px;bottom:auto;left:0;right:0;width:auto;height:8px}
 .bt-bubble{max-width:100%;overflow-wrap:anywhere;word-break:break-word}
 .bt-group-msg,.bt-group-name{max-width:100%}
 .bt-q{width:100%;max-width:none;padding:12px 14px;border-radius:16px}
@@ -1886,6 +1944,9 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-q-opt-label,.bt-q .dv-q-label{white-space:normal;overflow-wrap:anywhere}
 .bt-dialog-log{padding-left:12px;padding-right:12px}
 .bt-exchange .bt-dialog-log{padding-left:12px;padding-right:12px}
+}
+@media (hover:hover) and (max-width:640px){
+  .bt-tools::after{content:""}
 }
 .bt-to-bottom{position:absolute;left:50%;bottom:calc(var(--bt-composer-h,64px) + 8px);transform:translateX(-50%);z-index:10;width:36px;height:36px;padding:0;border:0;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;background:var(--bt-glass-bg);-webkit-backdrop-filter:blur(16px) saturate(180%);backdrop-filter:blur(16px) saturate(180%);color:var(--bt-ink);box-shadow:inset 0 0 0 .5px var(--bt-glass-rim),var(--bt-glass-shadow);cursor:pointer;animation:bt-tobottom-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-veil-in .16s ease-out;transition:background-color .12s ease,${spring(SPRING_TAP, 'scale')}}
 .bt-to-bottom:hover{background:color-mix(in srgb,var(--bt-ink) 4%,var(--bt-main))}
@@ -1962,7 +2023,6 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-btw-answer p{margin:0}
 .bt-btw-fail{margin:0 0 6px;color:var(--bt-danger);font-size:13px;line-height:18px}
 @media (prefers-reduced-motion:reduce){.bt-btw-chevron{transition:none}}
-body:is([data-bt-effects=reduced],[data-bt-effects=off]) :is([data-bt-composer],.bt-to-bottom){-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
 body[data-bt-effects=off] :is([data-bt-composer],.bt-to-bottom,.bt-news,.bt-typing-bg-wrap,.bt-typing-bg,.bt-typing-bg-ico,.bt-typing-task){transition:none!important}
 body[data-bt-effects=off] :is(.bt-typing-bg,.bt-typing-bg-ico,.bt-typing-bg:hover:not(:disabled) .bt-typing-bg-ico){transform:none!important}
 body[data-bt-effects=off] .bt-typing-bg:active:not(:disabled){scale:none!important}

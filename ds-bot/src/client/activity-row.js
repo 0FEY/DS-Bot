@@ -195,8 +195,6 @@ export function ActivityIndicator({ sessionId, away = false, useRoster, useSessi
       : room !== undefined ? work.rooms?.[room.id]?.find(item => item.self === true) : undefined
     return entry?.switching === true && entry.folder === true && entry.roomId === undefined ? entry.since : 0
   }) ?? 0
-  // Local-agent status updates (e.g. downgraded meta-tools or CLI steps that stay out of
-  // the transcript) still surface here as quiet live phrases while the turn is running.
   const localWorkKey = useWork?.((work) => {
     if (!running || bot === undefined) return ''
     const entry = work.bots?.[bot.id]

@@ -19,6 +19,15 @@ import { cleanSemver } from '../shared/semver.js'
 // Object.prototype.
 export const own = (table, key) => (table != null && Object.hasOwn(table, key) ? table[key] : undefined)
 
+export function groupBlockSession(rooms, botId, blocked) {
+  if (typeof blocked.roomId !== 'string' || blocked.roomId === '') return undefined
+  const room = own(rooms, blocked.roomId)
+  if (!Array.isArray(room?.members) || !room.members.includes(botId)) return undefined
+  const current = own(room.sessions, botId)
+  if (typeof current !== 'string' || current === '') return undefined
+  return blocked.sessionId === undefined || blocked.sessionId === current ? current : undefined
+}
+
 // Safe, collision-free filename for an externalized segment handover note under
 // `<home>/segment-notes/`. Pure lowercase ASCII ids (not Windows reserved device names)
 // stay readable; anything else (uppercase on case-insensitive macOS/Windows, separators,
@@ -683,6 +692,18 @@ export function install(rt) {
       }
       if (sessionIdOf(room.id) === undefined) room.id = id
       if (!Array.isArray(room.members)) room.members = []
+    }
+    for (const bot of Object.values(state.bots)) {
+      const blocked = bot.blocked
+      if (blocked?.roomId === undefined) continue
+      const current = groupBlockSession(state.rooms, bot.id, blocked)
+      if (current === undefined) {
+        delete bot.blocked
+        migrated = true
+      } else if (blocked.sessionId === undefined) {
+        bot.blocked = { ...blocked, sessionId: current }
+        migrated = true
+      }
     }
     // Null maps and null entries are repaired above. Migrating before that
     // threw on archives that previously still loaded.
@@ -1656,6 +1677,8 @@ export function install(rt) {
     if (sessionId === undefined) return
     rt.cancelGroupSecretRequests?.(room.id, botId, [sessionId, ...(room.segments?.[botId] ?? []).map(part => part.sessionId)])
     delete room.sessions[botId]
+    const bot = botOf(botId)
+    if (bot?.blocked?.roomId === room.id && bot.blocked.sessionId === sessionId) delete bot.blocked
     groupOwners.delete(sessionId)
     rt.cancelApprovals?.(sessionId)
     void ctx.workspaceRegistry.archiveSession(sessionId, { stopActivity: true }).catch(() => {})

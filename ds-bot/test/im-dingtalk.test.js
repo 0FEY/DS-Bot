@@ -2,7 +2,10 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { test } from 'node:test'
 import dingtalk from '../src/host/im/platforms/dingtalk.js'
-import { fakeWsServer } from './fake-ws.js'
+import { fakeWsServer, rawWsServer } from './fake-ws.js'
+import { clearProxyEnv } from './proxy-fixture.js'
+
+clearProxyEnv()
 
 // A fake DingTalk: gettoken and the gateway REST on HTTP, the stream socket
 // carries SYSTEM pings and CALLBACK frames which must be ACKed.
@@ -577,4 +580,83 @@ test('DingTalk OpenAPI HTTP 200 truncated or empty JSON rejects instead of retur
   // Valid HTTP 204 No Content still succeeds cleanly.
   mode = 'noContent204'
   assert.deepEqual(await handle.send({ key: 'u9', kind: 'direct' }, { text: 'ok 204' }), { messageId: '' })
+})
+
+// ---- real TCP blackhole tests ----------------------------------------------
+// Every reconnect and stop() tears the stream socket down with close(); a peer
+// that blackholes close frames strands it in CLOSING forever with Node's
+// built-in WebSocket, leaking one TCP transport per reconnect. These run the
+// production socket (`ws`) against a real loopback peer: the server-side
+// `closed` flag is the proof the client actually reclaimed the transport.
+
+// The fakeDingtalk harness always points the stream at its own polite WebSocket
+// server, so the blackhole tests drive their own minimal REST: gettoken and
+// connections/open both answer, the endpoint URL is the raw peer's.
+async function rawDingtalkEnv(t, wsUrl) {
+  const http = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    if (req.url.startsWith('/gettoken')) {
+      res.end(JSON.stringify({ errcode: 0, access_token: 'dt-tok', expires_in: 7200 }))
+      return
+    }
+    if (req.url === '/v1.0/gateway/connections/open') {
+      res.end(JSON.stringify({ endpoint: wsUrl, ticket: 'tk1' }))
+      return
+    }
+    res.end(JSON.stringify({ processQueryKey: 'q2' }))
+  })
+  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
+  t.after(() => { http.closeAllConnections?.(); http.close() })
+  const api = `http://127.0.0.1:${http.address().port}`
+  return {
+    fetch: globalThis.fetch,
+    config: { api, gateway: api, oapi: api },
+    runtime: { get: () => ({}), set: () => {} },
+    log: { warn() {} },
+  }
+}
+
+test('a server-requested disconnect over a blackholed close reclaims the socket and recovers', async (t) => {
+  const raw = await rawWsServer({
+    script(conn) {
+      if (conn.index === 0) {
+        // The platform asks for a reconnect right after the upgrade, then
+        // blackholes: the client's close frame is read but never answered.
+        conn.send(JSON.stringify({
+          specVersion: '1.0', type: 'SYSTEM',
+          headers: { appType: 'STREAM', clientId: 'cli-1', messageId: 'disc1', time: '1', topic: 'disconnect' },
+          data: '',
+        }))
+      }
+      // Later connections stay silent at frame level but alive at TCP level.
+    },
+  })
+  t.after(() => raw.close())
+  const environment = await rawDingtalkEnv(t, raw.url)
+  const statuses = []
+  const handle = dingtalk.connect(FIELDS, environment, { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => handle.stop())
+
+  const first = await until(() => raw.connections[0])
+  assert.equal(await until(() => first.closeReceived, 120), true, 'the reconnect close() reached the blackholed peer')
+  assert.equal(await until(() => first.closed, 120), true, 'the blackholed TCP socket is reclaimed instead of leaked')
+  assert.equal(
+    await until(() => raw.connections.length >= 2 && statuses.filter(status => status.state === 'ready').length >= 2, 160),
+    true, 'the bot reconnects and reaches ready on a fresh socket',
+  )
+})
+
+test('stop() reclaims a blackholed stream socket instead of leaking it', async (t) => {
+  const raw = await rawWsServer({
+    script() { /* a gateway that never speaks and never answers close frames */ },
+  })
+  t.after(() => raw.close())
+  const environment = await rawDingtalkEnv(t, raw.url)
+  const statuses = []
+  const handle = dingtalk.connect(FIELDS, environment, { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  const first = await until(() => raw.connections[0])
+  assert.equal(await until(() => statuses.some(status => status.state === 'ready'), 120), true, 'the connection reaches ready on open')
+  handle.stop()
+  assert.equal(await until(() => first.closeReceived, 60), true, 'stop() sent its close frame')
+  assert.equal(await until(() => first.closed, 120), true, 'stop() reclaims the transport even though the peer never answers')
 })

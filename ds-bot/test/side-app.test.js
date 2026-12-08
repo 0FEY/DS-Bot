@@ -8,10 +8,11 @@ import { install } from '../src/host/side-app.js'
 
 // A minimal runtime: the realpath helpers behave like folders.js, ownership maps
 // hold one Bot chat `s1` working in `root`, and the listeners ctx.on collects are
-// fired by hand.
-function harness({ root } = {}) {
+// fired by hand. A caller needing a real Cordis context (the webServer lifecycle
+// tests) passes it in as `ctx`; the hand-fired listeners then stay empty.
+function harness({ root, ctx: customCtx } = {}) {
   const listeners = new Map()
-  const ctx = {
+  const ctx = customCtx ?? {
     on: (name, listener) => { listeners.set(name, [...(listeners.get(name) ?? []), listener]) },
     effect: () => {},
     get: () => undefined,
@@ -705,3 +706,154 @@ test('consecutive opens in the same session are surfaced FIFO instead of droppin
   assert.deepEqual(rt.sideAppOpensView(), {})
 })
 
+
+// ---- webServer lifecycle: the Canvas route follows the service, not install time ----
+//
+// These run install() inside a real Cordis plugin fiber. The WebServer service in
+// the harness is a plain object provided through `ctx.provide`, exactly the shape
+// the webserver package publishes (register returns a disposer; duplicate paths
+// throw). What they prove is the fiber contract install() relies on: the route is
+// live exactly while a webServer instance is active, never twice, never leaked.
+
+async function until(condition, message) {
+  for (let tick = 0; tick < 400; tick += 1) {
+    if (await condition()) return
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.fail(`timed out waiting: ${message}`)
+}
+
+function fakeWebServer() {
+  const routes = new Map()
+  return {
+    routes,
+    register(route) {
+      if (routes.has(route.path)) throw new Error(`duplicate ${route.kind} route "${route.path}"`)
+      routes.set(route.path, route)
+      return () => { routes.delete(route.path) }
+    },
+    getOrigin: () => 'http://unit.test',
+  }
+}
+
+async function cordisHost(t) {
+  const { Context } = await import('@deepseek-ai/cordis')
+  const root = new Context()
+  t.after(() => root.fiber.dispose())
+  return root
+}
+
+// Starts install(rt) inside a fiber of its own, the way dsh loads the ds-bot
+// plugin: disposing that fiber (an in-place reload) must retire everything
+// install() ever registered.
+async function installInPlugin(t, root) {
+  let fiberCtx
+  const fiber = root.plugin({
+    name: 'ds-bot-under-test',
+    apply(c) {
+      fiberCtx = c
+      harness({ root: fixture(t), ctx: c })
+    },
+  })
+  await fiber
+  return { fiber, ctx: fiberCtx }
+}
+
+test('a webServer provided before install mounts the canvas route', async (t) => {
+  const root = await cordisHost(t)
+  const web = fakeWebServer()
+  root.provide('webServer', web)
+  await installInPlugin(t, root)
+  await until(() => web.routes.has('/api/bot-canvas'), 'canvas route on the already-provided webServer')
+  const route = web.routes.get('/api/bot-canvas')
+  assert.equal(route.kind, 'prefix')
+  assert.equal(typeof route.handler, 'function')
+  assert.equal(web.routes.size, 1, 'exactly one registration, never doubled')
+})
+
+test('a webServer provided after install mounts the canvas route dynamically', async (t) => {
+  const root = await cordisHost(t)
+  await installInPlugin(t, root)
+  // Registration must not happen while no webServer exists; nothing may throw.
+  const web = fakeWebServer()
+  assert.equal(web.routes.size, 0)
+  root.provide('webServer', web)
+  await until(() => web.routes.has('/api/bot-canvas'), 'canvas route registered after the late webServer arrived')
+  assert.equal(web.routes.size, 1)
+})
+
+test('replacing the webServer unregisters the old route and re-registers on the new instance', async (t) => {
+  const root = await cordisHost(t)
+  await installInPlugin(t, root)
+  // The webServer lives on a fiber of its own, as the WebServer service does in
+  // the harness: disposing that fiber reproduces an in-place service reload.
+  const first = fakeWebServer()
+  let providerFiber = root.plugin({ name: 'webserver-provider', apply(c) { c.provide('webServer', first) } })
+  await providerFiber
+  await until(() => first.routes.has('/api/bot-canvas'), 'canvas route on the first webServer')
+  await providerFiber.dispose()
+  await until(() => !first.routes.has('/api/bot-canvas'), 'the retired webServer no longer carries the route')
+  assert.equal(first.routes.size, 0, 'the old instance is left with no leaked handler')
+  const second = fakeWebServer()
+  providerFiber = root.plugin({ name: 'webserver-provider', apply(c) { c.provide('webServer', second) } })
+  await providerFiber
+  await until(() => second.routes.has('/api/bot-canvas'), 'canvas route re-registered on the replacement webServer')
+  assert.equal(second.routes.size, 1, 'the replacement carries exactly one route — the duplicate-registration throw would have failed the fiber')
+  assert.equal(first.routes.size, 0, 'the old instance stays clean after the handover')
+})
+
+test('disposing the ds-bot plugin fiber unregisters the canvas route', async (t) => {
+  const root = await cordisHost(t)
+  const web = fakeWebServer()
+  root.provide('webServer', web)
+  const { fiber } = await installInPlugin(t, root)
+  await until(() => web.routes.has('/api/bot-canvas'), 'canvas route before teardown')
+  await fiber.dispose()
+  await until(() => !web.routes.has('/api/bot-canvas'), 'the route is gone once ds-bot is gone')
+  assert.equal(web.routes.size, 0)
+})
+
+test('the lightweight mock fallback registers exactly once through ctx.get and ctx.effect', async (t) => {
+  const web = fakeWebServer()
+  const effects = []
+  const ctx = {
+    on: () => {},
+    // Real Cordis effects execute immediately and hand back the collected
+    // disposer; this mock keeps the same shape so the fallback path is honest.
+    effect: (execute, label) => { effects.push({ dispose: execute(), label }) },
+    get: name => (name === 'webServer' ? web : undefined),
+  }
+  harness({ root: fixture(t), ctx })
+  assert.equal(web.routes.size, 1, 'a mock without ctx.inject still mounts the route at install time')
+  const route = effects.find(effect => effect.label === 'ds-bot: canvas route')
+  assert.equal(typeof route?.dispose, 'function', 'the registration effect hands back the webServer disposer')
+  route.dispose()
+  assert.equal(web.routes.size, 0, 'the fallback disposer unregisters the route')
+})
+
+test('ctx.inject wins over the fallback when both inject and get exist, so nothing registers twice', async (t) => {
+  const web = fakeWebServer()
+  let injected
+  let attachFn
+  const ctx = {
+    on: () => {},
+    effect: (execute) => { execute() },
+    inject(deps, fn) { injected = deps; attachFn = fn },
+    get: name => (name === 'webServer' ? web : undefined),
+  }
+  harness({ root: fixture(t), ctx })
+  assert.deepEqual(injected, ['webServer'])
+  assert.equal(web.routes.size, 0, 'the fallback must not also register — a second prefix route would throw')
+  attachFn({ webServer: web, effect: execute => execute() })
+  assert.equal(web.routes.size, 1, 'exactly one registration after the injection resolves')
+})
+
+test('a webServer without register is skipped instead of throwing', async (t) => {
+  const ctx = {
+    on: () => {},
+    effect: (execute) => { execute() },
+    get: name => (name === 'webServer' ? {} : undefined),
+  }
+  harness({ root: fixture(t), ctx })
+  assert.equal(true, true, 'install completes with the route simply absent')
+})

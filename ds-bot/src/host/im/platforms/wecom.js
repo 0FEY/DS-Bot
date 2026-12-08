@@ -12,10 +12,12 @@ import { createDecipheriv } from 'node:crypto'
 import { chunkMarkdown } from '../format.js'
 import { createChatQueue, discardBody, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes } from './media.js'
 import { retryDelay } from './retry.js'
-
-// Loaded on first WeCom check or connect so plugin startup skips `ws` when unused.
-let wsModule
-const loadWs = () => (wsModule ??= import('ws').then(mod => mod.default))
+// `ws` is unconditional here even in tests: the gateway matches Connection /
+// Upgrade case-sensitively and Node's built-in WebSocket lowercases them, so
+// there is no injected-socket path to preserve. `ws` also carries terminate(),
+// without which a blackholed gateway's close frame never finishes and every
+// reconnect would leave one more TCP socket open forever.
+import { loadWs, terminateSocket } from './socket.js'
 
 const WSS = 'wss://openws.work.weixin.qq.com'
 const TEXT_LIMIT = 4000
@@ -122,6 +124,16 @@ export default {
     const retiredReqIds = new Set()
     let passiveDisabled = false
     const serializePassive = createChatQueue()
+    // Two callbacks of one chat run in arrival order: a slow encrypted download
+    // on the first must not let the second overtake it into onMessage — that
+    // would invert the conversation and clobber the passive reply req_id with
+    // one from a message the chat has not even read yet. Unrelated chats still
+    // run freely. `serializePassive` keys on req_ids instead, so they cannot share.
+    const inboundOrder = createChatQueue()
+    // The key every inbound branch hands to the core: the user id of a direct
+    // chat, the chat id of a group, falling back to where the template card sits.
+    // The socket listener reads it before queueing so only one chat serializes.
+    const chatKeyOf = (body, card = {}) => String(body.chattype === 'single' ? body.from?.userid ?? '' : body.chatid ?? card.chatid ?? '')
     const retireReqId = (reqId) => {
       if (typeof reqId !== 'string' || reqId === '') return
       if (!passiveDisabled) {
@@ -145,11 +157,15 @@ export default {
       retiredReqIds.clear()
       passiveDisabled = false
     }
-    const rememberReqId = (key, reqId) => {
+    const rememberReqId = (key, reqId, receivedAt) => {
       if (passiveDisabled || typeof reqId !== 'string' || reqId.trim() === '' || retiredReqIds.has(reqId)) return
       lastReqId.delete(key)
-      const at = Date.now()
-      lastReqId.set(key, { reqId, at, expiresAt: at + PASSIVE_REPLY_TTL_MS - PASSIVE_REPLY_MARGIN_MS })
+      // The window runs from when the frame arrived, not from when the queue got
+      // around to it: time spent behind a slow download eats the reply window.
+      const at = receivedAt ?? Date.now()
+      const expiresAt = at + PASSIVE_REPLY_TTL_MS - PASSIVE_REPLY_MARGIN_MS
+      if (expiresAt <= Date.now()) return
+      lastReqId.set(key, { reqId, at, expiresAt })
       while (lastReqId.size > LAST_REQ_ID_MAX) lastReqId.delete(lastReqId.keys().next().value)
     }
     const passiveReqId = (key) => {
@@ -197,12 +213,6 @@ export default {
         for (const held of list) held.reject(error)
       }
       pending.clear()
-    }
-    const terminateSocket = (target, code, reason) => {
-      try {
-        if (typeof target?.terminate === 'function') target.terminate()
-        else target?.close?.(code, reason)
-      } catch { /* already gone */ }
     }
     const stoppedError = () => Object.assign(new Error('stopped'), { stopped: true })
 
@@ -261,9 +271,19 @@ export default {
       })
     }
 
-    const onCallback = async (headers, body) => {
-      const key = String(body.chattype === 'single' ? body.from?.userid ?? '' : body.chatid ?? '')
-      rememberReqId(key, headers?.req_id === undefined || headers.req_id === null ? undefined : String(headers.req_id))
+    const onCallback = async (headers, body, session = {}) => {
+      if (stopped) return
+      const key = chatKeyOf(body)
+      // Inside the serialized item, so the id replaces the previous chat's one
+      // only once the message it came with is the one being handled. Only a
+      // frame of the live socket session counts: a callback that waited out a
+      // reconnect behind a slow download would otherwise resurrect the dead
+      // socket's req_id on the new one, and aibot_respond_msg would go nowhere.
+      // The message itself is still delivered — replies to it take the active
+      // aibot_send_msg instead.
+      if (session.isCurrentSession?.() !== false) {
+        rememberReqId(key, headers?.req_id === undefined || headers.req_id === null ? undefined : String(headers.req_id), session.receivedAt)
+      }
       const direct = body.chattype === 'single'
       // Groups only count when the bot was @-ed: the text keeps the mention.
       // A voice message carries its own transcription, which is all of the text
@@ -307,6 +327,7 @@ export default {
       const words = mixedText.length === 0 ? text : [text, ...mixedText].filter(part => part !== '').join('\n')
       // Reply frames go out with the callback's req_id; a failed reply is
       // logged but the message itself still lands in the core.
+      if (stopped) return
       await handlers.onMessage({
         chat: { key, kind: direct ? 'direct' : 'group', title: '' },
         sender: { id: String(body.from?.userid ?? ''), name: String(body.from?.name ?? body.from?.userid ?? '') },
@@ -317,9 +338,10 @@ export default {
     }
 
     const onEvent = async (headers, body) => {
+      if (stopped) return
       if (body.event?.event_type !== 'template_card_event' && body.event_type !== 'template_card_event') return
       const card = body.event?.template_card_event ?? body.template_card_event ?? {}
-      const key = String(body.chattype === 'single' ? body.from?.userid ?? '' : body.chatid ?? card.chatid ?? '')
+      const key = chatKeyOf(body, card)
       await handlers.onAction({
         chat: { key, kind: body.chattype === 'single' ? 'direct' : 'group', title: '' },
         sender: { id: String(body.from?.userid ?? card.userid ?? ''), name: '' },
@@ -418,9 +440,27 @@ export default {
           return
         }
         if (packet.cmd === 'aibot_msg_callback') {
-          void onCallback(packet.headers, packet.body ?? {}).catch(error => env.log?.warn?.('ds-bot im: wecom message failed: %s', error?.message ?? error))
+          const body = packet.body ?? {}
+          // The session and the arrival time are pinned now: the queue can run
+          // this callback long after a reconnect replaced the socket, and only
+          // the pinned checks can tell whether its req_id is still usable and
+          // how much of the passive reply window is already gone.
+          const session = {
+            isCurrentSession: () => !stopped && generation === gen && socket === next,
+            receivedAt: Date.now(),
+          }
+          const key = chatKeyOf(body)
+          // A frame with no chat at all orders nothing, so keyless events do
+          // not wait on each other in a shared empty-key queue.
+          const task = () => onCallback(packet.headers, body, session)
+          void (key === '' ? task() : inboundOrder(key, task))
+            .catch(error => env.log?.warn?.('ds-bot im: wecom message failed: %s', error?.message ?? error))
         } else if (packet.cmd === 'aibot_event_callback') {
-          void onEvent(packet.headers, packet.body ?? {}).catch(error => env.log?.warn?.('ds-bot im: wecom event failed: %s', error?.message ?? error))
+          const body = packet.body ?? {}
+          const key = chatKeyOf(body, body.event?.template_card_event ?? body.template_card_event ?? {})
+          const task = () => onEvent(packet.headers, body)
+          void (key === '' ? task() : inboundOrder(key, task))
+            .catch(error => env.log?.warn?.('ds-bot im: wecom event failed: %s', error?.message ?? error))
         }
       })
       next.on('close', () => {

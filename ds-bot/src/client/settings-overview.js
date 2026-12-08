@@ -87,7 +87,7 @@ function Attention({ roster, actions, run, view, setView, loaded, needsModel, ke
       provider.key.writable && !readOnly
         ? h(KeyEditor, { provider, apply, actions, compact: true })
         : h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => navigate('models') }, t('Open')))),
-    // The fix card lives in the Bot's own chat, which opens behind Settings unless Settings closes first.
+    // Close Settings before opening the conversation that reported the failure.
     stuck.map(bot => h('div', { key: `blocked:${bot.id}`, className: 'bt-ov-alert' },
       h(BotAvatar, { bot, size: 32, main: (roster.mainBotIds ?? []).includes(bot.id), live: false }),
       h('span', { className: 'bt-ov-alert-copy' },
@@ -95,7 +95,7 @@ function Attention({ roster, actions, run, view, setView, loaded, needsModel, ke
         h('span', { className: 'bt-ov-alert-meta' }, bot.blocked.status !== undefined
           ? t('The model failed ({code} {status})', { code: bot.blocked.code, status: bot.blocked.status })
           : t('The model failed ({code})', { code: bot.blocked.code }))),
-      canOpen ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => { actions.closeSettings?.(); actions.openSession(bot.id) } }, t('Open chat')) : null)),
+      canOpen ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => { actions.closeSettings?.(); actions.openSession(bot.blocked.roomId ?? bot.id) } }, t('Open chat')) : null)),
     missing.length === 0 && needsModel ? h('div', { className: 'bt-ov-alert' },
       h('span', { className: 'bt-ov-alert-icon', 'aria-hidden': true }, h(KeyIcon)),
       h('span', { className: 'bt-ov-alert-copy' }, h('span', { className: 'bt-ov-alert-title' }, t('Add a model provider'))),

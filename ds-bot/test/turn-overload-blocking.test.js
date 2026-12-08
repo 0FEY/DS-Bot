@@ -109,7 +109,7 @@ test('a Bot turn ending with LOCAL_AGENT_BUSY or overload LOCAL_AGENT_ERROR does
     chatOwners: new Map([['b1', 'b1']]),
     groupOwners: new Map([['g1', { roomId: 'r1', botId: 'b1' }]]),
     isBotSession: id => id === 'b1' || id === 'g1',
-    roomOf: () => undefined,
+    roomOf: id => id === 'r1' ? { id, members: ['b1'], sessions: { b1: 'g1' } } : undefined,
     selfOf: () => 'b1',
     botOf: id => (id === 'b1' ? bot : undefined),
     noteFailure: () => {},
