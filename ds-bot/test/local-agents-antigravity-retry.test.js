@@ -77,6 +77,42 @@ function makeFakeClock() {
   return clock
 }
 
+// Node's own rmSync retries are nearly useless on Windows: the C++ retry loop
+// computes its sleep as `Sleep(i * retryDelay / 1000)` — integer math in whole
+// seconds, so every retry under ~20 attempts x 50ms sleeps ZERO milliseconds.
+// Meanwhile adapter.dispose() only ASKS the CLI child to die (taskkill on
+// Windows): the process still holds the temp directory briefly after dispose
+// resolves, and a recursive delete hits EPERM. A real asynchronous backoff
+// loop is the only retry that actually waits the process out.
+const RM_RETRY_MS = 5_000
+async function rmrf(path) {
+  const deadline = Date.now() + RM_RETRY_MS
+  for (;;) {
+    try {
+      rmSync(path, { recursive: true, force: true })
+      return
+    } catch (error) {
+      if (!['EPERM', 'EBUSY', 'ENOTEMPTY', 'EACCES'].includes(error?.code) || Date.now() >= deadline) throw error
+      await delay(50)
+    }
+  }
+}
+
+async function teardown(dispose, dir) {
+  let firstError
+  try {
+    await dispose()
+  } catch (error) {
+    firstError = error
+  }
+  try {
+    await rmrf(dir)
+  } catch (error) {
+    firstError ??= error
+  }
+  if (firstError !== undefined) throw firstError
+}
+
 // Delivering one injected CLI line to live.push() is a chain of promise
 // continuations in the session pump; flushing the microtask queue a few times
 // is a deterministic hand-off.
@@ -125,10 +161,7 @@ function wireAdapter(t, { turnIdleGraceMs } = {}) {
     acpArgs: ['--record', join(dir, 'requests.jsonl')],
     cwdFor: async () => dir,
   })
-  t.after(async () => {
-    await adapter.dispose()
-    rmSync(dir, { recursive: true, force: true })
-  })
+  t.after(() => teardown(() => adapter.dispose(), dir))
   return { clock, dir, adapter }
 }
 
@@ -186,7 +219,7 @@ test('non-antigravity engines get no retry grace: a quiet stream fails at the id
     assert.equal(outcome.error?.code, 'LOCAL_AGENT_EXIT', `${provider} stalls at the exact idle deadline`)
     assert.match(outcome.error?.message ?? '', /stalled/)
     await adapter.dispose()
-    rmSync(dir, { recursive: true, force: true })
+    await rmrf(dir)
   }
 })
 
@@ -238,10 +271,7 @@ test('an injected idleCloseMs drops the spec grace unless turnIdleGraceMs is inj
       acpArgs: ['--record', join(dir, 'requests.jsonl')],
       cwdFor: async () => dir,
     })
-    t.after(async () => {
-      await adapter.dispose()
-      rmSync(dir, { recursive: true, force: true })
-    })
+    t.after(() => teardown(() => adapter.dispose(), dir))
     const { pending } = await startHangingTurn(adapter, { dir })
     const live = adapter.live.get('s1')
     const deadline = 400 + (turnIdleGraceMs ?? 0)
@@ -253,7 +283,7 @@ test('an injected idleCloseMs drops the spec grace unless turnIdleGraceMs is inj
     assert.match(outcome.error?.message ?? '', /stalled/)
     assert.equal(clock.now(), deadline, `the watchdog closed at its deadline (turnIdleGraceMs: ${turnIdleGraceMs})`)
     await adapter.dispose()
-    rmSync(dir, { recursive: true, force: true })
+    await rmrf(dir)
   }
 })
 
@@ -270,10 +300,7 @@ test('invalid injected turnIdleGraceMs values fall back instead of corrupting th
       acpArgs: ['--record', join(dir, 'requests.jsonl')],
       cwdFor: async () => dir,
     })
-    t.after(async () => {
-      await adapter.dispose()
-      rmSync(dir, { recursive: true, force: true })
-    })
+    t.after(() => teardown(() => adapter.dispose(), dir))
     const { pending } = await startHangingTurn(adapter, { dir })
     const live = adapter.live.get('s1')
     // An invalid value validates out, so no grace applies over the injected
@@ -286,7 +313,7 @@ test('invalid injected turnIdleGraceMs values fall back instead of corrupting th
     assert.match(outcome.error?.message ?? '', /stalled/)
     assert.equal(clock.now(), 400, `the watchdog closed at the plain deadline (turnIdleGraceMs: ${String(turnIdleGraceMs)})`)
     await adapter.dispose()
-    rmSync(dir, { recursive: true, force: true })
+    await rmrf(dir)
   }
 })
 
