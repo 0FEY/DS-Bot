@@ -429,10 +429,10 @@ test('secrets.js avoids rt.save in noteUsed via shellEnv.resolve, skips reload o
   const changedBeforePoll = secretsChangedCalls
   rt.onStoreSync()
   rt.onStoreSync()
-  await new Promise(resolve => setTimeout(resolve, 25))
+  await Promise.resolve()
   assert.equal(secretsChangedCalls, changedBeforePoll, 'unchanged read-only onStoreSync must not reload or emit secretsChanged')
 
-  // Externally changing secrets.json DOES trigger reload and secretsChanged on next onStoreSync.
+  // Externally replacing secrets.json DOES trigger reload and secretsChanged on next onStoreSync.
   const updatedPayload = {
     version: 1,
     secrets: [
@@ -440,14 +440,202 @@ test('secrets.js avoids rt.save in noteUsed via shellEnv.resolve, skips reload o
       { name: 'EXTRA_KEY', value: 'extra-value-99999', purpose: 'ext', scope: 'all', createdAt: 2, updatedAt: 2 },
     ],
   }
-  writeFileSync(join(home, 'secrets.json'), JSON.stringify(updatedPayload))
+  const extTemp = join(home, 'secrets.json.ext.tmp')
+  writeFileSync(extTemp, JSON.stringify(updatedPayload))
+  fs.renameSync(extTemp, join(home, 'secrets.json'))
   rt.onStoreSync()
-  const reloadDeadline = Date.now() + 2000
-  while (secretsChangedCalls === changedBeforePoll && Date.now() < reloadDeadline) {
-    await new Promise(resolve => setTimeout(resolve, 10))
-  }
+  await Promise.resolve()
   assert.equal(secretsChangedCalls, changedBeforePoll + 1, 'modified secrets.json must trigger reload on read-only onStoreSync')
   assert.ok(rt.secretsView().some(item => item.name === 'EXTRA_KEY'))
+})
+
+test('secrets.js deterministic barriers: own in-flight rename skips false reload without swallowing external revocations', async (t) => {
+  const home = tempDir(t, 'ds-bot-secrets-barriers-')
+  let registeredShellEnv = null
+  const shellEnv = {
+    register(spec) {
+      registeredShellEnv = spec
+      return () => { if (registeredShellEnv === spec) registeredShellEnv = null }
+    },
+  }
+  const ctx = fakeContext({ services: { shellEnv } })
+  let secretsChangedCalls = 0
+  let readOnlyReason
+  const rt = {
+    ctx,
+    home,
+    state: { bots: { a: { id: 'a', name: 'Chief', sessionId: 'a' } }, rooms: {} },
+    teamTools: [],
+    readOnly: () => readOnlyReason,
+    hasLoaded: () => true,
+    botOf: id => rt.state.bots[id],
+    selfOf: id => id,
+    isBotSession: id => id === 'a',
+    secretsChanged: () => { secretsChangedCalls += 1 },
+    save: async () => {},
+    load: async () => {},
+    warn() {},
+  }
+  installSecrets(rt)
+  t.after(() => ctx.dispose())
+
+  const secretsPath = join(home, 'secrets.json')
+  const atomicReplace = (payload) => {
+    const tmp = `${secretsPath}.ext.${Date.now()}.${Math.random()}.tmp`
+    writeFileSync(tmp, JSON.stringify(payload, null, 2))
+    fs.renameSync(tmp, secretsPath)
+  }
+
+  // Case 1: Own rename has already published on disk, but the write continuation has not resumed yet.
+  // A read-only onStoreSync in this exact window must NOT mistake our own file for an external edit.
+  const origRename = fsp.rename
+  let holdNextRename = false
+  let renamePublishedResolve
+  let releaseRenameResolve
+  const patchRename = () => {
+    fsp.rename = async (src, dst) => {
+      const res = await origRename(src, dst)
+      if (holdNextRename && dst === secretsPath) {
+        holdNextRename = false
+        renamePublishedResolve?.()
+        await new Promise((resolve) => { releaseRenameResolve = resolve })
+      }
+      return res
+    }
+    syncBuiltinESMExports()
+  }
+  t.after(() => {
+    fsp.rename = origRename
+    syncBuiltinESMExports()
+  })
+  patchRename()
+
+  await rt.secretEndpoint('secret-set', { name: 'TOKEN_A', value: 'secret-value-aaaa' })
+  holdNextRename = true
+  const published1 = new Promise((resolve) => { renamePublishedResolve = resolve })
+  const write1 = rt.secretEndpoint('secret-set', { name: 'TOKEN_B', value: 'secret-value-bbbb' })
+  await published1
+  readOnlyReason = 'Another host'
+  const changedDuringOwnRename = secretsChangedCalls
+  rt.onStoreSync()
+  rt.onStoreSync()
+  await Promise.resolve()
+  assert.equal(secretsChangedCalls, changedDuringOwnRename, 'own published rename before continuation must not trigger false reload')
+  releaseRenameResolve()
+  await write1
+  const changedAfterOwnWrite = secretsChangedCalls
+  assert.equal(changedAfterOwnWrite, changedDuringOwnRename + 1, 'secret-set emits one notification upon completion')
+  rt.onStoreSync()
+  await Promise.resolve()
+  assert.equal(secretsChangedCalls, changedAfterOwnWrite, 'settled own rename must remain unchanged on read-only sync')
+
+  // Case 2: Own rename publishes, then another host atomically replaces secrets.json (revoking TOKEN_A)
+  // BEFORE our write continuation resumes. The continuation must NOT stamp the external file as seen.
+  readOnlyReason = undefined
+  holdNextRename = true
+  const published2 = new Promise((resolve) => { renamePublishedResolve = resolve })
+  const write2 = rt.secretEndpoint('secret-set', { name: 'TOKEN_C', value: 'secret-value-cccc' })
+  await published2
+  atomicReplace({
+    version: 1,
+    secrets: [
+      { name: 'TOKEN_EXT', value: 'external-value-9999', purpose: 'ext', scope: 'all', createdAt: 3, updatedAt: 3 },
+    ],
+  })
+  releaseRenameResolve()
+  await write2
+  // Even without another read-only poll, resolving env after regaining/keeping write ownership must see the revocation.
+  const envAfterExternalOverwrite = registeredShellEnv.resolve({
+    agent: { id: 'a' },
+    arguments: { command: 'echo $DSH_SECRET_TOKEN_A $DSH_SECRET_TOKEN_EXT' },
+  })
+  assert.equal(envAfterExternalOverwrite.DSH_SECRET_TOKEN_A, undefined, 'revoked TOKEN_A must not be injected after external overwrite during continuation')
+  assert.equal(rt.secretsView().some(item => item.name === 'TOKEN_A'), false)
+  assert.equal(rt.secretsView().some(item => item.name === 'TOKEN_EXT'), true)
+  // After microtask re-declaration, the newly registered shellEnv resolves TOKEN_EXT too.
+  await Promise.resolve()
+  const envAfterRedeclare = registeredShellEnv.resolve({
+    agent: { id: 'a' },
+    arguments: { command: 'echo $DSH_SECRET_TOKEN_A $DSH_SECRET_TOKEN_EXT' },
+  })
+  assert.equal(envAfterRedeclare.DSH_SECRET_TOKEN_A, undefined)
+  assert.equal(envAfterRedeclare.DSH_SECRET_TOKEN_EXT, 'external-value-9999')
+
+  // Case 3: In-flight lease-aware write fails after lease loss while another host revokes a secret,
+  // then this host regains write ownership before the next read. The cached revoked key must NOT be injected.
+  const home2 = tempDir(t, 'ds-bot-secrets-lease-loss-')
+  let shellEnv2 = null
+  const ctx2 = fakeContext({
+    services: {
+      shellEnv: {
+        register(spec) {
+          shellEnv2 = spec
+          return () => { if (shellEnv2 === spec) shellEnv2 = null }
+        },
+      },
+    },
+  })
+  let readOnly2
+  let failOnAssertCall = 0
+  let assertCount = 0
+  const secretsPath2 = join(home2, 'secrets.json')
+  const rt2 = {
+    ctx: ctx2,
+    home: home2,
+    state: { bots: { a: { id: 'a', name: 'Chief', sessionId: 'a' } }, rooms: {} },
+    teamTools: [],
+    readOnly: () => readOnly2,
+    hasLoaded: () => true,
+    teamWriteLease: () => ({ epoch: 1 }),
+    assertTeamWriteLease: () => {
+      assertCount += 1
+      if (failOnAssertCall > 0 && assertCount === failOnAssertCall) {
+        readOnly2 = 'Another host'
+        const tmp = `${secretsPath2}.rev.${Date.now()}.tmp`
+        writeFileSync(tmp, JSON.stringify({
+          version: 1,
+          secrets: [
+            { name: 'KEPT_KEY', value: 'kept-value-8888', purpose: 'kept', scope: 'all', createdAt: 4, updatedAt: 4 },
+          ],
+        }, null, 2))
+        fs.renameSync(tmp, secretsPath2)
+        // Intentionally do NOT call rt2.onStoreSync() here so the failed write alone
+        // must force reconciliation when write ownership is later reacquired.
+        throw Object.assign(new Error('lease lost'), { code: 'ELOCKLOST' })
+      }
+    },
+    botOf: id => rt2.state.bots[id],
+    selfOf: id => id,
+    isBotSession: id => id === 'a',
+    secretsChanged() {},
+    save: async () => {},
+    load: async () => {},
+    warn() {},
+  }
+  installSecrets(rt2)
+  t.after(() => ctx2.dispose())
+
+  await rt2.secretEndpoint('secret-set', { name: 'REVOKED_KEY', value: 'secret-value-1111' })
+  assert.equal(
+    shellEnv2.resolve({ agent: { id: 'a' }, arguments: { command: 'echo $DSH_SECRET_REVOKED_KEY' } }).DSH_SECRET_REVOKED_KEY,
+    'secret-value-1111',
+  )
+  // Trigger a second write that loses its lease mid-flight while another process revokes REVOKED_KEY.
+  assertCount = 0
+  failOnAssertCall = 3
+  await assert.rejects(
+    rt2.secretEndpoint('secret-set', { name: 'OTHER_KEY', value: 'secret-value-2222' }),
+    /lease lost/,
+  )
+  // Host regains write ownership before reading env.
+  readOnly2 = undefined
+  const envAfterReacquire = shellEnv2.resolve({
+    agent: { id: 'a' },
+    arguments: { command: 'echo $DSH_SECRET_REVOKED_KEY' },
+  })
+  assert.equal(envAfterReacquire.DSH_SECRET_REVOKED_KEY, undefined, 'revoked key must not leak after failed in-flight write and lock reacquisition')
+  assert.equal(rt2.secretsView().some(item => item.name === 'REVOKED_KEY'), false)
+  assert.equal(rt2.secretsView().some(item => item.name === 'KEPT_KEY'), true)
 })
 
 test('channel.js forwards AbortSignal to computerEndpoint and bounds staged images with cleanup on dispose', async (t) => {

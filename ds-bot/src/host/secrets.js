@@ -521,7 +521,6 @@ export function install(rt) {
 
   let loaded = null
   let writing = Promise.resolve()
-  let writesInFlight = 0
   let mutating = Promise.resolve()
   const mutate = (run) => {
     const job = mutating.then(run)
@@ -533,13 +532,24 @@ export function install(rt) {
   let refreshEnv = () => {}
   let refreshQueued = false
   let seenStamp = ''
-  const fileStamp = () => {
+  let inFlightCommitIdentity = ''
+  let syncPending = false
+  const statOf = (target) => {
     try {
-      const { ino, ctimeMs, mtimeMs, size } = statSync(path)
-      return `${ino}:${ctimeMs}:${mtimeMs}:${size}`
+      const { dev, ino, ctimeMs, mtimeMs, size } = statSync(target)
+      return {
+        id: `${dev}:${ino}:${mtimeMs}:${size}`,
+        stamp: `${ino}:${ctimeMs}:${mtimeMs}:${size}`,
+      }
     } catch {
-      return ''
+      return null
     }
+  }
+  const fileStamp = () => statOf(path)?.stamp ?? ''
+  const isOwnInFlightCommit = () => {
+    if (inFlightCommitIdentity === '') return false
+    const current = statOf(path)
+    return current !== null && current.id === inFlightCommitIdentity
   }
   const scheduleRefreshEnv = () => {
     if (refreshQueued) return
@@ -598,11 +608,17 @@ export function install(rt) {
   let blocked
   const shouldReload = () => {
     if (loaded === null || blocked !== undefined) return true
+    if (rt.readOnly() !== undefined) syncPending = true
     // Atomic rename publishes secrets.json before the write continuation that records
-    // seenStamp can run. While that write is in flight the in-memory map is newer than
-    // anything a reload could read, so a poll must not mistake DS Bot's own write for
-    // an external one.
-    if (writesInFlight > 0) return false
+    // seenStamp can run. Only skip when the file currently at `path` still matches our
+    // own in-flight temp file's identity; any external replacement fails this check and
+    // reloads immediately.
+    if (isOwnInFlightCommit()) return false
+    if (syncPending) {
+      if (fileStamp() !== seenStamp) return true
+      if (rt.readOnly() === undefined && rt.hasLoaded?.() !== false) syncPending = false
+      return false
+    }
     if (!loadedReadOnly && rt.readOnly() === undefined) return false
     if (loadedReadOnly && rt.readOnly() === undefined && rt.hasLoaded?.() !== false) return true
     return fileStamp() !== seenStamp
@@ -662,6 +678,7 @@ export function install(rt) {
   // map must be full before the first resolve after a start reads it.
   const readSecretsSync = ({ declare = true } = {}) => {
     loadedReadOnly = readOnlyNow()
+    syncPending = false
     let contents
     try {
       contents = readFileSync(path, 'utf8')
@@ -830,23 +847,45 @@ export function install(rt) {
     } catch (error) {
       return Promise.reject(error)
     }
-    writesInFlight += 1
+    let commitId = ''
     const job = writing.then(async () => {
       assertLease()
       await mkdir(home, { recursive: true })
       const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
+      let publishedRecorded = false
+      const recordPublished = () => {
+        if (publishedRecorded) return
+        publishedRecorded = true
+        const published = statOf(path)
+        if (commitId !== '' && published !== null && published.id === commitId) {
+          seenStamp = published.stamp
+        } else {
+          // Another process replaced secrets.json before our continuation ran (or the
+          // filesystem reassigned identity on rename). Never treat that file as ours.
+          seenStamp = ''
+          syncPending = true
+        }
+        if (commitId !== '' && inFlightCommitIdentity === commitId) inFlightCommitIdentity = ''
+      }
       try {
         await writeFileFlushed(temp, snapshot, { encoding: 'utf8', mode: 0o600 })
         await chmod(temp, 0o600)
         assertLease()
-        await replaceFile(temp, path, assertLease, { sync: useLease })
-        seenStamp = fileStamp()
+        commitId = statOf(temp)?.id ?? ''
+        inFlightCommitIdentity = commitId
+        await replaceFile(temp, path, assertLease, { sync: useLease, onReplaced: recordPublished })
+        recordPublished()
+        if (syncPending && rt.readOnly() !== undefined) void loadSecrets()
       } catch (error) {
         await unlink(temp).catch(() => {})
+        // A failed write (for instance after losing the write lease) may coincide with
+        // an external update; force reconciliation on the next read/sync/write even if
+        // this host regains write ownership before reading.
+        syncPending = true
         throw error
+      } finally {
+        if (commitId !== '' && inFlightCommitIdentity === commitId) inFlightCommitIdentity = ''
       }
-    }).finally(() => {
-      writesInFlight -= 1
     })
     writing = job.catch(error => rt.warn('ds-bot: secrets write failed (%s)', reason(error)))
     return job
@@ -857,7 +896,7 @@ export function install(rt) {
     if (usedTimer !== null) return
     usedTimer = setTimeout(() => {
       usedTimer = null
-      if (loadedReadOnly || readOnlyNow() || blocked !== undefined) return
+      if (loadedReadOnly || readOnlyNow() || blocked !== undefined || syncPending) return
       void mutate(() => persist()).catch(() => {})
     }, USED_SAVE_MS)
     usedTimer.unref?.()
@@ -2223,7 +2262,7 @@ export function install(rt) {
 
   function resolveEnv(botForSession, declaredKeys, command = '', { referencedOnly = false, caseInsensitive = false, refusal } = {}) {
     if (rt.hasLoaded?.() === false) void rt.load()
-    if (loaded === null || loadedReadOnly || rt.readOnly() !== undefined || blocked !== undefined) {
+    if (loaded === null || loadedReadOnly || rt.readOnly() !== undefined || blocked !== undefined || syncPending) {
       if (shouldReload()) {
         readSecretsSync({ declare: declaredKeys === undefined })
         loaded = Promise.resolve()
