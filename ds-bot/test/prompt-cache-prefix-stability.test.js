@@ -920,6 +920,16 @@ test('isSessionPrefixWarm keeps long-retention routes warm and turns cold only o
     answer(18.3, 100_800),
   ])
   assert.equal(at(retried, 18.3 + 20), true)
+  // A step that retried and then answered: its answer is not the second expiry.
+  const retriedInStep = sessionOf('retention-retried-in-step', [
+    answer(0, 100_000),
+    ...wake(6),
+    answer(6.1, 100_400),
+    ...wake(13.1),
+    ['assistant/attempt', 13.15],
+    answer(13.2, 100_800),
+  ])
+  assert.equal(at(retriedInStep, 13.2 + 8), true)
   const compacted = sessionOf('retention-compacted', [
     answer(0, 100_000),
     ['compaction/summary', 8],
@@ -985,6 +995,56 @@ test('isSessionPrefixWarm keeps long-retention routes warm and turns cold only o
     ['assistant/message', 15.2, { message: {}, usage: { inputTokens: 100_800 } }],
   ])
   assert.equal(at(routeless, 15.2 + 20), true)
+
+  // A fork copies its parent's events (same times): the copied expiry counts once.
+  const parentRows = [answer(0, 100_000), ...wake(7), answer(7.1, 100_400)]
+  assert.equal(at(sessionOf('retention-fork-copy', parentRows, { id: 'parent' }), 7.1 + 20), true)
+  const childRows = [...parentRows, ['session/end-seed', 7.2, { inherited: true }]]
+  assert.equal(at(sessionOf('retention-fork-copy', childRows, { id: 'child' }), 7.1 + 20), true, 'a forked copy is not a second observation')
+  const grandchildRows = [...childRows, ['session/end-seed', 7.3, { inherited: true }]]
+  assert.equal(at(sessionOf('retention-fork-copy', grandchildRows, { id: 'grandchild' }), 7.1 + 20), true)
+
+  // A failed request may have refreshed the cache: a pair across it is not evidence,
+  // so it can neither void real expiries nor add a long survival.
+  const failureRows = (provider, failure) => sessionOf(provider, [
+    answer(0, 100_000),
+    ...wake(6),
+    answer(6.1, 100_400),
+    ...wake(13.1),
+    answer(13.2, 100_800),
+    ...wake(20),
+    ...failure(20),
+    ['turn/end', 20.2, { reason: { kind: 'error' } }],
+    ...wake(40),
+    answer(40.1, 1_000, 100_700),
+  ])
+  const failedStream = failureRows('retention-failed-stream', m => [['assistant/attempt', m + 0.1], ['step/end', m + 0.1]])
+  assert.equal(at(failedStream, 40.1 + 8), false, 'an answer after a failed attempt must not count as a 20-minute survival')
+  const failedEarly = failureRows('retention-failed-early', m => [['step/end', m + 0.1]])
+  assert.equal(at(failedEarly, 40.1 + 8), false, 'an answer after a step that never answered must not count as a survival')
+
+  // In-history routes append changed system prompts at the tail, which keeps the
+  // prefix; a node-0 replacement does not.
+  const appendedSystem = sessionOf('retention-system-append', [
+    answer(0, 100_000),
+    ...wake(6),
+    ['system/message', 6, { surfaceOp: 'append' }],
+    answer(6.1, 100_400),
+    ...wake(13.1),
+    ['system/message', 13.1, { surfaceOp: 'append' }],
+    answer(13.2, 100_800),
+  ])
+  assert.equal(at(appendedSystem, 13.2 + 8), false)
+  const replacedSystem = sessionOf('retention-system-replace', [
+    answer(0, 100_000),
+    ...wake(6),
+    ['system/message', 6, { surfaceOp: { op: 'replace', startSeq: 0, endSeq: 0 } }],
+    answer(6.1, 100_400),
+    ...wake(13.1),
+    ['system/message', 13.1, { surfaceOp: { op: 'replace', startSeq: 0, endSeq: 0 } }],
+    answer(13.2, 100_800),
+  ])
+  assert.equal(at(replacedSystem, 13.2 + 8), true)
 
   // The log is read once: later answers extend the same Session's evidence.
   const growing = [answer(0, 100_000)]

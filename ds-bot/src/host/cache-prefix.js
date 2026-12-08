@@ -111,8 +111,9 @@ function recordRetention(route, sample) {
     samples = []
     retentionByRoute.set(route, samples)
   }
-  // A reloaded Session re-reads the same log: count each answer once.
-  if (samples.some(existing => existing.key === sample.key)) return
+  // One physical observation is counted once: a reloaded Session re-reads its log,
+  // and a fork copies its parent's events (same times) into another Session.
+  if (samples.some(existing => existing.at === sample.at && existing.gap === sample.gap)) return
   samples.push(sample)
   samples.sort((a, b) => a.at - b.at)
   if (samples.length > RETENTION_SAMPLES_MAX) samples.splice(0, samples.length - RETENTION_SAMPLES_MAX)
@@ -177,13 +178,23 @@ function headerBefore(session, from, floor) {
   return { header: undefined, seriesUpdates: true }
 }
 
+// Events that change the prompt prefix between two answers. A `system/message`
+// appended at the tail (in-history routes) keeps the prefix; one that replaces
+// node 0 is caught by its surfaceOp.
+function changesPrefix(event) {
+  if (event.type === 'compaction/prune' || event.type === 'compaction/summary' || event.type === 'image/offload') return true
+  if (event.type === 'request/context' || event.type === 'model/selection') return true
+  const op = event.surfaceOp?.op
+  return op === 'replace' || op === 'remove'
+}
+
 // Reads retention evidence from a Session's log once per event. For each pair of
 // consecutive same-route answers the gap runs from the earlier answer to the
 // `step/start` of the step whose request produced the later one (events written
 // while that request streams, such as inbox splices or job notices, do not count).
-// A pair is skipped when that step retried its request or the Session forked
-// between them; it can only show an expiry when nothing between them could have
-// changed the prompt prefix.
+// A retried or failed request, or a fork, breaks the chain: the request that
+// failed may have refreshed the cache, and a fork runs under its own cache key.
+// A pair can only show an expiry when nothing between them changed the prefix.
 function ingestRetention(session, { warmWindowMs, minPromptTokens }) {
   if (typeof session?.eventAt !== 'function' || !Number.isInteger(session.seq)) return
   const baseSeq = Number.isInteger(session.baseSeq) && session.baseSeq >= 0 ? session.baseSeq : 0
@@ -193,10 +204,9 @@ function ingestRetention(session, { warmWindowMs, minPromptTokens }) {
     const { header, seriesUpdates } = next > baseSeq
       ? headerBefore(session, next, Math.max(baseSeq, next - RETENTION_FIRST_SCAN_LIMIT))
       : { header: undefined, seriesUpdates: false }
-    state = { next, prev: undefined, stepStart: undefined, retried: false, changed: false, header, seriesUpdates }
+    state = { next, prev: undefined, stepStart: undefined, stepAnswered: false, changed: false, header, seriesUpdates }
     retentionScans.set(session, state)
   }
-  const sessionKey = typeof session.id === 'string' ? session.id : ''
   for (let seq = state.next; seq < session.seq; seq += 1) {
     let event
     try {
@@ -216,16 +226,14 @@ function ingestRetention(session, { warmWindowMs, minPromptTokens }) {
           && prev?.route === route
           && prev.promptTokens >= minPromptTokens
           && Number.isFinite(state.stepStart)
-          && !state.retried
         ) {
           const gap = state.stepStart - prev.time
           if (gap >= warmWindowMs) {
             const at = Number.isFinite(event.time) ? event.time : state.stepStart
-            const key = `${sessionKey}\n${seq}\n${at}`
             if (usage.cacheReadTokens >= prev.promptTokens * RETENTION_SURVIVED_RATIO) {
-              recordRetention(route, { key, at, gap, survived: true })
+              recordRetention(route, { at, gap, survived: true })
             } else if (!state.changed && usage.cacheReadTokens < prev.promptTokens * RETENTION_EXPIRED_RATIO) {
-              recordRetention(route, { key, at, gap, survived: false })
+              recordRetention(route, { at, gap, survived: false })
             }
           }
         }
@@ -233,18 +241,22 @@ function ingestRetention(session, { warmWindowMs, minPromptTokens }) {
           ? { route, time: event.time, promptTokens: usage.promptTokens }
           : undefined
         state.stepStart = undefined
-        state.retried = false
+        state.stepAnswered = true
         state.changed = false
         break
       }
       case 'step/start':
         state.stepStart = Number.isFinite(event.time) ? event.time : undefined
-        state.retried = false
+        state.stepAnswered = false
+        break
+      case 'step/end':
+        // A step that ended without an answer sent a request that failed.
+        if (!state.stepAnswered) state.prev = undefined
         break
       case 'assistant/attempt':
       case 'llm/retry':
       case 'llm/retry-started':
-        state.retried = true
+        state.prev = undefined
         break
       case 'session/end-seed':
         // A fork's first request runs under its own cache key: never pair across it.
@@ -267,7 +279,7 @@ function ingestRetention(session, { warmWindowMs, minPromptTokens }) {
         if (hasToolUpdate(event)) {
           state.seriesUpdates = true
           state.changed = true
-        } else if (isHistoryMutationEvent(event) || event.type === 'request/context' || event.type === 'model/selection') {
+        } else if (changesPrefix(event)) {
           state.changed = true
         }
     }
