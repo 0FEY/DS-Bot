@@ -2,7 +2,6 @@ import { Fragment, createElement as h, useCallback, useEffect, useMemo, useRef, 
 import { createRoot } from 'react-dom/client'
 import { noteClientError } from '../../../ds-bot/src/client/diagnostics.js'
 import { ensureLocale, installLocale } from '../../../ds-bot/src/client/i18n.js'
-import { installMotionRest } from '../../../ds-bot/src/client/motion-rest.js'
 import { readSavedPrefs } from '../../../ds-bot/src/client/team-core/store.js'
 import { readAppearance } from '../../../ds-bot/src/shared/appearance.js'
 import { createLocale, registerBuiltinPresetLocales, setAppLocaleService } from './locale.js'
@@ -16,7 +15,6 @@ import { paintMode } from './mode.js'
 import { pluginRuntime } from './plugin-runtime.js'
 import { slots } from './slots.js'
 import { createTeam } from './team.js'
-import { loadExternalUiPlugins } from './ui-plugin-loader.js'
 import './app.css'
 import './composer-classic.css'
 import './message-parity.css'
@@ -58,7 +56,6 @@ const guessedLocaleLoad = ensureLocale(guessedLang).catch((err) => {
   noteClientError('i18n-load', err)
 })
 
-installMotionRest()
 pluginRuntime.provide('slots', slots)
 pluginRuntime.provide('react', Object.freeze({ createElement: h, Fragment, useState, useEffect, useMemo, useCallback, useRef }))
 pluginRuntime.use({
@@ -145,8 +142,22 @@ void initialSystemLanguage.then(async () => {
 }).then((initialTeam) => {
   document.documentElement.lang = appLocale.getLocale().active
   root.render(h(ChatErrorBoundary, { name: 'app', variant: 'pane' }, h(App, { initialTeam })))
-  // Load external UI plugins right after first render so they never contend with cold start.
-  const loadPlugins = () => { void loadExternalUiPlugins(pluginRuntime) }
-  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(loadPlugins)
-  else setTimeout(loadPlugins, 0)
+  // Defer post-paint helpers past first render so their chunks stay out of eager JS.
+  // Fall back to setTimeout when hidden because requestAnimationFrame pauses in background windows.
+  const runDeferredBoot = () => {
+    void import('../../../ds-bot/src/client/motion-rest.js')
+      .then(mod => mod.installMotionRest())
+      .catch((err) => {
+        console.error('ds-bot: failed to install motion rest', err)
+        noteClientError('motion-rest', err)
+      })
+    void import('./ui-plugin-loader.js')
+      .then(mod => mod.loadExternalUiPlugins(pluginRuntime))
+      .catch((err) => {
+        console.error('ds-bot: failed to load external UI plugins', err)
+        noteClientError('ui-plugin-loader', err)
+      })
+  }
+  if (!document.hidden && typeof requestAnimationFrame === 'function') requestAnimationFrame(runDeferredBoot)
+  else setTimeout(runDeferredBoot, 0)
 })
