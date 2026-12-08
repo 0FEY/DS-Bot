@@ -86619,7 +86619,13 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
   (0, import_react103.useEffect)(() => {
     if (!quote || !inputActions) return;
     actions.clearQuote(quote.token);
-    const excerpt = quote.text.replace(/\s+/g, " ").trim();
+    const text = quote.text;
+    if (typeof text !== "string" || text.trim() === "") return;
+    if (typeof inputActions.insertQuote === "function") {
+      inputActions.insertQuote(text);
+      return;
+    }
+    const excerpt = text.replace(/\s+/g, " ").trim();
     insertIntoComposer(`> ${excerpt.length > 200 ? `${excerpt.slice(0, 200)}…` : excerpt}
 
 `);
