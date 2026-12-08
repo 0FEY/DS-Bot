@@ -386,18 +386,19 @@ const modelTrigger = (picker, { wide, compact, disabled, button, isOpen, onClick
     sub ? h('span', { className: 'bt-model-compact-effort' }, sub) : null,
     h(Caret))
   }
+  const hasCatalog = local ? modelsFor(picker.roster?.models, current).length > 0 : models.length > 0
   return h('button', {
     ref: button, type: 'button', className: 'bt-model-trigger', 'data-wide': wide || undefined,
     disabled,
     'aria-haspopup': 'menu', 'aria-expanded': isOpen, 'aria-label': accessibleName,
-    'data-missing': shown !== undefined && !shown.served && (local ? (picker.roster?.models ?? []).length > 0 : models.length > 0) ? '' : undefined, onClick,
+    'data-missing': shown !== undefined && !shown.served && hasCatalog ? '' : undefined, onClick,
     'data-empty': !shown || undefined,
   },
   local ? h(AgentLogo, { route: routeOf(current), name: shown?.provider ?? '', size: 16, className: 'bt-model-cli-logo' }) : null,
   h('span', { className: 'bt-model-copy' },
     h(wide ? 'span' : Fragment, wide ? { className: 'bt-model-label' } : null,
     h('span', { className: 'bt-model-name' }, shown?.name ?? emptyLabel),
-    shown ? h('span', { className: 'bt-model-provider' }, shown.served || (local ? (picker.roster?.models ?? []).length === 0 : models.length === 0)
+    shown ? h('span', { className: 'bt-model-provider' }, shown.served || !hasCatalog
       ? (!withEfforts || effortLabel === undefined ? shown.provider : `${shown.provider} · ${effortLabel}`)
       : t('{provider} · not available', { provider: shown.provider })) : null),
     inherited ? h('span', { className: 'bt-model-default' }, t('Default')) : null),
@@ -543,10 +544,16 @@ function InlineModelMenu({ bot, roster, actions, run, wide = false, disabled = f
   const { manage, hasEfforts } = picker
   const [pending, setPending] = useState(null)
   const [confirming, setConfirming] = useState(false)
+  const confirmGenRef = useRef(0)
   // Drop any staged engine switch if the drawer switches Bots or the Bot's engine changes elsewhere.
-  useEffect(() => { setPending(null); setConfirming(false) }, [bot.id, picker.currentEngine])
+  useEffect(() => {
+    confirmGenRef.current += 1
+    setPending(null)
+    setConfirming(false)
+    return () => { confirmGenRef.current += 1 }
+  }, [bot.id, picker.currentEngine])
   const toggle = () => {
-    if (disabled) return
+    if (disabled || confirming) return
     if (isOpen) { close(); return }
     picker.opened()
     open()
@@ -554,7 +561,7 @@ function InlineModelMenu({ bot, roster, actions, run, wide = false, disabled = f
   const pick = (ref, meta) => {
     close()
     button.current?.focus()
-    if (disabled) return
+    if (disabled || confirming) return
     if (allowEngineSwitch && isEngineSwitch(bot, ref)) {
       if (onStageEngineSwitch) onStageEngineSwitch({ target: ref, agent: meta?.agent })
       else setPending({ target: ref, agent: meta?.agent })
@@ -568,15 +575,18 @@ function InlineModelMenu({ bot, roster, actions, run, wide = false, disabled = f
   }
   const confirmPending = () => {
     if (!pending || confirming || disabled) return
+    const mine = ++confirmGenRef.current
     setConfirming(true)
-    void Promise.resolve(run(actions.updateBot(bot.id, engineSwitchPatch(bot, pending.target))))
-      .then((done) => { if (done !== false) setPending(null) })
-      .finally(() => setConfirming(false))
+    void Promise.resolve()
+      .then(() => run(actions.updateBot(bot.id, engineSwitchPatch(bot, pending.target))))
+      .catch(() => false)
+      .then((done) => { if (confirmGenRef.current === mine && done !== false) setPending(null) })
+      .finally(() => { if (confirmGenRef.current === mine) setConfirming(false) })
   }
   const isLocalTab = allowEngineSwitch && picker.tab === 'local'
   const showConfirm = allowEngineSwitch && !onStageEngineSwitch && pending !== null
   return h('div', { ref: root, className: 'bt-model-inline' },
-    modelTrigger(picker, { wide, disabled, button, isOpen, onClick: toggle }),
+    modelTrigger(picker, { wide, disabled: disabled || confirming, button, isOpen, onClick: toggle }),
     h(Collapse, { open: isOpen },
       h('div', { ref: menu, className: 'bt-menu bt-model-menu bt-model-inline-menu', role: 'menu', 'aria-label': modelMenuLabel(bot) },
         modelEngineTabs(picker),

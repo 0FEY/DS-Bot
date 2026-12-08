@@ -195,14 +195,6 @@ export function ActivityIndicator({ sessionId, away = false, useRoster, useSessi
       : room !== undefined ? work.rooms?.[room.id]?.find(item => item.self === true) : undefined
     return entry?.switching === true && entry.folder === true && entry.roomId === undefined ? entry.since : 0
   }) ?? 0
-  // Switching a Bot's engine starts a quiet part rollover while idle; suppress the
-  // generic "thinking" activity row so the transcript does not jump with fake phrases.
-  const engineSwitching = useWork?.((work) => {
-    const entry = bot !== undefined ? work.bots?.[bot.id] : undefined
-    return entry?.switching === true && entry.engine === true && entry.roomId === undefined
-  }) === true
-  // Local-agent status updates (e.g. downgraded meta-tools or CLI steps that stay out of
-  // the transcript) still surface here as quiet live phrases while the turn is running.
   const localWorkKey = useWork?.((work) => {
     if (!running || bot === undefined) return ''
     const entry = work.bots?.[bot.id]
@@ -236,7 +228,7 @@ export function ActivityIndicator({ sessionId, away = false, useRoster, useSessi
   // Group chats show who is typing on their own while members speak.
   const relaying = tools.some(entry => entry.relay)
   const selected = pickActivity({ tools, localNote, localAt: localSeen.current.at, streaming, streamPaused })
-  const fgVisible = !engineSwitching && rowVisible({ running, streaming, tools: selected ? [selected] : [], relaying, bot, room })
+  const fgVisible = rowVisible({ running, streaming, tools: selected ? [selected] : [], relaying, bot, room })
   const visible = moveAt !== 0 || fgVisible
   const inputRef = useRef(0)
   // A steer keeps the run going, so nothing else resets the row: fresh input is

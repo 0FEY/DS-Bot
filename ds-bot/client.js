@@ -49806,7 +49806,8 @@ function createPayload({ name, look, image, model, effort, brief, role, instruct
   return payload;
 }
 function avatarAfter(bot, target) {
-  const worn = bot.engine === void 0 ? void 0 : agentAvatar(bot.engine)?.image;
+  const currentEngine = botEngineOf(bot);
+  const worn = currentEngine === void 0 ? void 0 : agentAvatar(currentEngine)?.image;
   if (worn === void 0 || bot.avatar?.image !== worn) return {};
   const { image: _worn, ...rest } = bot.avatar;
   const logo = isLocalRoute(target) ? agentAvatar(routeOf(target))?.image : void 0;
@@ -49837,12 +49838,23 @@ var localModelLabel = (model) => model.id === "default" && isLocalRoute(model.re
 function useLocalAgents(wanted) {
   const [view, setView] = (0, import_react34.useState)(null);
   const [scanning, setScanning] = (0, import_react34.useState)(false);
+  const genRef = (0, import_react34.useRef)(0);
   const load = (endpoint) => {
+    const mine = ++genRef.current;
     setScanning(true);
-    return call(endpoint).then(setView).catch(() => setView({ detected: [], profiles: [], custom: [] })).finally(() => setScanning(false));
+    return call(endpoint).then((next) => {
+      if (genRef.current === mine) setView(next);
+    }).catch(() => {
+      if (genRef.current === mine) setView((prev) => prev ?? { detected: [], profiles: [], custom: [] });
+    }).finally(() => {
+      if (genRef.current === mine) setScanning(false);
+    });
   };
   (0, import_react34.useEffect)(() => {
-    if (wanted && view === null) void load("local-agents");
+    if (wanted) void load("local-agents");
+    return () => {
+      genRef.current += 1;
+    };
   }, [wanted]);
   const profiles = (view?.profiles ?? []).filter((profile) => profile.available !== false).map((profile) => ({
     route: profile.route,
@@ -50034,6 +50046,15 @@ function LocalAgentMenuList({ agents, known, scanning, refresh, rosterModels, cu
     return (0, import_react34.createElement)("div", { className: "bt-model-none", role: "status" }, t("No matching local agents."));
   }
   const manual = state.opening === opening ? state.manual : NO_MANUAL;
+  const autoExpandedRoute = !filtering && !currentEngine && groups.length === 1 && manual[groups[0].agent.route] === void 0 ? groups[0].agent.route : void 0;
+  const expandedRef = (0, import_react34.useRef)("");
+  (0, import_react34.useEffect)(() => {
+    if (!autoExpandedRoute) return;
+    const key = `${opening}:${autoExpandedRoute}`;
+    if (expandedRef.current === key) return;
+    expandedRef.current = key;
+    onExpand?.(autoExpandedRoute);
+  }, [opening, autoExpandedRoute]);
   const toggle = (route, open) => {
     const next = !open;
     setState((previous) => ({
@@ -50560,6 +50581,7 @@ var modelTrigger = (picker, { wide, compact: compact2, disabled, button, isOpen,
       (0, import_react35.createElement)(Caret)
     );
   }
+  const hasCatalog = local ? modelsFor(picker.roster?.models, current2).length > 0 : models2.length > 0;
   return (0, import_react35.createElement)(
     "button",
     {
@@ -50571,7 +50593,7 @@ var modelTrigger = (picker, { wide, compact: compact2, disabled, button, isOpen,
       "aria-haspopup": "menu",
       "aria-expanded": isOpen,
       "aria-label": accessibleName,
-      "data-missing": shown !== void 0 && !shown.served && (local ? (picker.roster?.models ?? []).length > 0 : models2.length > 0) ? "" : void 0,
+      "data-missing": shown !== void 0 && !shown.served && hasCatalog ? "" : void 0,
       onClick,
       "data-empty": !shown || void 0
     },
@@ -50583,7 +50605,7 @@ var modelTrigger = (picker, { wide, compact: compact2, disabled, button, isOpen,
         wide ? "span" : import_react35.Fragment,
         wide ? { className: "bt-model-label" } : null,
         (0, import_react35.createElement)("span", { className: "bt-model-name" }, shown?.name ?? emptyLabel),
-        shown ? (0, import_react35.createElement)("span", { className: "bt-model-provider" }, shown.served || (local ? (picker.roster?.models ?? []).length === 0 : models2.length === 0) ? !withEfforts || effortLabel === void 0 ? shown.provider : `${shown.provider} · ${effortLabel}` : t("{provider} · not available", { provider: shown.provider })) : null
+        shown ? (0, import_react35.createElement)("span", { className: "bt-model-provider" }, shown.served || !hasCatalog ? !withEfforts || effortLabel === void 0 ? shown.provider : `${shown.provider} · ${effortLabel}` : t("{provider} · not available", { provider: shown.provider })) : null
       ),
       inherited ? (0, import_react35.createElement)("span", { className: "bt-model-default" }, t("Default")) : null
     ),
@@ -50747,12 +50769,17 @@ function InlineModelMenu({ bot, roster, actions, run: run2, wide = false, disabl
   const { manage, hasEfforts } = picker;
   const [pending, setPending] = (0, import_react35.useState)(null);
   const [confirming, setConfirming] = (0, import_react35.useState)(false);
+  const confirmGenRef = (0, import_react35.useRef)(0);
   (0, import_react35.useEffect)(() => {
+    confirmGenRef.current += 1;
     setPending(null);
     setConfirming(false);
+    return () => {
+      confirmGenRef.current += 1;
+    };
   }, [bot.id, picker.currentEngine]);
   const toggle = () => {
-    if (disabled) return;
+    if (disabled || confirming) return;
     if (isOpen) {
       close();
       return;
@@ -50763,7 +50790,7 @@ function InlineModelMenu({ bot, roster, actions, run: run2, wide = false, disabl
   const pick2 = (ref, meta) => {
     close();
     button.current?.focus();
-    if (disabled) return;
+    if (disabled || confirming) return;
     if (allowEngineSwitch && isEngineSwitch(bot, ref)) {
       if (onStageEngineSwitch) onStageEngineSwitch({ target: ref, agent: meta?.agent });
       else setPending({ target: ref, agent: meta?.agent });
@@ -50777,17 +50804,20 @@ function InlineModelMenu({ bot, roster, actions, run: run2, wide = false, disabl
   };
   const confirmPending = () => {
     if (!pending || confirming || disabled) return;
+    const mine = ++confirmGenRef.current;
     setConfirming(true);
-    void Promise.resolve(run2(actions.updateBot(bot.id, engineSwitchPatch(bot, pending.target)))).then((done) => {
-      if (done !== false) setPending(null);
-    }).finally(() => setConfirming(false));
+    void Promise.resolve().then(() => run2(actions.updateBot(bot.id, engineSwitchPatch(bot, pending.target)))).catch(() => false).then((done) => {
+      if (confirmGenRef.current === mine && done !== false) setPending(null);
+    }).finally(() => {
+      if (confirmGenRef.current === mine) setConfirming(false);
+    });
   };
   const isLocalTab = allowEngineSwitch && picker.tab === "local";
   const showConfirm = allowEngineSwitch && !onStageEngineSwitch && pending !== null;
   return (0, import_react35.createElement)(
     "div",
     { ref: root, className: "bt-model-inline" },
-    modelTrigger(picker, { wide, disabled, button, isOpen, onClick: toggle }),
+    modelTrigger(picker, { wide, disabled: disabled || confirming, button, isOpen, onClick: toggle }),
     (0, import_react35.createElement)(
       Collapse,
       { open: isOpen },
@@ -55228,18 +55258,26 @@ function modelHint(bot, roster) {
 function RunModeCard({ bot, roster, actions, run: run2, Card: CardBox = SettingCard, disabled = false, hint }) {
   const [staged, setStaged] = (0, import_react45.useState)(null);
   const [confirming, setConfirming] = (0, import_react45.useState)(false);
+  const confirmGenRef = (0, import_react45.useRef)(0);
   const currentEngine = botEngineOf(bot);
   const engineName = currentEngine === void 0 ? t("Built-in engine") : (roster?.models ?? []).find((model) => model.provider === currentEngine)?.providerName ?? currentEngine;
   (0, import_react45.useEffect)(() => {
+    confirmGenRef.current += 1;
     setStaged(null);
     setConfirming(false);
+    return () => {
+      confirmGenRef.current += 1;
+    };
   }, [bot.id, currentEngine]);
   const confirm = () => {
     if (!staged || confirming || disabled) return;
+    const mine = ++confirmGenRef.current;
     setConfirming(true);
-    void Promise.resolve(run2(actions.updateBot(bot.id, engineSwitchPatch(bot, staged.target)))).then((done) => {
-      if (done !== false) setStaged(null);
-    }).finally(() => setConfirming(false));
+    void Promise.resolve().then(() => run2(actions.updateBot(bot.id, engineSwitchPatch(bot, staged.target)))).catch(() => false).then((done) => {
+      if (confirmGenRef.current === mine && done !== false) setStaged(null);
+    }).finally(() => {
+      if (confirmGenRef.current === mine) setConfirming(false);
+    });
   };
   const open = staged !== null;
   return (0, import_react45.createElement)(
@@ -55259,9 +55297,11 @@ function RunModeCard({ bot, roster, actions, run: run2, Card: CardBox = SettingC
         roster,
         actions,
         run: run2,
-        disabled,
+        disabled: disabled || confirming,
         allowEngineSwitch: true,
-        onStageEngineSwitch: (next) => setStaged(next ?? null)
+        onStageEngineSwitch: (next) => {
+          if (!confirming) setStaged(next ?? null);
+        }
       })
     ),
     (0, import_react45.createElement)(
@@ -59792,9 +59832,10 @@ function EarlierParts({ sessionId, roster, actions, openFile, useUi, renderUserA
   const generation = (0, import_react54.useRef)(0);
   const restore = (0, import_react54.useRef)(null);
   const prevOwnerRef = (0, import_react54.useRef)(ownerId);
+  const prevSessionRef = (0, import_react54.useRef)(sessionId);
   const prevClosedRef = (0, import_react54.useRef)(closedEarlier);
   const consumedPrimeKeyRef = (0, import_react54.useRef)(initialPrimed.current ? `${sessionId}:${closedEarlier}` : "");
-  if (view.sessionId !== sessionId && prevClosedRef.current === closedEarlier) {
+  if (view.sessionId !== sessionId) {
     const primed = peekEarlierPages(sessionId);
     if (primed) {
       consumedPrimeKeyRef.current = `${sessionId}:${closedEarlier}`;
@@ -59829,16 +59870,20 @@ function EarlierParts({ sessionId, roster, actions, openFile, useUi, renderUserA
   (0, import_react54.useEffect)(() => {
     const key = `${sessionId}:${closedEarlier}`;
     const sameOwner = ownerId !== null && prevOwnerRef.current === ownerId;
-    const closedChanged = prevClosedRef.current !== closedEarlier;
+    const sameSession = prevSessionRef.current === sessionId;
+    const closedChangedSameSession = sameSession && prevClosedRef.current !== closedEarlier;
     prevOwnerRef.current = ownerId;
+    prevSessionRef.current = sessionId;
     prevClosedRef.current = closedEarlier;
-    if (consumedPrimeKeyRef.current === key) {
-      consumedPrimeKeyRef.current = "";
-      return void 0;
-    }
     generation.current += 1;
     busy.current = false;
-    const primed = !closedChanged ? peekEarlierPages(sessionId) : null;
+    if (consumedPrimeKeyRef.current === key) {
+      consumedPrimeKeyRef.current = "";
+      return () => {
+        generation.current += 1;
+      };
+    }
+    const primed = !closedChangedSameSession ? peekEarlierPages(sessionId) : null;
     if (primed) {
       setView(viewFromPrimed(sessionId, primed, partIndexFor));
       return () => {
@@ -61364,10 +61409,6 @@ function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatu
     const entry = bot !== void 0 ? work.bots?.[bot.id] : room2 !== void 0 ? work.rooms?.[room2.id]?.find((item) => item.self === true) : void 0;
     return entry?.switching === true && entry.folder === true && entry.roomId === void 0 ? entry.since : 0;
   }) ?? 0;
-  const engineSwitching = useWork?.((work) => {
-    const entry = bot !== void 0 ? work.bots?.[bot.id] : void 0;
-    return entry?.switching === true && entry.engine === true && entry.roomId === void 0;
-  }) === true;
   const localWorkKey = useWork?.((work) => {
     if (!running || bot === void 0) return "";
     const entry = work.bots?.[bot.id];
@@ -61400,7 +61441,7 @@ function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatu
   const tools = entries2.filter((entry) => !entry.text).sort((a, b2) => a.at - b2.at);
   const relaying = tools.some((entry) => entry.relay);
   const selected = pickActivity({ tools, localNote, localAt: localSeen.current.at, streaming, streamPaused });
-  const fgVisible = !engineSwitching && rowVisible({ running, streaming, tools: selected ? [selected] : [], relaying, bot, room: room2 });
+  const fgVisible = rowVisible({ running, streaming, tools: selected ? [selected] : [], relaying, bot, room: room2 });
   const visible = moveAt !== 0 || fgVisible;
   const inputRef = (0, import_react55.useRef)(0);
   const inputAt = Math.max(inputRef.current, pendingInput);

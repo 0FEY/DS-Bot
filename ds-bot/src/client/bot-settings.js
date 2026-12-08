@@ -47,17 +47,26 @@ function modelHint(bot, roster) {
 export function RunModeCard({ bot, roster, actions, run, Card: CardBox = Card, disabled = false, hint }) {
   const [staged, setStaged] = useState(null)
   const [confirming, setConfirming] = useState(false)
+  const confirmGenRef = useRef(0)
   const currentEngine = botEngineOf(bot)
   const engineName = currentEngine === undefined
     ? t('Built-in engine')
     : ((roster?.models ?? []).find(model => model.provider === currentEngine)?.providerName ?? currentEngine)
-  useEffect(() => { setStaged(null); setConfirming(false) }, [bot.id, currentEngine])
+  useEffect(() => {
+    confirmGenRef.current += 1
+    setStaged(null)
+    setConfirming(false)
+    return () => { confirmGenRef.current += 1 }
+  }, [bot.id, currentEngine])
   const confirm = () => {
     if (!staged || confirming || disabled) return
+    const mine = ++confirmGenRef.current
     setConfirming(true)
-    void Promise.resolve(run(actions.updateBot(bot.id, engineSwitchPatch(bot, staged.target))))
-      .then((done) => { if (done !== false) setStaged(null) })
-      .finally(() => setConfirming(false))
+    void Promise.resolve()
+      .then(() => run(actions.updateBot(bot.id, engineSwitchPatch(bot, staged.target))))
+      .catch(() => false)
+      .then((done) => { if (confirmGenRef.current === mine && done !== false) setStaged(null) })
+      .finally(() => { if (confirmGenRef.current === mine) setConfirming(false) })
   }
   const open = staged !== null
   return h(CardBox, { title: t('Model') },
@@ -66,8 +75,8 @@ export function RunModeCard({ bot, roster, actions, run, Card: CardBox = Card, d
         h('span', { className: 'bt-bs-label' }, engineName),
         hint ? h('span', { className: 'bt-set-hint' }, hint) : null),
       h(ModelMenu, {
-        bot, roster, actions, run, disabled, allowEngineSwitch: true,
-        onStageEngineSwitch: next => setStaged(next ?? null),
+        bot, roster, actions, run, disabled: disabled || confirming, allowEngineSwitch: true,
+        onStageEngineSwitch: next => { if (!confirming) setStaged(next ?? null) },
       })),
     h(Collapse, { open },
       open ? h('div', { className: 'bt-runmode' },

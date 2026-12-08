@@ -357,7 +357,9 @@ export function extractTurnFacts(events, { roster, sessionId } = {}) {
   const lastAssistantText = new Map()
   const closingReplies = new Map()
   const userMessages = []
+  const bareHandoffTurns = cachedBareHandoffState(events).bare
   const hidden = turn => (roster?.exchangeTurns && sessionId ? isHiddenTurn(roster, sessionId, turn) : false)
+    || (Number.isInteger(turn) && bareHandoffTurns.has(turn))
   let openTurn
   let currentTurn
   for (const event of Array.isArray(events) ? events : []) {
@@ -436,15 +438,37 @@ function bareHandoffStateOf(events) {
   const bare = new Set()
   const overridden = new Set()
   let currentTurn
+  let pendingBare = false
+  let pendingOverride = false
   for (const event of Array.isArray(events) ? events : []) {
     if (event?.type === 'turn/start') {
       currentTurn = Number.isInteger(event.data?.turn) ? event.data.turn : undefined
+      if (Number.isInteger(currentTurn)) {
+        if (pendingOverride) {
+          overridden.add(currentTurn)
+          bare.delete(currentTurn)
+        } else if (pendingBare && !overridden.has(currentTurn)) {
+          bare.add(currentTurn)
+        }
+      }
+      pendingBare = false
+      pendingOverride = false
     } else if (event?.type === 'turn/end') {
       currentTurn = undefined
+      pendingBare = false
+      pendingOverride = false
     } else if (event?.type === 'user/message') {
       const turn = Number.isInteger(event.data?.turn) ? event.data.turn : currentTurn
-      if (!Number.isInteger(turn)) continue
       const source = event.data?.source
+      if (!Number.isInteger(turn)) {
+        if (isBareHandoffSource(source)) {
+          if (!pendingOverride) pendingBare = true
+        } else if (isRealTurnOverrideSource(source)) {
+          pendingOverride = true
+          pendingBare = false
+        }
+        continue
+      }
       if (isBareHandoffSource(source)) {
         if (!overridden.has(turn)) bare.add(turn)
       } else if (isRealTurnOverrideSource(source)) {
@@ -457,15 +481,20 @@ function bareHandoffStateOf(events) {
 }
 
 const bareHandoffCache = new WeakMap()
+const EMPTY_BARE_STATE = { bare: new Set(), openTurn: undefined }
 
-export function isBareHandoffTurn(log, turn) {
-  const events = Array.isArray(log?.events) ? log.events : null
-  if (!events || events.length === 0) return false
+function cachedBareHandoffState(events) {
+  if (!Array.isArray(events) || events.length === 0) return EMPTY_BARE_STATE
   let state = bareHandoffCache.get(events)
   if (state === undefined) {
     state = bareHandoffStateOf(events)
     bareHandoffCache.set(events, state)
   }
+  return state
+}
+
+export function isBareHandoffTurn(log, turn) {
+  const state = cachedBareHandoffState(log?.events)
   const target = Number.isInteger(turn) ? turn : state.openTurn
   return Number.isInteger(target) && state.bare.has(target)
 }

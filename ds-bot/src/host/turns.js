@@ -2186,7 +2186,7 @@ export function install(rt) {
           entry.hadUserMessage = true
           entry.quietHandoffPending = false
         }
-        if (entry.turn !== undefined && (source?.kind === 'user' || source?.kind === REPLY_KIND || source?.kind === SOURCE_KIND)) {
+        if (entry.turn !== undefined && (source?.kind === 'user' || source?.kind === REPLY_KIND || source?.kind === 'schedule' || source?.kind === SOURCE_KIND)) {
           if (bare(source)) {
             if (entry.answers) break
             setActivity(id, undefined)

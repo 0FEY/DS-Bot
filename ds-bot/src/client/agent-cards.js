@@ -1,6 +1,6 @@
 // Local agent discovery, CLI logos, CLI pickers and the engine-switch confirmation shared
 // by Create Bot, Bot details and Bot settings.
-import { createElement as h, Fragment, useEffect, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
 import { agentAvatar, isLocalRoute, routeOf } from './agent-routes.js'
 import { call } from './api.js'
 import { runModeNotes } from './bot-draft.js'
@@ -16,11 +16,19 @@ const localModelLabel = model => (model.id === 'default' && isLocalRoute(model.r
 export function useLocalAgents(wanted) {
   const [view, setView] = useState(null)
   const [scanning, setScanning] = useState(false)
+  const genRef = useRef(0)
   const load = (endpoint) => {
+    const mine = ++genRef.current
     setScanning(true)
-    return call(endpoint).then(setView).catch(() => setView({ detected: [], profiles: [], custom: [] })).finally(() => setScanning(false))
+    return call(endpoint)
+      .then((next) => { if (genRef.current === mine) setView(next) })
+      .catch(() => { if (genRef.current === mine) setView(prev => prev ?? { detected: [], profiles: [], custom: [] }) })
+      .finally(() => { if (genRef.current === mine) setScanning(false) })
   }
-  useEffect(() => { if (wanted && view === null) void load('local-agents') }, [wanted])
+  useEffect(() => {
+    if (wanted) void load('local-agents')
+    return () => { genRef.current += 1 }
+  }, [wanted])
   const profiles = (view?.profiles ?? [])
     .filter(profile => profile.available !== false)
     .map(profile => ({
@@ -203,6 +211,17 @@ export function LocalAgentMenuList({ agents, known, scanning, refresh, rosterMod
     return h('div', { className: 'bt-model-none', role: 'status' }, t('No matching local agents.'))
   }
   const manual = state.opening === opening ? state.manual : NO_MANUAL
+  const autoExpandedRoute = !filtering && !currentEngine && groups.length === 1 && manual[groups[0].agent.route] === undefined
+    ? groups[0].agent.route
+    : undefined
+  const expandedRef = useRef('')
+  useEffect(() => {
+    if (!autoExpandedRoute) return
+    const key = `${opening}:${autoExpandedRoute}`
+    if (expandedRef.current === key) return
+    expandedRef.current = key
+    onExpand?.(autoExpandedRoute)
+  }, [opening, autoExpandedRoute])
   const toggle = (route, open) => {
     const next = !open
     setState(previous => ({

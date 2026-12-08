@@ -306,6 +306,13 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
     reopenFollowRef.current = null
     let rolloverPreloadDone = !sameOwnerRollover
     let rolloverPreloadPromise = null
+    let rolloverTimer = null
+    const clearRolloverTimer = () => {
+      if (rolloverTimer !== null) {
+        clearTimeout(rolloverTimer)
+        rolloverTimer = null
+      }
+    }
     if (sameOwnerRollover && typeof preloadEarlierRef.current === 'function') {
       const preload = preloadEarlierRef.current
       const preloadPages = async () => {
@@ -313,19 +320,23 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
         let cursor
         let itemCount = 0
         for (let i = 0; i < 3; i += 1) {
+          if (genRef.current !== myGen) return
           const page = await Promise.resolve(preload(sessionId, cursor, true))
-          if (!page) break
+          if (genRef.current !== myGen || !page) break
           entries.push({ page, cursorUsed: cursor })
           itemCount += Array.isArray(page.items) ? page.items.length : 0
           cursor = page.cursor
           if (!cursor || itemCount >= 12) break
         }
-        if (entries.length > 0) primeEarlierPages(sessionId, entries)
+        if (genRef.current === myGen && entries.length > 0) primeEarlierPages(sessionId, entries)
       }
       rolloverPreloadPromise = Promise.race([
         preloadPages().catch(() => {}),
-        new Promise(resolve => setTimeout(resolve, ROLLOVER_PRELOAD_TIMEOUT_MS)),
-      ]).finally(() => { rolloverPreloadDone = true })
+        new Promise((resolve) => { rolloverTimer = setTimeout(resolve, ROLLOVER_PRELOAD_TIMEOUT_MS) }),
+      ]).finally(() => {
+        clearRolloverTimer()
+        rolloverPreloadDone = true
+      })
     } else {
       rolloverPreloadDone = true
     }
@@ -549,10 +560,13 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
         const now = Date.now()
         const nextCursor = Number.isFinite(committedLog.cursor) ? committedLog.cursor : -1
         setState((current) => {
-          const nextThinkingAt = reasoningStartFrom(committedLog, current.thinkingAt, now)
-          const nextHistoryReloaded = current.historyReloaded || anyReloaded
-          const nextReloadEpoch = anyReloaded ? current.reloadEpoch + 1 : current.reloadEpoch
-          const nextQuietSeq = anyReloaded
+          const rolled = current.displaySessionId !== sessionId
+          const nextThinkingAt = reasoningStartFrom(committedLog, rolled ? {} : current.thinkingAt, now)
+          const nextPaging = rolled ? false : current.paging
+          const nextPageFailed = rolled ? false : current.pageFailed
+          const nextHistoryReloaded = rolled ? anyReloaded : (current.historyReloaded || anyReloaded)
+          const nextReloadEpoch = rolled ? (anyReloaded ? 1 : 0) : (anyReloaded ? current.reloadEpoch + 1 : current.reloadEpoch)
+          const nextQuietSeq = (rolled || anyReloaded)
             ? Math.max(0, nextCursor)
             : (anySnapshot ? Math.max(current.quietSeq, nextCursor) : current.quietSeq)
           thinkingAtRef.current = nextThinkingAt
@@ -562,7 +576,9 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
             && current.displaySessionId === sessionId
             && current.thinkingAt === nextThinkingAt
             && !current.loading
+            && current.paging === nextPaging
             && !current.failed
+            && current.pageFailed === nextPageFailed
             && current.terminalError === null
             && current.historyReloaded === nextHistoryReloaded
             && current.reloadEpoch === nextReloadEpoch
@@ -574,7 +590,9 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
             displaySessionId: sessionId,
             thinkingAt: nextThinkingAt,
             loading: false,
+            paging: nextPaging,
             failed: false,
+            pageFailed: nextPageFailed,
             terminalError: null,
             historyReloaded: nextHistoryReloaded,
             reloadEpoch: nextReloadEpoch,
@@ -713,6 +731,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
       }
       if (genRef.current === myGen) genRef.current += 1
       gapGenRef.current += 1
+      clearRolloverTimer()
       clearPending()
       if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('visibilitychange', onVisibilityChange)

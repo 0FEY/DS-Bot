@@ -986,11 +986,12 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, rend
   const generation = useRef(0)
   const restore = useRef(null)
   const prevOwnerRef = useRef(ownerId)
+  const prevSessionRef = useRef(sessionId)
   const prevClosedRef = useRef(closedEarlier)
   const consumedPrimeKeyRef = useRef(initialPrimed.current ? `${sessionId}:${closedEarlier}` : '')
   // Synchronously adopt preloaded earlier pages when the same-Bot session rolls over
   // while EarlierParts stays mounted, preventing even a single frame of stale/missing history.
-  if (view.sessionId !== sessionId && prevClosedRef.current === closedEarlier) {
+  if (view.sessionId !== sessionId) {
     const primed = peekEarlierPages(sessionId)
     if (primed) {
       consumedPrimeKeyRef.current = `${sessionId}:${closedEarlier}`
@@ -1029,16 +1030,18 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, rend
   useEffect(() => {
     const key = `${sessionId}:${closedEarlier}`
     const sameOwner = ownerId !== null && prevOwnerRef.current === ownerId
-    const closedChanged = prevClosedRef.current !== closedEarlier
+    const sameSession = prevSessionRef.current === sessionId
+    const closedChangedSameSession = sameSession && prevClosedRef.current !== closedEarlier
     prevOwnerRef.current = ownerId
+    prevSessionRef.current = sessionId
     prevClosedRef.current = closedEarlier
-    if (consumedPrimeKeyRef.current === key) {
-      consumedPrimeKeyRef.current = ''
-      return undefined
-    }
     generation.current += 1
     busy.current = false
-    const primed = !closedChanged ? peekEarlierPages(sessionId) : null
+    if (consumedPrimeKeyRef.current === key) {
+      consumedPrimeKeyRef.current = ''
+      return () => { generation.current += 1 }
+    }
+    const primed = !closedChangedSameSession ? peekEarlierPages(sessionId) : null
     if (primed) {
       setView(viewFromPrimed(sessionId, primed, partIndexFor))
       return () => { generation.current += 1 }

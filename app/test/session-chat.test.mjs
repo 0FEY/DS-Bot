@@ -2638,11 +2638,29 @@ test('bare handoff turns hide streaming and committed HANDOFF_ACK before roster.
   // Streaming HANDOFF_ACK chunks must not render even when roster.exchangeTurns is empty.
   log = applyFrame(log, {
     type: 'assistant-stream',
-    frame: { type: 'chunk', attemptId: 'h1', turn: 1, step: 1, revision: 1, index: 0, time: 102, chunk: { type: 'text-delta', index: 0, text: 'Noted. I have my handoff.' } },
+    frame: { type: 'start', attemptId: 'h1', turn: 1, step: 1, startedAfterSeq: 2, revision: 1 },
   }).log
+  log = applyFrame(log, {
+    type: 'assistant-stream',
+    frame: { type: 'chunk', attemptId: 'h1', turn: 1, step: 1, revision: 2, index: 0, time: 102, chunk: { type: 'text-delta', index: 0, text: 'Noted. I have my handoff.' } },
+  }).log
+  assert.notEqual(log.writing, null, 'stream frame must populate log.writing so suppression is non-vacuous')
   let rows = buildSessionRows(log, { roster: {}, sessionId: 'p2' })
   assert.equal(rows.some(r => r.kind === 'assistant'), false, 'streaming HANDOFF_ACK stays hidden')
   assert.equal(rows.some(r => r.kind === 'part-start'), true, 'part-start anchor stays visible')
+
+  // Bare handoff user/message logged before turn/start without data.turn binds onto the next turn/start.
+  const preStartLog = applyFrame(emptyLog(), {
+    type: 'snapshot',
+    header: { id: 'p3', cwd: '/repo' },
+    cursor: 2,
+    hasMore: false,
+    records: [
+      { type: 'event', event: { type: 'user/message', seq: 1, time: 200, data: { source: { kind: 'bot', role: 'handoff', handoff: true }, content: [{ type: 'text', text: 'handoff' }] } } },
+      { type: 'event', event: { type: 'turn/start', seq: 2, time: 201, data: { turn: 1 } } },
+    ],
+  }).log
+  assert.equal(isBareHandoffTurn(preStartLog, 1), true)
 
   // Committed HANDOFF_ACK stays hidden too.
   log = applyFrame(log, {
@@ -2696,12 +2714,13 @@ test('useSessionFollow same-Bot rollover holds old log/displaySessionId until ne
     streams.get('part-1').emit('frame', {
       type: 'snapshot',
       header: { id: 'part-1', cwd: '/repo' },
-      cursor: 1,
+      cursor: 200,
       hasMore: false,
-      records: [{ type: 'event', event: { type: 'user/message', seq: 1, time: 10, data: { turn: 1, source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] } } }],
+      records: [{ type: 'event', event: { type: 'user/message', seq: 200, time: 10, data: { turn: 1, source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] } } }],
     })
     inst.render({ sessionId: 'part-1' })
     assert.equal(latest.displaySessionId, 'part-1')
+    assert.equal(latest.quietSeq, 200)
     assert.equal(latest.log.events.length, 1)
 
     // Roll over to part-2 for the same Bot: must hold part-1 log & displaySessionId with loading=false.
@@ -2729,6 +2748,10 @@ test('useSessionFollow same-Bot rollover holds old log/displaySessionId until ne
     await tick()
     inst.render({ sessionId: 'part-2' })
     assert.equal(latest.displaySessionId, 'part-2', 'flips atomically once snapshot + earlier pages are ready')
+    assert.equal(latest.quietSeq, 0, 'rollover resets quietSeq to the new segment cursor instead of leaking part-1 quietSeq')
+    assert.equal(latest.paging, false)
+    assert.equal(latest.pageFailed, false)
+    assert.equal(latest.historyReloaded, false)
     assert.equal(preloadCalls.length, 2, 'preloads up to viewport budget across multiple earlier parts')
   } finally {
     inst.unmount()
