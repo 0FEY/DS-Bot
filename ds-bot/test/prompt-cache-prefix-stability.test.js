@@ -843,12 +843,17 @@ test('isSessionPrefixWarm keeps long-retention routes warm and turns cold only o
     answer(6.1, 100_400),
   ])
   assert.equal(at(shortTtl, 6.1 + 7), true, 'a single expiry may be a replica miss')
+  // Real logs close every answered step and turn: those closers keep the pair chain.
+  const closed = minutes => [['step/end', minutes], ['turn/end', minutes, { reason: { kind: 'completed' } }]]
   const shortTtl2 = sessionOf('retention-short', [
     answer(0, 100_000),
+    ...closed(0),
     ...wake(6),
     answer(6.1, 100_400),
+    ...closed(6.1),
     ...wake(14.1),
     answer(14.2, 100_800),
+    ...closed(14.2),
   ])
   assert.equal(at(shortTtl2, 14.2 + 4), true, 'below the floor a prefix is always warm')
   assert.equal(at(shortTtl2, 14.2 + 5.5), true)
