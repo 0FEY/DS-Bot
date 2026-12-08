@@ -9046,3 +9046,29 @@ test('a line is watched through its own room write, not another room line', asyn
   }
   void host
 })
+
+// #3481: a room restored at sequence 0 over a large on-disk ledger must recover
+// without throwing and must number its next line after the ledger, never reusing
+// an existing sequence. 150k rows exceed V8's argument limit, so a spread of the
+// recovered seqs into Math.max blows the stack; a failed recovery that still marks
+// the room reconciled then reuses seq 1 on the retry.
+test('recovering a large group ledger keeps the next message sequence unique', async (t) => {
+  const host = await start(t)
+  const room = { ...rt.roomOf('r1'), id: 'restored', seq: 0, log: [] }
+  const count = 150_000
+  const records = Array.from({ length: count }, (_, index) => JSON.stringify({
+    seq: index + 1, time: index + 1, who: 'Writer', text: 'Test entry',
+    ...(index === count - 1 ? { kind: 'working' } : {}),
+  }))
+  const dir = join(host.home, 'ledger')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'group-restored.jsonl'), `${records.join('\n')}\n`)
+
+  const appended = rt.logRoom(room, { who: 'User', text: 'New message' })
+  await rt.ledger.written('group-restored')
+  assert.equal(room.seq, count + 1)
+  assert.equal(room.log.length, 60)
+  assert.equal(room.log.at(-2).seq, count - 1)
+  assert.equal(appended.seq, count + 1)
+  assert.equal(rt.ledger.record('group-restored', 1).text, 'Test entry')
+})
