@@ -10,12 +10,12 @@
 // queue per book. A window that only reads the team follows the file another host
 // writes: it reads a book again when the file has grown.
 import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { appendFile, link, mkdir, open as openFile, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { appendFile, link, mkdir, open as openFile, readdir, readFile, rm, stat, truncate, unlink, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { replaceFile, syncDir, syncDirSync, writeFileFlushed, writeFileFlushedSync } from './files.js'
+import { replaceFile, syncDir, syncDirSync, syncFile, writeFileFlushed, writeFileFlushedSync } from './files.js'
 import { pidAlive } from './home-lock.js'
 import { searchTextFor } from './search-text.js'
 
@@ -247,7 +247,30 @@ async function createExclusiveAsync(target, text, check = () => {}) {
         if (!locked) return (await targetExists()) ? 'exists' : 'contended'
         check()
         if (await targetExists()) return 'exists'
-        await replaceFile(temp, target, check)
+        // The stat above can go stale across its awaits: the team write lease can be lost
+        // and taken over by another host in between, whose own import then creates
+        // `target`. rename(2) overwrites silently, so the absence of the target and the
+        // lease are re-validated inside replaceFile's zero-yield sync window — the same
+        // exclusive moment as the rename itself — where a caller bug or a new writer can
+        // no longer slip between the check and the publication.
+        const publishGuard = () => {
+          check()
+          try {
+            statSync(target)
+            const error = new Error('ds-bot: ledger import target already exists')
+            error.code = 'ETARGETEXISTS'
+            throw error
+          } catch (statError) {
+            if (statError?.code === 'ENOENT') return
+            throw statError
+          }
+        }
+        try {
+          await replaceFile(temp, target, publishGuard, { sync: true })
+        } catch (publishError) {
+          if (publishError?.code === 'ETARGETEXISTS') return 'exists'
+          throw publishError
+        }
         await syncDir(dirname(target))
         return 'created'
       } finally {
@@ -268,6 +291,26 @@ async function createExclusiveAsync(target, text, check = () => {}) {
 }
 
 // A file name for a book: readable when the id is plain, hashed when it is not.
+// The parent directory of every entry `mkdir(dir, { recursive: true })` creates, from
+// the deepest (`dirname(dir)`) up to the parent of the first created directory. Each of
+// these directories must fsync before the chain it created is crash-durable: syncing the
+// parent of `created` alone leaves the entries between it and `dir` unpublished.
+const mkdirChainOf = (dir, created) => {
+  const chain = []
+  let current = dir
+  for (;;) {
+    if (current === created) {
+      chain.push(dirname(created))
+      break
+    }
+    const parent = dirname(current)
+    chain.push(parent)
+    if (parent === current) break
+    current = parent
+  }
+  return chain
+}
+
 export const bookFile = (book) => {
   const safe = /^[\w-]{1,160}$/.test(book) ? book : createHash('sha256').update(String(book)).digest('hex').slice(0, 32)
   return `${safe}.jsonl`
@@ -289,19 +332,97 @@ export const parseBook = (text) => {
 export function install(rt) {
   const dir = join(rt.home, 'ledger')
   const pathOf = book => join(dir, bookFile(book))
-  // The ledger directory itself is a directory entry in its parent: when mkdir creates
-  // it, publish that entry durably before records inside it claim durability. mkdir -p
-  // returns the first path it created (which can be an ancestor of `dir`), so the entry
-  // durably published is `dirname(created)`'s child, and entries between that ancestor
-  // and `dir` ride the ledger dir's own sync in the same write.
+  // The ledger directory itself is a directory entry in its parent, and every directory
+  // `mkdir(dir, { recursive: true })` creates is one in its own parent: none of them is
+  // crash-durable until that parent fsyncs. The chain of directories whose fsync is still
+  // owed is instance-level debt — not per-book — because a book must never publish into
+  // `dir` while the chain that created `dir` is unconfirmed, no matter which book's write
+  // created it. Every writer pays the debt before publishing, and a failed payment stays
+  // owed for the next payer (or the same write's retry).
+  /** @type {Set<string>} */
+  const mkdirDebt = new Set()
+  const collectMkdirDebt = (created) => {
+    if (created === undefined) return
+    for (const parent of mkdirChainOf(dir, created)) mkdirDebt.add(parent)
+  }
+  // Fsyncs one debt directory and removes it from the debt. An fsync is idempotent, so
+  // concurrent payers working the same entry degrade to redundant syscalls, never to a
+  // lost confirmation: a payer that fails simply leaves the rest owed.
+  const payMkdirDebt = async () => {
+    for (const parent of mkdirDebt) {
+      await syncDir(parent)
+      mkdirDebt.delete(parent)
+    }
+  }
+  const payMkdirDebtSync = () => {
+    for (const parent of mkdirDebt) {
+      syncDirSync(parent)
+      mkdirDebt.delete(parent)
+    }
+  }
   const mkdirDurableSync = () => {
     const created = mkdirSync(dir, { recursive: true })
-    if (created !== undefined) syncDirSync(dirname(created))
+    collectMkdirDebt(created)
+    payMkdirDebtSync()
   }
   const mkdirDurable = async () => {
     const created = await mkdir(dir, { recursive: true })
-    if (created !== undefined) await syncDir(dirname(created))
+    collectMkdirDebt(created)
+    await payMkdirDebt()
   }
+
+  // Durability accounting for entries inside the ledger directory. `publishGen` counts
+  // every publication of a book file (creation by append, rewrite rename, or an observed
+  // foreign creation) and `dirSyncedGen` counts what a completed directory fsync could
+  // cover. A generation is captured before each fsync starts: entries published while
+  // the fsync runs count as unconfirmed even if that fsync happened to flush them, and
+  // their publishers own their own confirmation. The debt survives the cache and the
+  // write queue: a publication whose fsync failed stays owed after the write step ends,
+  // and no later confirmation, dedupe short-circuit, or import reports success before
+  // the barrier is paid.
+  let publishGen = 0
+  let dirSyncedGen = 0
+  const notePublish = () => { publishGen += 1 }
+  // Runs one ledger-directory fsync and advances the confirmed generation. Concurrent
+  // confirmations degrade to redundant fsyncs; nothing is ever marked durable by a
+  // fsync that began before the entry existed.
+  const syncLedgerDir = async () => {
+    const captured = publishGen
+    await syncDir(dir)
+    if (captured > dirSyncedGen) dirSyncedGen = captured
+  }
+  const syncLedgerDirSync = () => {
+    const captured = publishGen
+    syncDirSync(dir)
+    if (captured > dirSyncedGen) dirSyncedGen = captured
+  }
+  const dirSyncOwed = () => publishGen > dirSyncedGen
+  // Pays every outstanding durability barrier — the mkdir chain first, then the ledger
+  // directory — before a write publishes or reports success. Throws while anything is
+  // still owed; the caller's write fails then and must not claim durability.
+  const ensureDirSync = async () => {
+    await payMkdirDebt()
+    if (!dirSyncOwed()) return
+    for (let round = 0; round < 4; round += 1) {
+      await syncLedgerDir()
+      if (!dirSyncOwed()) return
+    }
+    // Continuous publication can outrun the captures above; one final capture without
+    // a concurrent writer in this serialized position settles it.
+    await syncLedgerDir()
+  }
+  // Confirms file contents already written by flushing the book file itself, then pays
+  // the directory barriers. Used for lines whose append completed but whose fsync
+  // status is unconfirmed: the data is re-confirmed without writing it a second time.
+  const confirmBookFile = async (book) => {
+    await syncFile(pathOf(book))
+    await ensureDirSync()
+  }
+  // drop() queues an rm behind the same write queue the readers and writers serialize
+  // on. While it is in flight or queued, a stat that still sees the file must not be
+  // trusted: the file is going away, so readers treat the book as absent and writers
+  // treat the next append as a fresh creation (neither may reuse pre-drop cache state).
+  const dropInFlight = new Set()
   const leaseAware = () => typeof rt.teamWriteLease === 'function' && typeof rt.assertTeamWriteLease === 'function'
   const writes = () => rt.readOnly?.() === undefined && (!leaseAware() || rt.teamWriteLease() !== undefined)
   const assertWriteLease = (lease, context) => {
@@ -412,6 +533,18 @@ export function install(rt) {
       return undefined
     }
   }
+  // What statOf/statOfAsync report while a drop is queued or in flight: nothing. The rm
+  // rides the same write queue everything else serializes on, so a file a drop is about
+  // to remove (or failed to remove but must still be treated as dropped — the cache
+  // generation is already gone) is invisible to readers and writers alike, and the next
+  // append correctly treats the book as a fresh creation instead of reusing the dropped
+  // generation's size and state.
+  const statOfLive = (book) => (dropInFlight.has(book) ? undefined : statOf(book))
+  const statOfLiveAsync = async (book) => {
+    if (dropInFlight.has(book)) return undefined
+    const live = await statOfAsync(book)
+    return dropInFlight.has(book) ? undefined : live
+  }
 
   // The first use of a book reads it. A book that does not exist yet starts from what
   // an importer finds of its conversation from before the ledger (writing hosts only).
@@ -424,7 +557,7 @@ export function install(rt) {
       evict(book)
       return known
     }
-    const stat = !canWrite ? statOf(book) : undefined
+    const stat = !canWrite ? statOfLive(book) : undefined
     if (known !== undefined && !canWrite) {
       const currentSize = stat?.size ?? -1
       const sameFile = stat !== undefined && stat.ino !== 0 && stat.ino === known.ino && stat.dev === known.dev
@@ -516,6 +649,9 @@ export function install(rt) {
             assertWriteLease(lease, `ledger:${book}`)
             outcome = createExclusiveSync(pathOf(book), payload)
           } catch (error) {
+            // A failure after the link/rename still published the book; the unconfirmed
+            // entry joins the owed generations as in the async import path.
+            notePublish()
             rt.warn('ds-bot: ledger %s could not be started from earlier messages: %s', book, error?.message ?? error)
           }
           if (outcome === 'created') {
@@ -525,7 +661,17 @@ export function install(rt) {
             dev = writtenStat?.dev ?? 0
           } else if (outcome === 'exists') {
             // Another path created the book concurrently; discard temp import and
-            // read the canonical on-disk book file instead.
+            // read the canonical on-disk book file instead. The foreign creation is a
+            // publication this host never confirmed: it joins the owed generations and
+            // the directory barrier is paid here, synchronously, before the records are
+            // trusted. A barrier failure cannot claim durability — the entry is still
+            // cached (the data is genuinely on disk) and confirmations retry the payment.
+            notePublish()
+            try {
+              syncLedgerDirSync()
+            } catch (barrierError) {
+              rt.warn('ds-bot: ledger %s directory barrier could not be confirmed: %s', book, barrierError?.message ?? barrierError)
+            }
             let rereadFd
             try {
               rereadFd = openSync(pathOf(book), 'r')
@@ -604,7 +750,7 @@ export function install(rt) {
         evict(book)
         return currentKnown
       }
-      const fileStat = !writableNow ? await statOfAsync(book) : undefined
+      const fileStat = !writableNow ? await statOfLiveAsync(book) : undefined
       if (disposed || (dropGen.get(book) ?? 0) !== gen) return emptyEntry()
       if (currentKnown !== undefined && !writableNow && !writes() && books.get(book) === currentKnown) {
         const currentSize = fileStat?.size ?? -1
@@ -759,7 +905,12 @@ export function install(rt) {
                 importAborted = true
                 return
               }
-              if (await statOfAsync(book) !== undefined) {
+              // A file the queued drop is about to remove counts as absent here — the
+              // import must not bail out on a file that is going away; but a genuinely
+              // existing one aborts the import, and its publication joins the owed
+              // generations so confirmations do not claim it durable before it is.
+              if (await statOfLiveAsync(book) !== undefined) {
+                if (!dropInFlight.has(book)) notePublish()
                 importAborted = true
                 return
               }
@@ -780,10 +931,19 @@ export function install(rt) {
               try {
                 const outcome = await createExclusiveAsync(pathOf(book), payload, guard)
                 if (outcome !== 'created') {
+                  // 'exists' means another writer published the book: a publication this
+                  // host never confirmed. It joins the owed generations; the barrier is
+                  // paid by confirmations and by the next write before either succeeds.
+                  if (outcome === 'exists') notePublish()
                   importAborted = true
                   return
                 }
               } catch (writeError) {
+                // createExclusiveAsync publishes the book before its directory fsync:
+                // a failure that late still leaves the entry on disk, unconfirmed by
+                // anyone. It joins the owed generations so no confirmation reports the
+                // book durable before the barrier is actually paid.
+                notePublish()
                 if (writeError?.code === 'ESUPERSEDED' || writeError?.code === 'ELOCKLOST' || writeError?.code === 'bot/read-only') {
                   importAborted = true
                   return
@@ -876,13 +1036,48 @@ export function install(rt) {
     if (entry.pendingImport !== undefined && books.get(book) !== entry && canWrite) {
       setBook(book, entry)
     }
-    entry.records.push(record)
-    noteAdded(book, [record])
-    if (Number.isInteger(record.seq)) entry.bySeq.set(record.seq, record)
-    if (entry.view !== undefined) note(entry.view, record, entry.records.length - 1)
     const useLease = leaseAware()
-    if (!canWrite && !useLease) return record
     const lease = useLease ? rt.teamWriteLease() : undefined
+    // A record whose append wrote its complete line but whose fsync never confirmed keeps
+    // its memory and an unconfirmed marker instead of rolling back. Sending that same
+    // record object again must not append a second copy — the line is already in the
+    // file — so the resend dedupes by the record's identity and only re-confirms what is
+    // on disk: a file fsync plus the directory barriers, no second write.
+    const resend = entry.unconfirmed?.has(record) === true
+    if (!resend) {
+      entry.records.push(record)
+      noteAdded(book, [record])
+      if (Number.isInteger(record.seq)) entry.bySeq.set(record.seq, record)
+      if (entry.view !== undefined) note(entry.view, record, entry.records.length - 1)
+    }
+    if (!canWrite && !useLease) return record
+    if (resend) {
+      const confirmRun = (writing.get(book) ?? Promise.resolve()).then(async () => {
+        assertWriteLease(lease, `ledger:${book}`)
+        await mkdirDurable()
+        if (entry.unconfirmed?.has(record) === true) {
+          await confirmBookFile(book)
+          entry.unconfirmed?.delete(record)
+        } else {
+          // A rewrite, eviction, or an earlier confirmation settled it in the meantime;
+          // only the directory barriers can still be owed.
+          await ensureDirSync()
+        }
+      })
+      const confirmCurrent = confirmRun.catch((error) => {
+        rt.warn('ds-bot: a record of %s was not confirmed: %s', book, error?.message ?? error)
+      }).finally(() => {
+        if (writing.get(book) === confirmCurrent) {
+          writing.delete(book)
+          evict()
+        }
+        if (lastWrite.get(book) === confirmRun) lastWrite.delete(book)
+      })
+      lastWrite.set(book, confirmRun)
+      writing.set(book, confirmCurrent)
+      evict(book)
+      return record
+    }
     let addedBytes = 0
     let touchedDisk = false
     let landed = false
@@ -896,6 +1091,7 @@ export function install(rt) {
           err.code = 'EBUSY'
           throw err
         }
+        if (outcome === 'exists') notePublish()
         const st = await statOfAsync(book)
         if (st !== undefined) {
           const delta = st.size - entry.bytes
@@ -909,27 +1105,93 @@ export function install(rt) {
       }
       await mkdirDurable()
       assertWriteLease(lease, `ledger:${book}`)
+      // No write may publish while an earlier publication (or the mkdir chain) still owes
+      // its directory fsync: pay the outstanding barriers before touching the disk.
+      await ensureDirSync()
       // Construct the line inside the serialized queue so if a prior write failed
       // and set `entry.torn = true`, this write prepends `\n` instead of fusing lines.
       const line = `${entry.torn ? '\n' : ''}${JSON.stringify(record)}\n`
       entry.torn = false
       addedBytes = Buffer.byteLength(line)
+      // The length the file held before this append, measured on the disk itself when
+      // the cache does not know it (a fresh or recovered book): the repair of a partial
+      // write cuts back to exactly this, never to a stale cache size.
+      let preSize = entry.size
+      if (preSize < 0) {
+        const st = await statOfAsync(book)
+        preSize = st?.size ?? -1
+      }
       // appendFile creates the file when it is missing: the book file itself is a new
       // directory entry then, so the directory needs an fsync after the append too.
-      const fileMissing = entry.size < 0
-      entry.size = (entry.size < 0 ? 0 : entry.size) + addedBytes
+      const fileMissing = preSize < 0
+      entry.size = (fileMissing ? 0 : preSize) + addedBytes
       entry.bytes += addedBytes
       if (books.get(book) === entry) totalBytes += addedBytes
       touchedDisk = true
       // `flush: true` fsyncs the file before the write resolves: without it a power loss
       // can drop records `flush()`/`written()` already confirmed.
-      await appendFile(pathOf(book), line, { encoding: 'utf8', flush: true })
+      try {
+        await appendFile(pathOf(book), line, { encoding: 'utf8', flush: true })
+      } catch (writeError) {
+        // The append failed, but the file may hold anything from nothing to the complete
+        // line. Rolling memory back blindly diverges it from the disk and writes the line
+        // a second time when the record is sent again, so inspect what actually landed.
+        let actualSize = -1
+        try {
+          actualSize = (await stat(pathOf(book))).size
+        } catch { /* genuinely absent or unreadable */ }
+        if (fileMissing && actualSize >= 0) notePublish()
+        // The length the file held before this append: for a file this write was about
+        // to create that is zero, not the unknown-size marker.
+        const preLen = preSize >= 0 ? preSize : 0
+        if (actualSize === preLen + addedBytes) {
+          const lineBuffer = Buffer.from(line, 'utf8')
+          let tailMatches = false
+          let fh
+          try {
+            fh = await openFile(pathOf(book), 'r')
+            const tail = Buffer.alloc(addedBytes)
+            let offset = 0
+            while (offset < addedBytes) {
+              const { bytesRead } = await fh.read(tail, offset, addedBytes - offset, preLen + offset)
+              if (bytesRead === 0) break
+              offset += bytesRead
+            }
+            tailMatches = offset === addedBytes && tail.equals(lineBuffer)
+          } catch { /* unreadable: not the complete line */ } finally {
+            await fh?.close().catch(() => {})
+          }
+          if (tailMatches) {
+            // Complete write, unconfirmed flush: the line is fully on disk and only its
+            // fsync never reported success. Memory keeps the record (rolling it back
+            // would write it twice on the resend) and the record is marked unconfirmed:
+            // a resend of the same object re-confirms instead of re-appending.
+            if (entry.unconfirmed === undefined) entry.unconfirmed = new Map()
+            entry.unconfirmed.set(record, preLen + addedBytes)
+            landed = true
+            throw writeError
+          }
+        }
+        // Nothing landed, or part of the line did: cut the file back to exactly what it
+        // held before this append and flush the repaired tail, so neither half a line nor
+        // unaccounted bytes ride the book when the record is written again.
+        if (actualSize > preLen && (preSize >= 0 || fileMissing)) {
+          try {
+            await truncate(pathOf(book), preLen)
+            await syncFile(pathOf(book))
+          } catch (repairError) {
+            rt.warn('ds-bot: ledger %s could not be repaired after a partial write: %s', book, repairError?.message ?? repairError)
+          }
+        }
+        throw writeError
+      }
       // The complete line is on disk now. When the directory fsync after it fails, the
       // write still rejects (the new file's entry is not confirmed durable) but memory
       // must keep the record: rolling it back would diverge memory from disk and write
       // the line a second time when it is sent again.
       landed = true
-      if (fileMissing) await syncDir(dir)
+      if (fileMissing) notePublish()
+      if (mkdirDebt.size > 0 || dirSyncOwed()) await ensureDirSync()
     })
     const current = run.catch((error) => {
       rt.warn('ds-bot: a record of %s was not written: %s', book, error?.message ?? error)
@@ -967,10 +1229,18 @@ export function install(rt) {
     return record
   }
 
-  // Everything appended so far is on disk.
+  // Everything appended so far is on disk — and crash-durable: before flush confirms
+  // anything, the directory barriers owed by earlier publications are paid. A barrier
+  // that cannot be paid fails the confirmation instead of silently confirming entries a
+  // power loss can still lose.
   const flush = async (book) => {
-    if (book !== undefined) return writing.get(book)
+    if (book !== undefined) {
+      await writing.get(book)
+      if (mkdirDebt.size > 0 || dirSyncOwed()) await ensureDirSync()
+      return
+    }
     await Promise.all(writing.values())
+    if (mkdirDebt.size > 0 || dirSyncOwed()) await ensureDirSync()
   }
 
   // Prepends earlier records before what the book already holds, once, oldest first.
@@ -993,7 +1263,9 @@ export function install(rt) {
     // prepend's own rewrite (or, when this host only reads, by nobody — consistent with
     // the rest of memory on a host that writes nothing).
     noteAdded(book, added)
-    entry.records = [...added, ...entry.records]
+    // Concatenated element by element, never spread: `[...a, ...b]` builds a spread
+    // argument list and throws RangeError on very large books before anything can react.
+    entry.records = added.concat(entry.records)
     entry.view = undefined
     for (const record of added) entry.bySeq.set(record.seq, record)
     const useLease = leaseAware()
@@ -1022,12 +1294,16 @@ export function install(rt) {
             err.code = 'EBUSY'
             throw err
           }
+          if (outcome === 'exists') notePublish()
           entry.pendingImport = undefined
         }
         wasTorn = entry.torn
         const snapshot = entry.records.filter(record => !excluded.has(record)).map(record => `${JSON.stringify(record)}\n`).join('')
         await mkdirDurable()
         assertWriteLease(lease, `ledger:${book}`)
+        // No write may publish while an earlier publication (or the mkdir chain) still
+        // owes its directory fsync: pay the outstanding barriers before touching the disk.
+        await ensureDirSync()
         const temp = `${pathOf(book)}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
         try {
           // Flushed before the rename: after a crash or power loss, a renamed file whose
@@ -1035,6 +1311,10 @@ export function install(rt) {
           await writeFileFlushed(temp, snapshot, 'utf8')
           assertWriteLease(lease, `ledger:${book}`)
           await replaceFile(temp, pathOf(book), () => assertWriteLease(lease, `ledger:${book}`), { sync: useLease })
+          // The rename replaced the directory entry: without a directory fsync a power
+          // loss can still roll the book back to the pre-rename inode, so the publication
+          // joins the owed generations before anything else can confirm it.
+          notePublish()
           // The rewrite is published now: bookkeeping commits before the directory fsync
           // so a failure of that fsync leaves memory consistent with what is on disk.
           // The write still rejects then (the entry is not confirmed durable) but memory
@@ -1043,14 +1323,15 @@ export function install(rt) {
           landed = true
           touchedDisk = true
           entry.torn = false
+          // The rewritten file replaces everything that was in it: unconfirmed markers
+          // from before the rewrite refer to bytes that no longer exist.
+          entry.unconfirmed = undefined
           const nextBytes = Buffer.byteLength(snapshot)
           deltaBytes = nextBytes - entry.bytes
           if (books.get(book) === entry) totalBytes += deltaBytes
           entry.size = nextBytes
           entry.bytes = nextBytes
-          // The rename replaced the directory entry: without a directory fsync a power
-          // loss can still roll the book back to the pre-rename inode.
-          await syncDir(dir)
+          if (mkdirDebt.size > 0 || dirSyncOwed()) await ensureDirSync()
         } catch (error) {
           await unlink(temp).catch(() => {})
           throw error
@@ -1187,13 +1468,37 @@ export function install(rt) {
               deduped.push(record)
             }
           }
-          if (existingOnDisk && deduped.length === 0 && transform === undefined) return true
-          const combined = deduped.length > 0 ? [...deduped, ...current] : current
+          // A success the rewrite does not publish anything for — every incoming record
+          // already on disk, a no-op transform, nothing to write — still reports durable
+          // records, so the owed directory barriers must be paid first; and the wait for
+          // that payment is a window in which drop() can remove the book underneath the
+          // merge, so the drop generation and the lease are re-validated after it before
+          // `true` confirms anything.
+          const confirmWithoutWriting = () => {
+            if (mkdirDebt.size === 0 && !dirSyncOwed()) return true
+            return ensureDirSync().then(
+              () => leaseOk() && (dropGen.get(book) ?? 0) === gen,
+              () => false,
+            )
+          }
+          if (existingOnDisk && deduped.length === 0 && transform === undefined) return await confirmWithoutWriting()
+          // Concatenated element by element, never spread: spreading a very large
+          // coverage into an argument list throws RangeError before the rewrite even
+          // reaches the disk, after which nothing about the book could be prepared.
+          const combined = deduped.length > 0 ? deduped.concat(current) : current
           const merged = transform === undefined ? combined : combined.map(transform)
-          if (existingOnDisk && deduped.length === 0 && merged.every((record, i) => record === current[i])) return true
-          if (merged.length === 0) return true
+          if (existingOnDisk && deduped.length === 0 && merged.every((record, i) => record === current[i])) return await confirmWithoutWriting()
+          if (merged.length === 0) return await confirmWithoutWriting()
           const snapshot = merged.map(record => `${JSON.stringify(record)}\n`).join('')
           await mkdirDurable()
+          if (!leaseOk() || (dropGen.get(book) ?? 0) !== gen) return false
+          // No write may publish while an earlier publication (or the mkdir chain) still
+          // owes its directory fsync.
+          try {
+            await ensureDirSync()
+          } catch {
+            return false
+          }
           if (!leaseOk() || (dropGen.get(book) ?? 0) !== gen) return false
           const temp = `${pathOf(book)}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
           // Commit memory in place, positionally, atomically with the rename: the merged
@@ -1209,11 +1514,15 @@ export function install(rt) {
           // excluded record is preserved where it sits, and a record matching neither
           // (which the invariant says cannot exist) is dropped rather than kept next to
           // its transformed replacement.
+          // Everything that can throw — the transform, the serialization, and the
+          // merged array construction — is already behind us at this point: the
+          // publication callback only commits state prepared before the rename. The
+          // arrays are concatenated element by element, never spread: `push(...merged)`
+          // and `unshift(...merged)` build a spread argument list and throw RangeError
+          // on a large book (180k records), which inside the zero-yield rename window
+          // would tear the publication away from its memory commit.
           const nextBytes = Buffer.byteLength(snapshot)
-          let committed = false
           const commitMemory = () => {
-            if (committed) return
-            committed = true
             const live = books.get(book)
             if (live !== undefined && !live.readOnly) {
               const next = []
@@ -1227,11 +1536,16 @@ export function install(rt) {
                 if (coveredAt >= current.length || record !== current[coveredAt]) continue
                 if (!inserted) {
                   inserted = true
-                  next.push(...merged)
+                  for (const record of merged) next.push(record)
                 }
                 coveredAt += 1
               }
-              if (!inserted) next.unshift(...merged)
+              if (!inserted) {
+                const rest = merged.slice()
+                for (const record of next) rest.push(record)
+                next.length = 0
+                for (const record of rest) next.push(record)
+              }
               totalBytes += nextBytes - live.bytes
               live.records = next
               live.bySeq = index(next)
@@ -1239,6 +1553,9 @@ export function install(rt) {
               live.size = nextBytes
               live.bytes = nextBytes
               live.torn = false
+              // The rewritten file replaces everything that was in it: unconfirmed
+              // markers from before the rewrite refer to bytes that no longer exist.
+              live.unconfirmed = undefined
               touch(book, live)
               evict(book)
             } else {
@@ -1281,8 +1598,13 @@ export function install(rt) {
             await replaceFile(temp, pathOf(book), guard, { sync: true, onReplaced: commitMemory })
             // The rename replaced the directory entry, as in prepend's rewrite: a power
             // loss without a directory fsync can roll the book back to the old inode, so
-            // `true` (every record confirmed on disk) must wait for it.
-            await syncDir(dir)
+            // the publication joins the owed generations and `true` (every record
+            // confirmed on disk) must wait for the barrier. The wait itself is a window
+            // in which drop() can remove the book, so the drop generation and the lease
+            // are re-validated after it before `true` confirms anything.
+            notePublish()
+            if (mkdirDebt.size > 0 || dirSyncOwed()) await ensureDirSync()
+            if (!leaseOk() || (dropGen.get(book) ?? 0) !== gen) return false
           } catch (error) {
             if (error?.code === 'EREMERGE' && retries < 2) {
               await unlink(temp).catch(() => {})
@@ -1297,7 +1619,6 @@ export function install(rt) {
             if (error?.code === 'ESUPERSEDED' || error?.code === 'EREMERGE' || error?.code === 'ELOCKLOST' || error?.code === 'bot/read-only') return false
             throw error
           }
-          if (!committed) commitMemory()
           return true
         }
       } finally {
@@ -1331,12 +1652,14 @@ export function install(rt) {
     }
     lastWrite.delete(book)
     if (!writes()) return
+    dropInFlight.add(book)
     const lease = leaseAware() ? rt.teamWriteLease() : undefined
     const run = (writing.get(book) ?? Promise.resolve()).then(() => {
       assertWriteLease(lease, `ledger:${book}`)
       return rm(pathOf(book), { force: true })
     })
     const current = run.catch(() => {}).finally(() => {
+      dropInFlight.delete(book)
       if (writing.get(book) === current) {
         writing.delete(book)
         evict()
@@ -1354,8 +1677,18 @@ export function install(rt) {
     prepend,
     mergeRecords,
     flush,
-    // Rejects when the last record of the book did not reach the disk.
-    written: book => lastWrite.get(book) ?? Promise.resolve(),
+    // Rejects when the last record of the book did not reach the disk — or when the
+    // directory barriers its publication still owes cannot be confirmed.
+    written: (book) => {
+      const tail = lastWrite.get(book)
+      if (tail === undefined) {
+        if (mkdirDebt.size === 0 && !dirSyncOwed()) return Promise.resolve()
+        return ensureDirSync()
+      }
+      return tail.then(() => {
+        if (mkdirDebt.size > 0 || dirSyncOwed()) return ensureDirSync()
+      })
+    },
     drop,
     records: book => open(book).records,
     record: (book, seq) => open(book).bySeq.get(seq),

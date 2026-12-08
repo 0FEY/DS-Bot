@@ -76,7 +76,12 @@ export async function syncFile(filePath) {
   }
 }
 
-const DIR_SYNC_UNSUPPORTED = new Set(['EINVAL', 'EBADF', 'EISDIR', 'EROFS', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'])
+// Only codes that genuinely mean "this platform/filesystem cannot fsync a
+// directory" degrade quietly. `EROFS` is NOT one of them: when it surfaces here
+// the volume turned read-only with the flush still owed, so durability is lost
+// and the caller must know. `EBADF` is not either: it means the descriptor is
+// invalid, a bug in the caller, never a platform limitation.
+const DIR_SYNC_UNSUPPORTED = new Set(['EINVAL', 'EISDIR', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'])
 
 /**
  * Flushes directory-entry metadata for `dirPath` so recent creates, renames,
@@ -84,9 +89,10 @@ const DIR_SYNC_UNSUPPORTED = new Set(['EINVAL', 'EBADF', 'EISDIR', 'EROFS', 'ENO
  *
  * Platform durability limit: on POSIX (macOS, Linux), opening a directory
  * read-only and calling `fsync(2)` persists directory entries. Genuine
- * unsupported-fsync codes (`EINVAL`, `EBADF`, `EROFS`, `ENOTSUP`, `EOPNOTSUPP`,
+ * unsupported-fsync codes (`EINVAL`, `EISDIR`, `ENOTSUP`, `EOPNOTSUPP`,
  * `ENOSYS`) are tolerated while real permission and I/O errors (`EACCES`,
- * `EPERM`, `EIO`, `ENOENT`, etc.) propagate. On Windows, Node's `fs.open`
+ * `EPERM`, `EIO`, `ENOENT`, ...) and durability-losing or caller-bug codes
+ * (`EROFS`, `EBADF`) propagate. On Windows, Node's `fs.open`
  * cannot open directories with `O_RDONLY` for `FlushFileBuffers` (failing with
  * `EISDIR`/`EPERM`/`EACCES`), so `syncDir` returns early as a no-op and
  * durability on Windows is limited to file-data flushes (`writeFileFlushed`,
@@ -116,10 +122,11 @@ export async function syncDir(dirPath) {
  * Synchronous counterpart of `syncDir`, for writers that publish with `linkSync`/
  * `renameSync` on the JS thread. Same POSIX semantics: real permission and I/O
  * errors (`EACCES`, `EPERM`, `EIO`, `ENOENT`, ...) propagate so the caller knows
- * its publication is not crash-durable, while platforms that cannot fsync a
- * directory (`EINVAL`, `EBADF`, `EISDIR`, `EROFS`, `ENOTSUP`, `EOPNOTSUPP`,
- * `ENOSYS`) degrade to the file-data flush alone. No-op on Windows, exactly like
- * `syncDir`.
+ * its publication is not crash-durable — `EROFS` (the volume can no longer
+ * accept the owed flush) and `EBADF` (invalid descriptor, a caller bug) included —
+ * while platforms that cannot fsync a directory (`EINVAL`, `EISDIR`, `ENOTSUP`,
+ * `EOPNOTSUPP`, `ENOSYS`) degrade to the file-data flush alone. No-op on Windows,
+ * exactly like `syncDir`.
  */
 export function syncDirSync(dirPath) {
   assertFilePath(dirPath, 'syncDirSync')
