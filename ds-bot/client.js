@@ -32943,7 +32943,7 @@ var latestTurnOf = (list, part) => {
 };
 function lastTurnFailed(bot, latestTurn) {
   if (bot === void 0) return false;
-  if (bot.blocked !== void 0) return true;
+  if (bot.blocked != null && bot.blocked.roomId === void 0) return true;
   const failure = bot.failures?.[currentPart(bot)];
   if (failure === void 0) return false;
   return !(failure.turn >= 1 && latestTurn > failure.turn);
@@ -35610,7 +35610,10 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     saveProvider: (body) => after(call2("provider-save", body)),
     removeProvider: (provider) => after(call2("provider-remove", { provider })),
     // After a failed turn: the Bot answers the user's last unanswered message, which is never sent again.
-    resume: (botId) => after(call2("resume", { botId })),
+    resume: (botId, target) => {
+      const sessionId = typeof target === "string" ? target : target?.sessionId;
+      return after(call2("resume", { botId, ...sessionId === void 0 ? {} : { sessionId }, ...target?.roomId === void 0 ? {} : { roomId: target.roomId } }));
+    },
     // Escape hatch when continuous context overflow prevents auto-switching, or manual `/new-part`.
     newPart: (botId, sessionId, options) => after(call2("new-part", {
       botId,
@@ -39785,12 +39788,9 @@ html:not([data-windows-titlebar]) .bt-title-toggle{position:fixed;left:12px;top:
 /* The indent of earlier rows comes out of their line, so their toolbar keeps its 82px too. */
 .bt-astack[data-lead]>.bt-msg:not(:last-child)>.bt-msg-line{max-width:calc(100% - 30px)}
 .bt-tools{position:absolute;bottom:5px;z-index:0;left:100%;margin-left:6px;display:flex;gap:2px;opacity:0;visibility:hidden;transition:opacity .12s ease,visibility .12s}
-/* The hover bridge spans only the 6px gap (plus a little overlap) between the
-   bubble's edge and the toolbar: wider, it sits over the bubble's tail and
-   blocks text selection and link clicks there. Its z-index:-1 only stays under
-   the toolbar, not under the full-width .bt-astack, because z-index:0 above
-   gives the toolbar its own stacking context. */
-.bt-tools::after{content:"";position:absolute;top:-8px;bottom:-8px;right:100%;width:10px;z-index:-1}
+/* A below-message toolbar bridges only its 2px gap. The bridge stays under the
+   toolbar in its stacking context, clear of the message text and reactions. */
+.bt-tools::after{position:absolute;inset:-2px 0 auto;height:2px;z-index:-1}
 .bt-msg:hover>.bt-msg-line>.bt-tools,.bt-msg:focus-within>.bt-msg-line>.bt-tools,.bt-tools[data-open]{opacity:1;visibility:visible}
 /* The flat layout: a Bot's text has no bubble and takes its own share of the column
    (the whole of it unless set). The toolbar hangs below the message's bottom right,
@@ -39801,7 +39801,16 @@ body[data-bt-layout=flat] .bt-msg{position:relative}
 body[data-bt-layout=flat] .bt-msg-line{position:static}
 body[data-bt-layout=flat] .bt-bubble{background:none;padding:0;border-radius:0}
 body[data-bt-layout=flat] .bt-tools{top:100%;bottom:auto;right:0;left:auto;margin-left:0;margin-top:2px;transform:none;padding:2px;border-radius:999px;background:var(--bt-card);box-shadow:inset 0 0 0 .5px var(--bt-line-2),0 4px 14px rgba(0,0,0,.14)}
-body[data-bt-layout=flat] .bt-tools::after{display:none}
+@media (hover:hover){
+  body[data-bt-layout=flat] .bt-tools::after{content:""}
+  .bt-astack>.bt-msg:has(+.bt-utime:hover){z-index:2}
+  .bt-astack>.bt-msg:has(+.bt-utime:hover)>.bt-msg-line>.bt-tools{opacity:1;visibility:visible}
+}
+/* Keep a diagonal approach within the already reserved toolbar gutter. The row
+   must be active first so empty space cannot reveal another message's tools. */
+@media (hover:hover) and (width > 640px){
+  body:not([data-bt-layout=flat]) .bt-msg:is(:hover,:has(+.bt-utime:hover)):not(.bt-exchange *)>.bt-msg-line:has(>.bt-tools)::after{content:"";position:absolute;inset:0 auto 0 100%;width:82px;z-index:-1}
+}
 /* Flat layout and touch both hang the toolbar below a position:relative message.
    The next message is position:relative too, so it paints over that toolbar and
    takes the tap. The active message stays above its neighbors. */
@@ -40452,7 +40461,6 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-msg{position:relative}
 .bt-msg-line{position:static}
 .bt-tools{top:100%;bottom:auto;left:auto;right:4px;margin-left:0;margin-top:2px;border-radius:999px;padding:2px;background:var(--bt-card);box-shadow:inset 0 0 0 .5px var(--bt-line-2),0 4px 14px rgba(0,0,0,.14)}
-.bt-tools::after{top:-6px;bottom:auto;left:0;right:0;width:auto;height:8px}
 .bt-bubble{max-width:100%;overflow-wrap:anywhere;word-break:break-word}
 .bt-group-msg,.bt-group-name{max-width:100%}
 .bt-q{width:100%;max-width:none;padding:12px 14px;border-radius:16px}
@@ -40462,6 +40470,9 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-q-opt-label,.bt-q .dv-q-label{white-space:normal;overflow-wrap:anywhere}
 .bt-dialog-log{padding-left:12px;padding-right:12px}
 .bt-exchange .bt-dialog-log{padding-left:12px;padding-right:12px}
+}
+@media (hover:hover) and (max-width:640px){
+  .bt-tools::after{content:""}
 }
 .bt-to-bottom{position:absolute;left:50%;bottom:calc(var(--bt-composer-h,64px) + 8px);transform:translateX(-50%);z-index:10;width:36px;height:36px;padding:0;border:0;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;background:var(--bt-glass-bg);-webkit-backdrop-filter:blur(16px) saturate(180%);backdrop-filter:blur(16px) saturate(180%);color:var(--bt-ink);box-shadow:inset 0 0 0 .5px var(--bt-glass-rim),var(--bt-glass-shadow);cursor:pointer;animation:bt-tobottom-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-veil-in .16s ease-out;transition:background-color .12s ease,${spring(SPRING_TAP, "scale")}}
 .bt-to-bottom:hover{background:color-mix(in srgb,var(--bt-ink) 4%,var(--bt-main))}
@@ -57039,11 +57050,28 @@ function TechnicalDetails({ facts: facts2 }) {
     (0, import_react48.createElement)("button", { type: "button", className: "bt-mini bt-fail-copy", onClick: copy2 }, copied ? (0, import_react48.createElement)(CheckIcon) : (0, import_react48.createElement)(CopyIcon), copied ? t("Copied") : t("Copy"))
   );
 }
-var FAILURE_ROSTER_FIELDS = ["byId", "models", "defaultModel", "exchangeTurns"];
+var FAILURE_ROSTER_FIELDS = ["byId", "rooms", "models", "defaultModel", "exchangeTurns"];
+function blockedForFailure(bot, code, sessionId) {
+  const blocked = bot?.blocked;
+  return blocked != null && blocked.code === code && (blocked.sessionId === void 0 || blocked.sessionId === sessionId) ? blocked : void 0;
+}
+function retryShownForFailure(bot, code, sessionId) {
+  const blocked = CREDENTIAL_CODES.has(code) && bot?.blocked?.code === code ? bot.blocked : blockedForFailure(bot, code, sessionId);
+  return retryShown(code, blocked);
+}
+function groupFailureOwner(roster, sessionId) {
+  for (const room2 of roster.rooms ?? []) {
+    const member = Object.entries(room2.memberSessions ?? {}).find(([, current2]) => current2 === sessionId);
+    if (member !== void 0) return { bot: roster.byId?.[member[0]], roomId: room2.id };
+  }
+  return void 0;
+}
 function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
   const roster = useRosterPick(useRoster, FAILURE_ROSTER_FIELDS);
   const failRow = node?.data ?? {};
-  const bot = roster.byId?.[sessionId];
+  const chatBot = roster.byId?.[sessionId];
+  const groupOwner = chatBot === void 0 ? groupFailureOwner(roster, sessionId) : void 0;
+  const bot = chatBot ?? groupOwner?.bot;
   const host = bot?.failures?.[sessionId];
   const data = host !== void 0 && host.turn === failRow.turn ? { ...failRow, ...host } : failRow;
   const later = useTurnClock((state) => Object.keys(state[sessionId] ?? {}).some((turn) => Number(turn) > data.turn));
@@ -57055,13 +57083,13 @@ function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
   const [switching, setSwitching] = (0, import_react48.useState)("idle");
   const [error, setError] = (0, import_react48.useState)("");
   const [joining, setJoining] = (0, import_react48.useState)(null);
-  const blocked = bot?.blocked?.code === data.code ? bot.blocked : void 0;
+  const blocked = blockedForFailure(bot, data.code, sessionId);
   const provider = blocked?.provider ?? host?.provider ?? providerOf(bot, roster);
   const status = data.status ?? blocked?.status;
   const text = failureText(data.code, { name: bot?.name ?? t("This Bot"), provider: providerName(roster, provider), status });
   const reason = shouldShowProviderReason(data.code, status) ? extractProviderReason(data.message, data.code, status) : "";
   const facts2 = failureFacts(data, blocked);
-  const current2 = bot !== void 0 && currentPart(bot) === sessionId && !later;
+  const current2 = bot !== void 0 && (currentPart(bot) === sessionId || groupOwner !== void 0) && !later;
   const moveToAccount = () => {
     const model = accountModel(roster);
     if (model === void 0) {
@@ -57134,12 +57162,12 @@ function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
   const repeatedCount = Number.isInteger(data.consecutive) ? data.consecutive : 1;
   const repeatedCleanPart = !fixes.includes("new-part") && repeatedCount >= 2 && isConsecutiveRecoverableCode(data.code, status) && typeof actions.newPart === "function";
   const asked = isHiddenTurn(roster, sessionId, data.turn);
-  const retrying = !asked && typeof actions.resume === "function" && retryShown(data.code, blocked);
+  const retrying = !asked && typeof actions.resume === "function" && retryShownForFailure(bot, data.code, sessionId);
   const retryFirst = retrying && (fixes.length === 0 || CREDENTIAL_CODES.has(data.code));
   const resume = () => {
     setRetry("busy");
     setError("");
-    void Promise.resolve(actions.resume(bot.id)).then(() => setRetry("sent"), (failure) => {
+    void Promise.resolve(actions.resume(bot.id, { sessionId, roomId: groupOwner?.roomId })).then(() => setRetry("sent"), (failure) => {
       setRetry("idle");
       setError(hostText(failure?.message ?? String(failure)));
     });
@@ -79160,7 +79188,7 @@ function Attention({ roster, actions, run: run2, view, setView, loaded, needsMod
       ),
       provider.key.writable && !readOnly ? (0, import_react88.createElement)(KeyEditor, { provider, apply: apply2, actions, compact: true }) : (0, import_react88.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => navigate("models") }, t("Open"))
     )),
-    // The fix card lives in the Bot's own chat, which opens behind Settings unless Settings closes first.
+    // Close Settings before opening the conversation that reported the failure.
     stuck.map((bot) => (0, import_react88.createElement)(
       "div",
       { key: `blocked:${bot.id}`, className: "bt-ov-alert" },
@@ -79173,7 +79201,7 @@ function Attention({ roster, actions, run: run2, view, setView, loaded, needsMod
       ),
       canOpen ? (0, import_react88.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => {
         actions.closeSettings?.();
-        actions.openSession(bot.id);
+        actions.openSession(bot.blocked.roomId ?? bot.id);
       } }, t("Open chat")) : null
     )),
     missing.length === 0 && needsModel ? (0, import_react88.createElement)(
@@ -87145,7 +87173,13 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
   (0, import_react103.useEffect)(() => {
     if (!quote || !inputActions) return;
     actions.clearQuote(quote.token);
-    const excerpt = quote.text.replace(/\s+/g, " ").trim();
+    const text = quote.text;
+    if (typeof text !== "string" || text.trim() === "") return;
+    if (typeof inputActions.insertQuote === "function") {
+      inputActions.insertQuote(text);
+      return;
+    }
+    const excerpt = text.replace(/\s+/g, " ").trim();
     insertIntoComposer(`> ${excerpt.length > 200 ? `${excerpt.slice(0, 200)}…` : excerpt}
 
 `);
@@ -89638,7 +89672,7 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
       return compact2("Continue", () => void run2(() => actions.resumeRoomPause(item.roomId)), busy);
     // The chat's own failure card holds every fix (a key, a sign-in, another model).
     case "blocked":
-      return compact2("Retry", () => void run2(() => actions.resume(item.botId)), busy);
+      return compact2("Retry", () => void run2(() => actions.resume(item.botId, { sessionId: item.sessionId, roomId: item.roomId })), busy);
     case "learning": {
       const proposal = (roster.learning?.[item.botId] ?? []).find((entry) => entry.id === item.ref);
       return proposal ? (0, import_react112.createElement)(ProposalCard, { proposal, actions, onFailure: () => {

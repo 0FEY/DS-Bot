@@ -331,7 +331,13 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
   useEffect(() => {
     if (!quote || !inputActions) return
     actions.clearQuote(quote.token)
-    const excerpt = quote.text.replace(/\s+/g, ' ').trim()
+    const text = quote.text
+    if (typeof text !== 'string' || text.trim() === '') return
+    if (typeof inputActions.insertQuote === 'function') {
+      inputActions.insertQuote(text)
+      return
+    }
+    const excerpt = text.replace(/\s+/g, ' ').trim()
     insertIntoComposer(`> ${excerpt.length > 200 ? `${excerpt.slice(0, 200)}…` : excerpt}\n\n`)
   }, [quote?.token])
   // The Reader's "Add to chat": text for this composer, put in once and kept beside what
