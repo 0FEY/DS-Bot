@@ -230,14 +230,16 @@ export const isToolHistoryInvalidMessage = (message) => {
   return text !== '' && TOOL_HISTORY_PATTERNS.some(pattern => pattern.test(text))
 }
 
-const NON_CONTEXT_LIMIT = /\b(?:rate[\s_-]*limit|tokens?\s+per\s+(?:minute|second|hour|day)|tpm|rpm|tpd|rpd|quota|output\s+tokens?\s+limit|completion\s+tokens?\s+limit)\b/i
+export const MIN_LEARNED_WINDOW = 1_024
+export const RATE_OR_QUOTA_LIMIT = /\b(?:rate[\s_-]*limit|tokens?\s+per\s+(?:minute|second|hour|day)|tpm|rpm|tpd|rpd|quota)\b/i
+export const STANDALONE_OUTPUT_TOKENS_LIMIT = /\b(?:output|completion)\s+tokens?\s+limit\b/i
 // Combined input+output overflow (e.g. "input length and max_tokens exceed context limit",
 // "max_tokens and input length exceed context limit") IS genuine context overflow; only
 // standalone output-parameter configuration errors are excluded.
 const INPUT_LENGTH_TERM = /\b(?:input(?:\s+(?:length|tokens?))?|prompt(?:\s+(?:length|tokens?))?|messages?)\b/i
 const OUTPUT_LIMIT_TERM = /\b(?:max[_\s-]?tokens|max[_\s-]?output[_\s-]?tokens|max[_\s-]?completion[_\s-]?tokens)\b/i
 const CONTEXT_LIMIT_TERM = /\b(?:context\s+(?:length|window|limit)|exceed(?:s|ed)?\s+(?:the\s+)?(?:model(?:'s)?\s+)?(?:maximum\s+)?context|too\s+many\s+(?:input|prompt|context)\s+tokens?)\b/i
-const COMBINED_IO_TOKENS_TERM = /\b(?:combined|total)\s+(?:input\s+(?:and|\+)\s+output|prompt\s+(?:and|\+)\s+completion)\s+tokens?\b/i
+export const COMBINED_IO_TOKENS_TERM = /\b(?:combined|total)\s+(?:input\s+(?:and|\+)\s+output|prompt\s+(?:and|\+)\s+completion)\s+tokens?\b/i
 const OUTPUT_CONFIG_LIMIT = /\b(?:max[_\s-]?tokens|max[_\s-]?output[_\s-]?tokens|max[_\s-]?completion[_\s-]?tokens)\b[^.\n;]{0,60}\b(?:too\s+(?:large|high|big)|exceed(?:s|ed)?|must\s+be\s+(?:at\s+most|less|<=)|invalid|out\s+of\s+range|greater\s+than|limit|>\s*\d)|\b(?:invalid|unsupported)\s+(?:value\s+for\s+)?[`'"]?(?:max_tokens|max_output_tokens|max_completion_tokens)[`'"]?|\b(?:output|completion)\s+tokens?\s+(?:limit|exceed(?:s|ed)?|too\s+large)\b/i
 const BYTE_PAYLOAD_LIMIT = /(?:^|\b)(?:413(?:\s|:|$|\))|http\s*413\b|status(?:\s+code)?\s*413\b)|(?<![a-z0-9_])request_too_large(?![a-z0-9_])|\b(?:payload|request\s+entity|entity|request\s+body|content|upload)\s+(?:is\s+)?too\s+large\b|\bfailed\s+to\s+buffer\s+the\s+request\s+body\b|\blength\s+limit\s+exceeded\b|\b(?:body|payload|request|content)\s+size\b[^.\n;]{0,40}\b(?:exceed(?:s|ed)?|limit|too\s+large)\b/i
 const CONTEXT_OVERFLOW_PATTERNS = [
@@ -253,9 +255,124 @@ const CONTEXT_OVERFLOW_PATTERNS = [
   /\breduce\s+the\s+length\s+of\s+the\s+messages\b/i,
 ]
 
+const RATE_UNIT_AFTER = /^\s*(?:tokens?\s+)?(?:per\s+(?:minute|second|hour|day|month)|\/\s*(?:min|minute|sec|second|s|m|h|hr|hour|day)\b|\b(?:tpm|rpm|tpd|rpd)\b)/i
+const NON_TOKEN_UNIT_AFTER = /^\s*(?:\)?\s*(?:bytes?|octets?|kib|mib|gib|kb|mb|gb|tb|characters?|chars?|codepoints?|words?|lines?|messages?|images?|files?|requests?|ms|sec(?:ond)?s?|min(?:ute)?s?)\b|b\b)/i
+const NON_TOKEN_UNIT_IN_MATCH = /\b(?:bytes?|octets?|kib|mib|gib|kb|mb|gb|tb|characters?|chars?)\b/i
+const RATE_LIMIT_TEXT = /\b(?:rate[\s_-]*limit|tpm|rpm|tpd|rpd|quota)\b/i
+const OUTPUT_LIMIT_TEXT = /\b(?:output|completion|max[_\s-]?output|max[_\s-]?completion|max_tokens)\b/i
+const SUM_EXCEEDS_AFTER = /^\s*\+\s*[\d,]+\s*>/
+
+const CONTEXT_WINDOW_LIMIT_PATTERNS = [
+  { regex: /(?:max(?:imum)?\s+)?context\s+(?:length|window|size)\s*(?:limit)?\s*(?:is|of|:|=|\()\s*([\d,]+)/gi, contextAnchored: true },
+  { regex: /\b(?:accepts?|allows?|supports?)\s+(?:at\s+most|up\s+to)\s+([\d,]+)\s+(?:combined|total)\s+(?:input\s+(?:and|\+)\s+output|prompt\s+(?:and|\+)\s+completion)\s+tokens?\b/gi, contextAnchored: true },
+  { regex: /\b(?:combined|total)\s+(?:input\s+(?:and|\+)\s+output|prompt\s+(?:and|\+)\s+completion)\s+tokens?\s+limit\s*(?:is|of|:|=|\()\s*([\d,]+)/gi, contextAnchored: true },
+  { regex: /\bcontext(?:\s+tokens?)?\s+limit\s*(?:is|of|:|=|\()\s*[\d,]+\s*\+\s*[\d,]+\s*>\s*([\d,]+)/gi, contextAnchored: true },
+  { regex: /\btokens?\s*>\s*([\d,]+)\s*(?:max(?:imum)?|limit|tokens?)/gi, contextAnchored: false },
+  { regex: /maximum\s+(?:number\s+of\s+)?(?:input\s+|prompt\s+|context\s+)?tokens?\s*(?:allowed|supported|permitted)?\s*(?:is|of|:|=|\()\s*([\d,]+)/gi, contextAnchored: false },
+  { regex: /\bcontext(?:\s+tokens?)?\s+limit\s*(?:is|of|:|=|\()\s*([\d,]+)/gi, contextAnchored: true },
+  { regex: /\b(?:(?:input|prompt)\s+)?tokens?\s+limit\s*(?:is|of|:|=|\()\s*([\d,]+)/gi, contextAnchored: false },
+  { regex: /\b(?:input|prompt)\s+limit\s*(?:is|of|:|=|\()\s*([\d,]+)\s*\)?\s*tokens?\b/gi, contextAnchored: false },
+  { regex: /\b(?:context|prompt|input|window)\b[^.\n;]{0,40}\blimit\s*(?:is|of|:|=)\s*([\d,]+)\s*tokens?\b/gi, contextAnchored: false },
+]
+
+const COMBINED_OUTPUT_RESERVE_PATTERNS = [
+  /\b(?:asks?\s+for|requested|requesting)\s+([\d,]+)\s+(?:output|completion)\s+tokens?\b/gi,
+  /\bmax[_\s-]?(?:output[_\s-]?|completion[_\s-]?)?tokens?\s*(?:is|of|:|=|\()\s*([\d,]+)/gi,
+]
+const PROVIDER_COMBINED_OUTPUT_RESERVE_PATTERNS = [
+  // Anthropic: "input length and `max_tokens` exceed context limit: 140000 + 65536 > 200000"
+  /\bcontext(?:\s+tokens?)?\s+limit\s*(?:is|of|:|=|\()\s*[\d,]+\s*\+\s*([\d,]+)\s*>\s*[\d,]+/gi,
+  // OpenAI / OpenRouter / DeepSeek: "(804619 in the messages, 384000 in the completion)"
+  /\b[\d,]+\s+in\s+(?:the\s+)?(?:messages?|prompt|input)\s*[,;]\s*([\d,]+)\s+in\s+(?:the\s+)?(?:completion|output)\b/gi,
+]
+const VLLM_COMBINED_OUTPUT_RESERVE_PATTERN = /\bmax[_\s-]?(?:completion[_\s-]?|output[_\s-]?)?tokens?['"`]?\s+is\s+too\s+large\s*[:=(]\s*([\d,]+)/gi
+const VLLM_CONTEXT_AND_INPUT = /\bmaximum\s+context\s+(?:length|window)\b/i
+const VLLM_INPUT_TOKENS = /\b[\d,]+\s+(?:input|prompt)\s+tokens?\b/i
+
+const parsePositiveTokens = (raw) => {
+  const value = Number(String(raw ?? '').replace(/,/g, ''))
+  return Number.isInteger(value) && value >= MIN_LEARNED_WINDOW ? value : undefined
+}
+
+const clausePrefixBefore = (text, index) => {
+  const start = Math.max(0, index - 40)
+  const raw = text.slice(start, index)
+  const breakAt = Math.max(raw.lastIndexOf('.'), raw.lastIndexOf(';'), raw.lastIndexOf('\n'))
+  return breakAt >= 0 ? raw.slice(breakAt + 1) : raw
+}
+
+// Extracts an explicit maximum context-window token limit reported by an LLM
+// provider inside an overflow error message (OpenAI, Anthropic, Gemini, vLLM,
+// Ollama, OpenRouter, DeepSeek, etc.). Avoids matching HTTP status codes,
+// byte/character payload limits, oversized input token counts, output/completion
+// limits, and rate/TPM limits.
+export function parseContextWindowLimit(message) {
+  const text = String(message ?? '')
+  if (text === '' || RATE_OR_QUOTA_LIMIT.test(text)) return undefined
+  for (const { regex, contextAnchored } of CONTEXT_WINDOW_LIMIT_PATTERNS) {
+    regex.lastIndex = 0
+    for (const match of text.matchAll(regex)) {
+      const parsed = parsePositiveTokens(match[1])
+      if (parsed === undefined) continue
+      if (NON_TOKEN_UNIT_IN_MATCH.test(match[0])) continue
+      const after = text.slice(match.index + match[0].length)
+      if (SUM_EXCEEDS_AFTER.test(after) || RATE_UNIT_AFTER.test(after) || NON_TOKEN_UNIT_AFTER.test(after)) continue
+      const span = `${clausePrefixBefore(text, match.index)}${match[0]}`
+      if (RATE_LIMIT_TEXT.test(span)) continue
+      if (!contextAnchored && OUTPUT_LIMIT_TEXT.test(span)) continue
+      return parsed
+    }
+  }
+  return undefined
+}
+
+// Extracts the requested output-token reservation reported inside a combined
+// input+output overflow error (gateway combined phrasing, Anthropic A + B > C,
+// OpenAI/OpenRouter/DeepSeek "(A in the messages, B in the completion)", or
+// vLLM/SGLang "max_tokens is too large: B ... maximum context length ... A input tokens").
+// Ignored for standalone output-limit or rate/quota messages.
+export function parseCombinedOutputReserve(message) {
+  const text = String(message ?? '')
+  if (text === '' || RATE_OR_QUOTA_LIMIT.test(text)) return undefined
+  if (COMBINED_IO_TOKENS_TERM.test(text)) {
+    for (const regex of COMBINED_OUTPUT_RESERVE_PATTERNS) {
+      regex.lastIndex = 0
+      for (const match of text.matchAll(regex)) {
+        const parsed = parsePositiveTokens(match[1])
+        if (parsed !== undefined) return parsed
+      }
+    }
+  }
+  for (const regex of PROVIDER_COMBINED_OUTPUT_RESERVE_PATTERNS) {
+    regex.lastIndex = 0
+    for (const match of text.matchAll(regex)) {
+      const parsed = parsePositiveTokens(match[1])
+      if (parsed !== undefined) return parsed
+    }
+  }
+  if (VLLM_CONTEXT_AND_INPUT.test(text) && VLLM_INPUT_TOKENS.test(text)) {
+    VLLM_COMBINED_OUTPUT_RESERVE_PATTERN.lastIndex = 0
+    for (const match of text.matchAll(VLLM_COMBINED_OUTPUT_RESERVE_PATTERN)) {
+      const parsed = parsePositiveTokens(match[1])
+      if (parsed !== undefined) return parsed
+    }
+  }
+  return undefined
+}
+
+export function isUnrecoverableCombinedOutputLimit(message) {
+  const text = String(message ?? '')
+  if (text === '') return false
+  const combinedLimit = parseContextWindowLimit(text)
+  const outputReserve = parseCombinedOutputReserve(text)
+  if (combinedLimit === undefined || outputReserve === undefined) return false
+  return outputReserve >= combinedLimit || combinedLimit - outputReserve < MIN_LEARNED_WINDOW
+}
+
 export function isOutputConfigLimitMessage(message) {
   const text = String(message ?? '')
   if (text === '') return false
+  if (isUnrecoverableCombinedOutputLimit(text)) return true
   if (COMBINED_IO_TOKENS_TERM.test(text)) return false
   if (INPUT_LENGTH_TERM.test(text) && OUTPUT_LIMIT_TERM.test(text) && CONTEXT_LIMIT_TERM.test(text)) return false
   return OUTPUT_CONFIG_LIMIT.test(text)
@@ -263,7 +380,9 @@ export function isOutputConfigLimitMessage(message) {
 
 export function isContextOverflowMessage(message) {
   const text = String(message ?? '')
-  if (text === '' || (NON_CONTEXT_LIMIT.test(text) && !COMBINED_IO_TOKENS_TERM.test(text)) || isOutputConfigLimitMessage(text)) return false
+  if (text === '' || RATE_OR_QUOTA_LIMIT.test(text)) return false
+  if (STANDALONE_OUTPUT_TOKENS_LIMIT.test(text) && !COMBINED_IO_TOKENS_TERM.test(text)) return false
+  if (isOutputConfigLimitMessage(text)) return false
   if (BYTE_PAYLOAD_LIMIT.test(text) && !/\btokens?\b/i.test(text)) return false
   return CONTEXT_OVERFLOW_PATTERNS.some(pattern => pattern.test(text))
 }

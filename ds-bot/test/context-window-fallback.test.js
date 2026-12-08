@@ -1636,3 +1636,216 @@ test('parts.js agent/request-error recovers from #3491 combined input+output HTT
   assert.equal(after.usable, 616_000)
   assert.equal(after.hard, 585_200)
 })
+
+test('rate/quota limits with combined token wording are never misclassified as context overflow or allowed to poison learned ceilings', async () => {
+  const rateMsg = 'Rate limit exceeded: 30,000 combined input and output tokens per minute limit reached'
+  const quotaMsg = 'Quota exceeded: total prompt and completion tokens limit is 1000000 per day'
+
+  for (const msg of [rateMsg, quotaMsg]) {
+    assert.equal(isContextOverflowMessage(msg), false, msg)
+    assert.notEqual(normalizeFailureCode({ code: 'HTTP_400', status: 400, message: msg }), 'CONTEXT_WINDOW_EXCEEDED', msg)
+    assert.equal(normalizeFailureCode({ code: 'INVALID_REQUEST', status: 400, message: msg }), 'INVALID_REQUEST', msg)
+    assert.equal(isTokenContextOverflow({ code: 'INVALID_REQUEST', status: 400, message: msg }), false, msg)
+    assert.equal(parseContextWindowLimit(msg), undefined, msg)
+    assert.equal(parseCombinedOutputReserve(msg), undefined, msg)
+  }
+
+  const ctx = fakeContext()
+  ctx.llm = { resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 }, defaultMaxTokens: 4_000 }) }
+  const rt = { ctx, config: {}, state: {} }
+  const cr = installContextRuntime(rt)
+  const route = { provider: 'gateway', model: 'rate-limited' }
+  const session = { id: 's-rate', requestHeader: () => ({ config: route }) }
+
+  assert.equal(cr.learnWindowCeiling(route, { code: 'INVALID_REQUEST', status: 400, message: rateMsg, lastInputTokens: 25_000 }), undefined)
+  assert.equal(cr.learnWindowCeiling(route, { code: 'INVALID_REQUEST', status: 400, message: quotaMsg, lastInputTokens: 25_000 }), undefined)
+  assert.equal(cr.learnedCeilingOf('gateway', 'rate-limited'), undefined)
+  assert.equal((await cr.resolveWindow(session)).window, 1_000_000)
+})
+
+test('unrecoverable combined overflow where requested output >= combined limit is classified as output config error', () => {
+  const unrecoverable = 'This model configuration accepts at most 128000 combined input and output tokens. However, your request has 120 input tokens and asks for 200000 output tokens.'
+  assert.equal(parseContextWindowLimit(unrecoverable), 128_000)
+  assert.equal(parseCombinedOutputReserve(unrecoverable), 200_000)
+  assert.equal(isOutputConfigLimitMessage(unrecoverable), true)
+  assert.equal(isContextOverflowMessage(unrecoverable), false)
+  assert.equal(normalizeFailureCode({ code: 'INVALID_REQUEST', status: 400, message: unrecoverable }), 'INVALID_REQUEST')
+  assert.equal(isTokenContextOverflow({ code: 'INVALID_REQUEST', status: 400, message: unrecoverable }), false)
+
+  const ctx = fakeContext()
+  const cr = installContextRuntime({ ctx, config: {}, state: {} })
+  assert.equal(cr.learnWindowCeiling({ provider: 'gateway', model: 'bad-max-tokens' }, {
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: unrecoverable,
+    lastInputTokens: 120,
+  }), undefined)
+  assert.equal(cr.learnedCeilingOf('gateway', 'bad-max-tokens'), undefined)
+})
+
+test('linesForSession clamps usable/hard/check to learned input ceiling when learned reserve exceeds half the window', async () => {
+  const ctx = fakeContext()
+  ctx.llm = {
+    resolveModelInfo: async () => ({ context: { contextWindow: 200_000 }, defaultMaxTokens: 4_000 }),
+  }
+  const cr = installContextRuntime({ ctx, config: { checkRatio: 0.86 }, state: {} })
+  const route = { provider: 'gateway', model: 'big-reserve-200k' }
+  const session = { id: 's-200k', requestHeader: () => ({ config: route }) }
+
+  const learned = cr.learnWindowCeiling(route, {
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: 'This model configuration accepts at most 200000 combined input and output tokens. However, your request has 80000 input tokens and asks for 128000 output tokens.',
+    lastInputTokens: 80_000,
+  })
+  assert.equal(learned, 200_000)
+
+  const lines = await cr.linesForSession(session)
+  assert.equal(lines.source, 'learned')
+  assert.equal(lines.window, 200_000)
+  assert.ok(lines.usable <= 72_000, `usable (${lines.usable}) must not exceed real 72,000 input ceiling`)
+  assert.equal(lines.usable, 72_000)
+  assert.equal(lines.hard, Math.floor(72_000 * 0.95))
+  assert.ok(lines.check < lines.hard && lines.hard <= 72_000, `expected check (${lines.check}) < hard (${lines.hard}) <= 72,000`)
+})
+
+test('multi-provider combined overflow parsing supports Anthropic, OpenAI/OpenRouter/DeepSeek, and vLLM/SGLang without misclassifying standalone max_tokens errors', () => {
+  // Anthropic real error: must extract 200,000 (not 140,000) and reserve 65,536.
+  const anthropic = 'input length and `max_tokens` exceed context limit: 140000 + 65536 > 200000, decrease input length or `max_tokens` and try again'
+  assert.equal(parseContextWindowLimit(anthropic), 200_000)
+  assert.equal(parseCombinedOutputReserve(anthropic), 65_536)
+  assert.equal(isOutputConfigLimitMessage(anthropic), false)
+  assert.equal(isContextOverflowMessage(anthropic), true)
+
+  // OpenAI / OpenRouter / DeepSeek standard combined overflow.
+  const openai = "This model's maximum context length is 1048576 tokens. However, you requested 1188619 tokens (804619 in the messages, 384000 in the completion)."
+  assert.equal(parseContextWindowLimit(openai), 1_048_576)
+  assert.equal(parseCombinedOutputReserve(openai), 384_000)
+  assert.equal(isOutputConfigLimitMessage(openai), false)
+  assert.equal(isContextOverflowMessage(openai), true)
+
+  // vLLM / SGLang combined overflow.
+  const vllm = "'max_tokens' or 'max_completion_tokens' is too large: 384000. This model's maximum context length is 1048576 tokens and your request has 804619 input tokens (384000 > 1048576 - 804619)."
+  assert.equal(parseContextWindowLimit(vllm), 1_048_576)
+  assert.equal(parseCombinedOutputReserve(vllm), 384_000)
+  assert.equal(isOutputConfigLimitMessage(vllm), false)
+  assert.equal(isContextOverflowMessage(vllm), true)
+
+  // Standalone max_tokens is too large without context/input token details remains excluded.
+  const standaloneVllm = "'max_tokens' or 'max_completion_tokens' is too large: 384000."
+  assert.equal(parseCombinedOutputReserve(standaloneVllm), undefined)
+  assert.equal(isOutputConfigLimitMessage(standaloneVllm), true)
+  assert.equal(isContextOverflowMessage(standaloneVllm), false)
+})
+
+test('applyLearned and learnWindowCeiling preserve reserve < window and source:default invariants across default fallback and tightening', async () => {
+  // Path A: undeclared custom model falling back to default 128k must NOT be polluted by 1M/384k combined overflow.
+  const ctxA = fakeContext()
+  ctxA.llm = { resolveModelInfo: async () => ({}) }
+  const crA = installContextRuntime({ ctx: ctxA, config: {}, state: {} })
+  const routeA = { provider: 'gateway', model: 'undeclared-custom' }
+  const sessionA = { id: 's-default', requestHeader: () => ({ config: routeA }) }
+
+  crA.learnWindowCeiling(routeA, {
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: 'This model configuration accepts at most 1048576 combined input and output tokens. However, your request has 804619 input tokens and asks for 384000 output tokens.',
+  })
+  const winA = await crA.resolveWindow(sessionA)
+  assert.equal(winA.window, 128_000)
+  assert.equal(winA.reserve, 0)
+  assert.equal(winA.source, 'default')
+
+  // Path B: subsequent tightening to 200k without a reserve drops the stale 384k reserve.
+  const ctxB = fakeContext()
+  ctxB.llm = { resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 }, defaultMaxTokens: 4_000 }) }
+  const crB = installContextRuntime({ ctx: ctxB, config: {}, state: {} })
+  const routeB = { provider: 'gateway', model: 'shrinking-route' }
+  const sessionB = { id: 's-shrink', requestHeader: () => ({ config: routeB }) }
+
+  crB.learnWindowCeiling(routeB, {
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: 'This model configuration accepts at most 1048576 combined input and output tokens. However, your request has 804619 input tokens and asks for 384000 output tokens.',
+  })
+  assert.equal((await crB.resolveWindow(sessionB)).reserve, 384_000)
+
+  crB.learnWindowCeiling(routeB, {
+    code: 'CONTEXT_WINDOW_EXCEEDED',
+    status: 400,
+    message: "This model's maximum context length is 200000 tokens.",
+  })
+  const winB = await crB.resolveWindow(sessionB)
+  assert.equal(winB.window, 200_000)
+  assert.equal(winB.reserve, 4_000)
+  assert.ok(winB.reserve < winB.window)
+  assert.equal(winB.source, 'learned')
+})
+
+test('explicit smaller route.maxTokens is not overridden by shared learned reserve, and defaultMaxTokens changes invalidate stale cache', async () => {
+  let providerDefaultMaxTokens = 384_000
+  let modelInfoDefaultMaxTokens = 384_000
+  const settings = {
+    describe: () => [
+      {
+        ns: 'llm-pi-ai',
+        revision: 1,
+        value: {
+          providers: {
+            gateway: {
+              api: 'openai-completions',
+              baseURL: 'http://gateway.local/v1',
+              defaultContextWindow: 1_000_000,
+              defaultMaxTokens: providerDefaultMaxTokens,
+              models: [{ id: 'big-1m' }],
+            },
+          },
+        },
+        user: {
+          providers: {
+            gateway: {
+              api: 'openai-completions',
+              baseURL: 'http://gateway.local/v1',
+              defaultContextWindow: 1_000_000,
+              defaultMaxTokens: providerDefaultMaxTokens,
+              models: [{ id: 'big-1m' }],
+            },
+          },
+        },
+        base: {},
+      },
+    ],
+  }
+  const ctx = fakeContext({ services: { settings } })
+  ctx.llm = {
+    resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 }, defaultMaxTokens: modelInfoDefaultMaxTokens }),
+  }
+  const cr = installContextRuntime({ ctx, config: {}, state: {} })
+  const sharedRoute = { provider: 'gateway', model: 'big-1m' }
+  const defaultSession = { id: 's-default-reserve', requestHeader: () => ({ config: sharedRoute }) }
+  const smallMaxSession = { id: 's-small-max', requestHeader: () => ({ config: { ...sharedRoute, maxTokens: 16_384 } }) }
+
+  // Learn 384k reserve on the shared route.
+  modelInfoDefaultMaxTokens = 0
+  cr.learnWindowCeiling(sharedRoute, {
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: 'This model configuration accepts at most 1048576 combined input and output tokens. However, your request has 804619 input tokens and asks for 384000 output tokens.',
+  })
+  assert.equal((await cr.resolveWindow(defaultSession)).reserve, 384_000)
+
+  // Another session with explicit smaller route.maxTokens = 16,384 keeps 16,384 without wiping the shared cache.
+  const smallWin = await cr.resolveWindow(smallMaxSession)
+  assert.equal(smallWin.window, 1_000_000)
+  assert.equal(smallWin.reserve, 16_384)
+  assert.equal(smallWin.source, 'model-declared')
+  assert.equal((await cr.resolveWindow(defaultSession)).reserve, 384_000, 'explicit small maxTokens session must not wipe shared learned reserve')
+
+  // Lowering provider defaultMaxTokens in settings invalidates the stale learned reserve via providerFingerprint.
+  providerDefaultMaxTokens = 16_384
+  const afterPresetChange = await cr.resolveWindow(defaultSession)
+  assert.equal(afterPresetChange.window, 1_000_000)
+  assert.equal(afterPresetChange.reserve, 0)
+  assert.equal(afterPresetChange.source, 'model-declared')
+  assert.equal(cr.learnedCeilingOf('gateway', 'big-1m'), undefined)
+})
