@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 import { installMiniDom } from './mini-dom.mjs'
+import { mountSelectionRange, selectionEdges, selectionForEdge, selectionStyles } from './text-selection-fixtures.mjs'
 
 const nodeRequire = createRequire(import.meta.url)
 const React = nodeRequire('react')
@@ -432,7 +433,9 @@ test('TextSelectionOverlay shows floating Copy/Quote/Annotate bar and preserves 
     toString: () => selected,
     getRangeAt: () => ({
       startContainer: bubble.firstChild,
+      startOffset: 8,
       endContainer: bubble.firstChild,
+      endOffset: bubble.firstChild.data.length,
       getBoundingClientRect: () => ({ left: 120, right: 260, top: 180, bottom: 202, width: 140, height: 22 }),
     }),
     removeAllRanges: () => { selected = '' },
@@ -499,6 +502,40 @@ test('TextSelectionOverlay shows floating Copy/Quote/Annotate bar and preserves 
     container.remove()
   }
 })
+
+for (const edge of selectionEdges) {
+  test(`last-line selection ${edge.name}`, async () => {
+    const { container, range, start, end } = mountSelectionRange(document, edge)
+    for (const [selector, property, value] of selectionStyles) {
+      for (const node of container.querySelectorAll(selector)) node.style.setProperty(property, value)
+    }
+    const previousSelection = window.getSelection
+    window.getSelection = () => selectionForEdge(edge, range)
+    const view = mountDom(React.createElement(TextSelectionOverlay, {
+      sessionId: 's1',
+      containerRef: { current: container },
+      insertQuoteRef: { current: () => true },
+      canQuote: true,
+      actions: { reportError() {} },
+      useRoster: select => select({ byId: { s1: { id: 'bot-1' } }, roomsById: {} }),
+    }))
+    try {
+      if (edge.visibility) {
+        const child = container.querySelector('[data-visibility-probe]')
+        assert.equal(window.getComputedStyle(child).visibility, edge.visibility)
+      }
+      await React.act(async () => { document.dispatchEvent(makeEvent('mouseup', { button: 0 })) })
+      const labels = Array.from(document.body.querySelectorAll('.bt-selection-action'), button => button.getAttribute('aria-label'))
+      assert.deepEqual(labels, edge.hidden ? [] : edge.copyOnly ? ['Copy'] : ['Copy', 'Quote', 'Annotate'])
+      assert.equal(range.startContainer, start, 'the selection start stays in place')
+      assert.equal(range.endContainer, end, 'the selection end stays in place')
+    } finally {
+      view.unmount()
+      window.getSelection = previousSelection
+      container.remove()
+    }
+  })
+}
 
 test('an acknowledgment while away preserves an identical replacement quote', async () => {
   window.localStorage.clear()

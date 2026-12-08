@@ -124,6 +124,7 @@ class NodeMini extends EventTargetMini {
     this.childNodes = []
   }
 
+  get parentElement() { return this.parentNode?.nodeType === 1 ? this.parentNode : null }
   get firstChild() { return this.childNodes[0] ?? null }
   get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null }
   get children() { return this.childNodes.filter(child => child.nodeType === 1) }
@@ -386,6 +387,110 @@ class ElementMini extends NodeMini {
 class HTMLIFrameElementMini extends ElementMini {}
 class SVGElementMini extends ElementMini {}
 
+function rootOf(node) {
+  while (node.parentNode) node = node.parentNode
+  return node
+}
+
+// Odd positions identify children and even positions identify gaps between them.
+// Comparing paths orders a parent's boundary against the points inside a child.
+function boundaryPath(node, offset) {
+  const path = [2 * offset]
+  while (node.parentNode) {
+    const parent = node.parentNode
+    path.push(2 * parent.childNodes.indexOf(node) + 1)
+    node = parent
+  }
+  return path.reverse()
+}
+
+function compareBoundaries(node, offset, other, otherOffset) {
+  if (node === other) return offset - otherOffset
+  const first = boundaryPath(node, offset)
+  const second = boundaryPath(other, otherOffset)
+  for (let index = 0; index < Math.min(first.length, second.length); index++) {
+    if (first[index] !== second[index]) return first[index] - second[index]
+  }
+  return first.length - second.length
+}
+
+// The range operations used by selection tests, over the fixture's current tree.
+class RangeMini {
+  constructor(document) {
+    this.startContainer = this.endContainer = document
+    this.startOffset = this.endOffset = 0
+  }
+
+  setStart(node, offset) {
+    if (rootOf(node) !== rootOf(this.endContainer) || compareBoundaries(node, offset, this.endContainer, this.endOffset) > 0) {
+      this.endContainer = node
+      this.endOffset = offset
+    }
+    this.startContainer = node
+    this.startOffset = offset
+  }
+
+  setEnd(node, offset) {
+    if (rootOf(node) !== rootOf(this.startContainer) || compareBoundaries(node, offset, this.startContainer, this.startOffset) < 0) {
+      this.startContainer = node
+      this.startOffset = offset
+    }
+    this.endContainer = node
+    this.endOffset = offset
+  }
+
+  get collapsed() {
+    return this.startContainer === this.endContainer && this.startOffset === this.endOffset
+  }
+
+  get commonAncestorContainer() {
+    let node = this.startContainer
+    while (node && !node.contains(this.endContainer)) node = node.parentNode
+    return node
+  }
+
+  comparePoint(node, offset) {
+    if (rootOf(node) !== rootOf(this.startContainer)) throw new DOMException('Point is outside the range tree', 'WrongDocumentError')
+    if (compareBoundaries(node, offset, this.startContainer, this.startOffset) < 0) return -1
+    if (compareBoundaries(node, offset, this.endContainer, this.endOffset) > 0) return 1
+    return 0
+  }
+
+  intersectsNode(node) {
+    if (rootOf(node) !== rootOf(this.startContainer)) return false
+    const parent = node.parentNode
+    if (!parent) return true
+    const index = parent.childNodes.indexOf(node)
+    return compareBoundaries(parent, index, this.endContainer, this.endOffset) < 0
+      && compareBoundaries(parent, index + 1, this.startContainer, this.startOffset) > 0
+  }
+
+  toString() {
+    const textWithin = node => {
+      if (!this.intersectsNode(node)) return ''
+      if (node.nodeType !== NodeMini.TEXT_NODE) return node.childNodes.map(textWithin).join('')
+      const start = node === this.startContainer ? this.startOffset : 0
+      const end = node === this.endContainer ? this.endOffset : node.data.length
+      return node.data.slice(start, end)
+    }
+    return textWithin(this.commonAncestorContainer)
+  }
+}
+
+function computedStyle(element) {
+  const { style } = element
+  let visibility = ''
+  for (let node = element; node && !visibility; node = node.parentElement) {
+    visibility = node.style.visibility || node.style.getPropertyValue('visibility')
+  }
+  return {
+    visibility: visibility || 'visible',
+    display: style.display ?? style.getPropertyValue('display'),
+    userSelect: style.userSelect ?? style.getPropertyValue('user-select'),
+    webkitUserSelect: style.webkitUserSelect ?? style.getPropertyValue('-webkit-user-select'),
+  }
+}
+
 class DocumentMini extends NodeMini {
   constructor() {
     super(9, null)
@@ -396,7 +501,7 @@ class DocumentMini extends NodeMini {
     this.body = new ElementMini('body', this)
     this.documentElement.appendChild(this.head)
     this.documentElement.appendChild(this.body)
-    this.childNodes.push(this.documentElement)
+    this.appendChild(this.documentElement)
     this.defaultView = null
   }
 
@@ -405,6 +510,7 @@ class DocumentMini extends NodeMini {
   createTextNode(data) { return new TextMini(data, this) }
   createComment(data) { return new CommentMini(data, this) }
   createDocumentFragment() { return new FragmentMini(this) }
+  createRange() { return new RangeMini(this) }
   querySelector(selector) { return this.documentElement.querySelector(selector) }
   querySelectorAll(selector) { return this.documentElement.querySelectorAll(selector) }
 }
@@ -430,7 +536,7 @@ export function installMiniDom() {
     Event,
     CustomEvent,
     MutationObserver,
-    getComputedStyle: () => ({}),
+    getComputedStyle: computedStyle,
     requestAnimationFrame: cb => setTimeout(cb, 0),
     cancelAnimationFrame: id => clearTimeout(id),
   })
