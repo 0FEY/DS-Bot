@@ -39,10 +39,11 @@ import { QuotaProbes, parseClaudeRateLimitEvent, parseCodexRateLimits, unsupport
 const SIGNED_IN_TTL_MS = 60_000
 const SIGNED_IN_RETRY_MS = 20_000
 const VERSION_FAIL_TTL_MS = 30_000
-// DSH's harness-level schedule tools the loopback MCP may carry; DS Bot's own
-// guards (this_session target, no background-task scheduling) still apply when
-// the bridged call executes.
+// DSH's harness-level schedule and plugin-management tools the loopback MCP may carry;
+// DS Bot's own guards (this_session target, no background-task scheduling/plugin edits,
+// and human-only plugin approval + kill-list/slot sync) still apply when bridged calls execute.
 const BRIDGED_SCHEDULE_TOOLS = ['schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit']
+const BRIDGED_HARNESS_TOOLS = [...BRIDGED_SCHEDULE_TOOLS, 'plugin_manager']
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
 const FORBIDDEN_WINDOW_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const safeWindowKey = value => typeof value === 'string' && value !== '' && !FORBIDDEN_WINDOW_KEYS.has(value)
@@ -435,7 +436,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       // Read live scoped schemas from the active Agent when available so
       // `notifications/tools/list_changed` immediately serves fresh tools/list
       // without waiting for the next adapter.stream() turn.
-      const names = new Set([...rt.teamTools.map(def => def.name), 'approve_agent_action', ...BRIDGED_SCHEDULE_TOOLS])
+      const names = new Set([...rt.teamTools.map(def => def.name), 'approve_agent_action', ...BRIDGED_HARNESS_TOOLS])
       const liveAgent = sessionId === undefined ? undefined : ctx.get?.('agents')?.get?.(sessionId)
       const live = liveAgent === undefined ? undefined : toolSchemasOf(ctx, liveAgent)
       if (live !== undefined) return live.filter(tool => names.has(tool.name))

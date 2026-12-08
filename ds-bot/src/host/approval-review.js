@@ -934,7 +934,7 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
   // A folder grant changes the durable write boundary; that decision stays human.
   if (evidence.kind === 'folder' && evidence.persistent === true) throw reviewError('policy-manual', 'A durable folder grant is reviewed by the user, not the model')
   // Plugin installs, removals, toggles, updates, and consent changes persist across the team and can execute host code; always ask the human user.
-  if (evidence.kind === 'plugin') throw reviewError('policy-manual', 'A plugin change is reviewed by the user, not the model')
+  if (evidence.kind === 'plugin' || request.toolName === 'plugin_manager') throw reviewError('policy-manual', 'A plugin change is reviewed by the user, not the model')
   if (evidence.kind === 'browser' && evidence.action?.evidenceComplete !== true) {
     throw reviewError('evidence-incomplete', 'The browser action needs more evidence; review it manually')
   }

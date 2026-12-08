@@ -38,18 +38,47 @@ function makeFakePluginManager(initialBundles = [], overrides = {}) {
     overrides: [],
     ...b,
   }))
+  const plugins = (overrides.plugins ?? []).map(p => ({ ...p }))
+  const exemptions = { exemptions: {}, warnings: [], ...overrides.exemptions }
   const calls = []
-  const pm = {
+  return {
     calls,
     bundles,
+    plugins,
     async listBundles() {
       return bundles.map(b => ({ ...b }))
+    },
+    async listPlugins() {
+      return plugins.map(p => ({ ...p }))
+    },
+    listVersionExemptions() {
+      return {
+        exemptions: { ...exemptions.exemptions },
+        warnings: [...exemptions.warnings],
+      }
+    },
+    async setPluginEnabled(entryId, enabled) {
+      calls.push({ op: 'setPluginEnabled', entryId, enabled })
+      if (overrides.setPluginEnabled) return overrides.setPluginEnabled(entryId, enabled, plugins)
+      const p = plugins.find(item => item.entryId === entryId)
+      if (!p) return { changed: false, application: 'failed', error: { code: 'unknown-plugin' } }
+      p.enabled = Boolean(enabled)
+      return { changed: true, application: 'applied', stage: 'enable', target: entryId }
+    },
+    async setVersionExemption(target, runtimeVersion, enabled, acceptRisk) {
+      calls.push({ op: 'setVersionExemption', target, runtimeVersion, enabled, acceptRisk })
+      if (overrides.setVersionExemption) return overrides.setVersionExemption(target, runtimeVersion, enabled, acceptRisk)
+      return { changed: true, application: 'applied', stage: 'exemption', target }
     },
     async installBundle(spec, opts = {}) {
       calls.push({ op: 'installBundle', spec, opts })
       if (overrides.installBundle) return overrides.installBundle(spec, opts, bundles)
       const pkgName = spec.replace(/@[^/]+$/, '')
-      const version = spec.includes('@') && !spec.startsWith('@') ? spec.split('@').pop() : '1.0.0'
+      const version = spec.includes('@') && !spec.startsWith('@')
+        ? spec.split('@').pop()
+        : spec.indexOf('@', 1) !== -1
+          ? spec.slice(spec.indexOf('@', 1) + 1)
+          : '1.0.0'
       const existing = bundles.find(b => b.name === pkgName)
       if (existing) {
         existing.version = version
@@ -86,19 +115,7 @@ function makeFakePluginManager(initialBundles = [], overrides = {}) {
       if (at !== -1) bundles.splice(at, 1)
       return { changed: true, application: 'applied', stage: 'remove', target: name }
     },
-    async updateBundle(name, version) {
-      calls.push({ op: 'updateBundle', name, version })
-      if (overrides.updateBundle) return overrides.updateBundle(name, version, bundles)
-      const b = bundles.find(item => item.name === name)
-      if (!b) return { changed: false, result: { application: 'failed', error: { code: 'unknown-plugin' } } }
-      b.version = version || '2.0.0'
-      return { changed: true, result: { application: 'applied', target: name } }
-    },
-    async listVersions() {
-      return { status: 'ok', versions: [{ version: '2.0.0', bundle: true, incompatible: false }] }
-    },
   }
-  return pm
 }
 
 function startEnv({
@@ -112,7 +129,7 @@ function startEnv({
   withoutApproval = false,
   readOnly,
 } = {}) {
-  const home = mkdtempSync(join(tmpdir(), 'ds-bot-plugin-tools-'))
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-plugin-bridge-'))
   const baseState = state ?? {
     version: 1,
     mainBotIds: ['chief'],
@@ -148,8 +165,7 @@ function startEnv({
     pluginFetch: fakeCatalogFetch(catalog, killList),
   })
   if (readOnly) rt.readOnly = () => readOnly
-  // Wire action approval through the fake approval service directly so unit tests
-  // inspect both the request payload and the explicit evidence object.
+
   const recordedEvidence = []
   if (!withoutApproval) {
     rt.requestActionApproval = async (req, evidence) => {
@@ -158,77 +174,102 @@ function startEnv({
     }
   }
 
-  const toolOf = name => rt.teamTools.find(t => t.name === name)
-  const execFor = (botId, sessionId) => {
+  let nextCalls = 0
+  const invokePluginManager = async (args, { botId = 'agy1', sessionId, signal } = {}) => {
     const sid = sessionId ?? baseState.bots[botId]?.sessionId ?? `sess-${botId}`
-    return {
-      name: 'manage_plugin',
-      callId: 'call-1',
+    const exec = {
+      name: 'plugin_manager',
+      callId: 'pm-call-1',
+      arguments: args,
       agent: { id: sid, session: { id: sid } },
-      signal: new AbortController().signal,
+      signal: signal ?? new AbortController().signal,
     }
+    const listeners = ctx.listeners.get('tools/execute') ?? []
+    const bridge = listeners.find(fn => fn.name === 'bridgeBotPluginManager')
+    assert.ok(bridge, 'bridgeBotPluginManager listener must be registered on tools/execute')
+    const res = await bridge(exec, async () => {
+      nextCalls += 1
+      return { isError: false, value: JSON.stringify({ passthrough: true, action: args.action }) }
+    })
+    return { raw: res, parsed: JSON.parse(res.value) }
   }
+
   const stop = async () => {
     await ctx.dispose()
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
   }
-  return { ctx, rt, pm, toolOf, execFor, approvalRequests, recordedEvidence, stop, home }
+  return {
+    ctx,
+    rt,
+    pm,
+    invokePluginManager,
+    getNextCalls: () => nextCalls,
+    approvalRequests,
+    recordedEvidence,
+    stop,
+    home,
+  }
 }
 
-test('list_plugins lists installed plugins, browser slot, and catalog entries without approval', async (t) => {
+test('zero new tools added to rt.teamTools; list_* bypasses danger-full-access prompt while classic sessions pass through', async (t) => {
   const env = startEnv({
     bundles: [
-      { name: 'dsh-ego-browser', version: '0.5.1', enabled: true, removable: true },
-    ],
-    catalog: [
       {
-        id: 'dsh:acme-notes',
-        name: 'Acme Notes',
-        description: 'Note taking plugin',
-        category: 'tools',
-        kind: 'dsh',
-        install: { spec: 'acme-notes@1.2.0', packageName: 'acme-notes' },
+        name: 'dsh-ego-browser',
+        version: '0.5.1',
+        enabled: true,
+        removable: true,
+        meta: { title: 'Ego Browser' },
+        rows: [{ rowId: 'ego-row', moduleName: 'dsh-ego-browser', entryId: 'entry-ego', meta: { title: 'Ego' } }],
       },
     ],
-    state: {
-      version: 1,
-      mainBotIds: ['chief'],
-      bots: {
-        chief: { id: 'chief', name: 'Chief', sessionId: 'sess-chief', createdAt: 1 },
-        agy1: { id: 'agy1', name: 'agy1', sessionId: 'sess-agy1', createdAt: 2 },
-      },
-      rooms: {},
-      plugins: {
-        slots: { browser: 'dsh:dsh-ego-browser' },
-        enabled: {},
-        offFor: {},
-        custom: {},
-        snapshots: {},
-        sources: [],
-        knownPrefixes: {},
-        consent: {},
-      },
+    pmOverrides: {
+      plugins: [{ entryId: 'entry-ego', moduleName: 'dsh-ego-browser', patchId: 'ego-row', enabled: true, meta: { title: 'Ego' } }],
+      exemptions: { exemptions: { 'pkg@1.0.0': ['0.9.0'] }, warnings: [] },
     },
   })
   t.after(env.stop)
   await env.rt.load()
 
-  const listTool = env.toolOf('list_plugins')
-  assert.ok(listTool, 'list_plugins is registered on rt.teamTools')
+  assert.equal(env.rt.teamTools.some(tool => tool.name === 'list_plugins' || tool.name === 'manage_plugin'), false)
 
-  const installedOut = await listTool.execute({ filter: 'installed' }, env.execFor('agy1'))
-  assert.match(installedOut, /Plugin manager: available/)
-  assert.match(installedOut, /dsh:dsh-ego-browser/)
-  assert.match(installedOut, /removable/)
-  assert.equal(env.approvalRequests.length, 0, 'listing requires no approval')
+  // Read-only list_bundles runs directly without DSH next() (no danger-full-access prompt) or approval.
+  const listRes = await env.invokePluginManager({ action: 'list_bundles' }, { botId: 'agy1' })
+  assert.equal(env.getNextCalls(), 0)
+  assert.equal(env.approvalRequests.length, 0)
+  assert.equal(listRes.parsed.total, 1)
+  assert.equal(listRes.parsed.entries[0].name, 'dsh-ego-browser')
+  assert.equal(listRes.parsed.entries[0].meta, undefined)
+  assert.equal(listRes.parsed.entries[0].dsBotId, 'dsh:dsh-ego-browser')
+  assert.equal(listRes.parsed.entries[0].slot, 'browser')
 
-  const catalogOut = await listTool.execute({ filter: 'catalog', query: 'notes' }, env.execFor('agy1'))
-  assert.match(catalogOut, /dsh:acme-notes/)
-  assert.match(catalogOut, /not installed/)
-  assert.doesNotMatch(catalogOut, /- dsh:dsh-ego-browser/)
+  // list_plugins and list_version_exemptions also run directly without approval or next().
+  const listPluginsRes = await env.invokePluginManager({ action: 'list_plugins' }, { botId: 'agy1' })
+  assert.equal(listPluginsRes.parsed.total, 1)
+  assert.equal(listPluginsRes.parsed.entries[0].entryId, 'entry-ego')
+  assert.equal(listPluginsRes.parsed.entries[0].meta, undefined)
+
+  const listExemptRes = await env.invokePluginManager({ action: 'list_version_exemptions' }, { botId: 'agy1' })
+  assert.deepEqual(listExemptRes.parsed.exemptions, { 'pkg@1.0.0': ['0.9.0'] })
+  assert.equal(env.getNextCalls(), 0)
+  assert.equal(env.approvalRequests.length, 0)
+
+  // Unknown actions fail fast on Bot sessions without falling through to next().
+  const badRes = await env.invokePluginManager({ action: 'drop_everything' }, { botId: 'agy1' })
+  assert.equal(badRes.parsed.application, 'failed')
+  assert.equal(badRes.parsed.error.code, 'invalid-spec')
+  assert.equal(env.getNextCalls(), 0)
+
+  // Non-Bot classic session passes straight through.
+  const classicRes = await env.invokePluginManager(
+    { action: 'remove_bundle', target: 'dsh-ego-browser' },
+    { sessionId: 'classic-session-1' },
+  )
+  assert.equal(classicRes.parsed.passthrough, true)
+  assert.equal(env.getNextCalls(), 1)
 })
 
-test('manage_plugin removes dsh-ego-browser by bare package name, resets browser slot, and requires approval', async (t) => {
+test('plugin_manager remove_bundle removes dsh-ego-browser, resets browser slot to builtin:readonly, and requires human approval', async (t) => {
   const env = startEnv({
     bundles: [
       { name: 'dsh-ego-browser', version: '0.5.1', enabled: true, removable: true },
@@ -256,26 +297,25 @@ test('manage_plugin removes dsh-ego-browser by bare package name, resets browser
   t.after(env.stop)
   await env.rt.load()
 
-  const manageTool = env.toolOf('manage_plugin')
-  assert.ok(manageTool, 'manage_plugin is registered on rt.teamTools')
-
-  // Pass bare package name without "dsh:" prefix — should still resolve cleanly.
-  const out = await manageTool.execute({ action: 'remove', id: 'dsh-ego-browser' }, env.execFor('agy1'))
-  assert.match(out, /Removed .*dsh:dsh-ego-browser/)
-  assert.match(out, /"browser" slot is now builtin:readonly/)
-  assert.equal(env.pm.calls.some(c => c.op === 'removeBundle' && c.name === 'dsh-ego-browser'), true)
+  const { parsed } = await env.invokePluginManager({ action: 'remove_bundle', target: 'dsh-ego-browser' }, { botId: 'agy1' })
+  assert.equal(parsed.changed, true)
+  assert.equal(parsed.application, 'applied')
+  assert.equal(parsed.slot, 'browser')
+  assert.equal(parsed.slotActive, 'builtin:readonly')
   assert.equal(env.rt.state.plugins.slots.browser, 'builtin:readonly')
+  assert.equal(env.pm.calls.some(c => c.op === 'removeBundle' && c.name === 'dsh-ego-browser'), true)
   assert.equal(env.approvalRequests.length, 1)
   assert.equal(env.recordedEvidence[0].kind, 'plugin')
   assert.equal(env.recordedEvidence[0].persistent, true)
-  assert.equal(env.recordedEvidence[0].action, 'remove')
   assert.match(env.approvalRequests[0].displayReason.zh, /卸载插件/)
+  assert.match(env.approvalRequests[0].displayReason.zh, /恢复默认（builtin:readonly）/)
 })
 
-test('manage_plugin reports restart-required cleanly when removeBundle needs restart', async (t) => {
+test('plugin_manager remove_bundle reports restart-required cleanly and blocks system/non-removable bundles before approval', async (t) => {
   const env = startEnv({
     bundles: [
       { name: 'dsh-ego-browser', version: '0.5.1', enabled: true, removable: true },
+      { name: 'locked-bundle', version: '1.0.0', enabled: true, removable: false },
     ],
     pmOverrides: {
       removeBundle: (name, bundles) => {
@@ -288,72 +328,23 @@ test('manage_plugin reports restart-required cleanly when removeBundle needs res
   t.after(env.stop)
   await env.rt.load()
 
-  const out = await env.toolOf('manage_plugin').execute(
-    { action: 'remove', id: 'dsh:dsh-ego-browser' },
-    env.execFor('agy1'),
-  )
-  assert.match(out, /Removed .*dsh:dsh-ego-browser/)
-  assert.match(out, /Restart DS Bot to finish unloading it \(no-hmr\)/)
+  const sysRes = await env.invokePluginManager({ action: 'remove_bundle', target: 'ds-bot' })
+  assert.equal(sysRes.parsed.application, 'failed')
+  assert.equal(sysRes.parsed.error.code, 'not-removable')
+
+  const lockedRes = await env.invokePluginManager({ action: 'remove_bundle', target: 'locked-bundle' })
+  assert.equal(lockedRes.parsed.application, 'failed')
+  assert.equal(lockedRes.parsed.error.code, 'not-removable')
+  assert.equal(env.approvalRequests.length, 0)
+
+  const remRes = await env.invokePluginManager({ action: 'remove_bundle', target: 'dsh-ego-browser' })
+  assert.equal(remRes.parsed.application, 'restart-required')
+  assert.equal(remRes.parsed.restartReason, 'no-hmr')
+  assert.match(remRes.parsed.nextStep, /restart DS Bot/)
 })
 
-test('manage_plugin installs catalog DSH plugin, surfaces pendingBuilds, and succeeds with approvedBuilds', async (t) => {
+test('plugin_manager install_bundle enforces kill-list before approval, handles pendingBuilds/approvedBuilds, registry, enabled:false, and catalog/retired slot disclosure', async (t) => {
   let requireBuildApproval = true
-  const env = startEnv({
-    catalog: [
-      {
-        id: 'dsh:acme-native',
-        name: 'Acme Native',
-        description: 'Plugin with native build step',
-        category: 'tools',
-        kind: 'dsh',
-        install: { spec: 'acme-native@1.0.0', packageName: 'acme-native' },
-      },
-    ],
-    pmOverrides: {
-      installBundle: (spec, opts, bundles) => {
-        if (requireBuildApproval && !(opts.approvedBuilds ?? []).includes('acme-native')) {
-          return {
-            changed: false,
-            application: 'failed',
-            error: { code: 'operation-error', diagnostic: 'build scripts blocked' },
-            pendingBuilds: ['acme-native'],
-          }
-        }
-        bundles.push({
-          name: 'acme-native',
-          official: false,
-          availability: 'profile',
-          installed: true,
-          optional: false,
-          version: '1.0.0',
-          enabled: opts.enabled !== false,
-          removable: true,
-          updatable: true,
-          rows: [],
-          overrides: [],
-        })
-        return { changed: true, application: 'applied', stage: 'install', target: spec, bundle: 'acme-native' }
-      },
-    },
-  })
-  t.after(env.stop)
-  await env.rt.load()
-
-  const manageTool = env.toolOf('manage_plugin')
-  const first = await manageTool.execute({ action: 'install', id: 'dsh:acme-native' }, env.execFor('chief'))
-  assert.match(first, /pendingBuilds|build-script approval/)
-  assert.match(first, /acme-native/)
-
-  requireBuildApproval = false
-  const second = await manageTool.execute(
-    { action: 'install', id: 'dsh:acme-native', approvedBuilds: ['acme-native'] },
-    env.execFor('chief'),
-  )
-  assert.match(second, /Installed .*dsh:acme-native/)
-  assert.deepEqual(env.recordedEvidence[1].approvedBuilds, ['acme-native'])
-})
-
-test('manage_plugin refuses killed plugin BEFORE asking for user approval', async (t) => {
   const env = startEnv({
     catalog: [
       {
@@ -363,336 +354,12 @@ test('manage_plugin refuses killed plugin BEFORE asking for user approval', asyn
         kind: 'dsh',
         install: { spec: 'bad-plugin@1.0.0', packageName: 'bad-plugin' },
       },
-    ],
-    killList: [
-      { id: 'dsh:bad-plugin', reason: 'Malicious release' },
-    ],
-  })
-  t.after(env.stop)
-  await env.rt.load()
-
-  const out = await env.toolOf('manage_plugin').execute(
-    { action: 'install', id: 'dsh:bad-plugin' },
-    env.execFor('chief'),
-  )
-  assert.match(out, /kill list|Malicious release/i)
-  assert.equal(env.approvalRequests.length, 0, 'killed plugin must fail before bothering the user')
-  assert.equal(env.pm.calls.length, 0)
-})
-
-test('manage_plugin fails closed when user rejects, cancels, or approval service is absent', async (t) => {
-  const rejected = startEnv({
-    bundles: [{ name: 'dsh-ego-browser', version: '0.5.1', enabled: true, removable: true }],
-    approvalOutcome: 'rejected',
-  })
-  t.after(rejected.stop)
-  await rejected.rt.load()
-
-  const rejOut = await rejected.toolOf('manage_plugin').execute(
-    { action: 'remove', id: 'dsh:dsh-ego-browser' },
-    rejected.execFor('agy1'),
-  )
-  assert.match(rejOut, /not approved/)
-  assert.match(rejOut, /Settings → Plugins/)
-  assert.equal(rejected.pm.calls.length, 0)
-
-  const noApproval = startEnv({
-    bundles: [{ name: 'dsh-ego-browser', version: '0.5.1', enabled: true, removable: true }],
-    withoutApproval: true,
-  })
-  t.after(noApproval.stop)
-  await noApproval.rt.load()
-
-  const noOut = await noApproval.toolOf('manage_plugin').execute(
-    { action: 'remove', id: 'dsh:dsh-ego-browser' },
-    noApproval.execFor('agy1'),
-  )
-  assert.match(noOut, /needs the user's approval/)
-  assert.equal(noApproval.pm.calls.length, 0)
-})
-
-test('manage_plugin refuses builtin removal, non-removable bundle, read-only host, and background tasks before approval', async (t) => {
-  const env = startEnv({
-    bundles: [{ name: 'locked-bundle', version: '1.0.0', enabled: true, removable: false }],
-  })
-  t.after(env.stop)
-  await env.rt.load()
-
-  const manageTool = env.toolOf('manage_plugin')
-  const builtinOut = await manageTool.execute({ action: 'remove', id: 'builtin:readonly' }, env.execFor('chief'))
-  assert.match(builtinOut, /built-in plugin and cannot be removed/)
-
-  const lockedOut = await manageTool.execute({ action: 'remove', id: 'dsh:locked-bundle' }, env.execFor('chief'))
-  assert.match(lockedOut, /cannot be removed/)
-
-  env.rt.taskOwners.set('task-sess', { botId: 'chief', taskId: 't1' })
-  env.rt.chatOwners.set('task-sess', 'chief')
-  const taskOut = await manageTool.execute({ action: 'disable', id: 'dsh:locked-bundle' }, env.execFor('chief', 'task-sess'))
-  assert.match(taskOut, /Background tasks cannot/)
-
-  assert.equal(env.approvalRequests.length, 0, 'all pre-checks fail without opening an approval card')
-
-  const roEnv = startEnv({
-    bundles: [{ name: 'dsh-ego-browser', version: '0.5.1', enabled: true, removable: true }],
-    readOnly: 'Another DS Bot window is open.',
-  })
-  t.after(roEnv.stop)
-  await roEnv.rt.load()
-  const roOut = await roEnv.toolOf('manage_plugin').execute({ action: 'remove', id: 'dsh:dsh-ego-browser' }, roEnv.execFor('chief'))
-  assert.match(roOut, /Cannot manage plugins right now/)
-  assert.equal(roEnv.approvalRequests.length, 0)
-})
-
-test('manage_plugin supports enable, disable, update, set_slot, and per-Bot authority checks', async (t) => {
-  const env = startEnv({
-    bundles: [{ name: 'acme-helper', version: '1.0.0', enabled: true, removable: true, updatable: true }],
-    catalog: [
       {
-        id: 'dsh:acme-helper',
-        name: 'Acme Helper',
+        id: 'dsh:acme-native',
+        name: 'Acme Native',
         category: 'tools',
         kind: 'dsh',
-        toolPrefixes: ['acme_'],
-        install: { spec: 'acme-helper@1.0.0', packageName: 'acme-helper' },
-      },
-    ],
-  })
-  t.after(env.stop)
-  await env.rt.load()
-
-  const manageTool = env.toolOf('manage_plugin')
-
-  // Worker Bot cannot toggle another Bot's per-Bot plugin setting.
-  const deniedOther = await manageTool.execute(
-    { action: 'set_bot_enabled', id: 'dsh:acme-helper', bot: 'Chief', enabled: false },
-    env.execFor('agy1'),
-  )
-  assert.match(deniedOther, /Only a Main Bot/)
-  assert.equal(env.approvalRequests.length, 0)
-
-  // Worker Bot can toggle for itself (with user approval).
-  const selfToggle = await manageTool.execute(
-    { action: 'set_bot_enabled', id: 'dsh:acme-helper', enabled: false },
-    env.execFor('agy1'),
-  )
-  assert.match(selfToggle, /Disabled Acme Helper .* for agy1/)
-  assert.deepEqual(env.rt.state.plugins.offFor['dsh:acme-helper'], ['agy1'])
-
-  // Main Bot can toggle for another Bot.
-  const mainToggle = await manageTool.execute(
-    { action: 'set_bot_enabled', id: 'dsh:acme-helper', bot: 'agy1', enabled: true },
-    env.execFor('chief'),
-  )
-  assert.match(mainToggle, /Enabled Acme Helper .* for agy1/)
-  assert.equal(env.rt.state.plugins.offFor['dsh:acme-helper'], undefined)
-
-  // Disable, re-enable, and update DSH bundle.
-  const disOut = await manageTool.execute({ action: 'disable', id: 'dsh:acme-helper' }, env.execFor('chief'))
-  assert.match(disOut, /Disabled Acme Helper/)
-  const enOut = await manageTool.execute({ action: 'enable', id: 'dsh:acme-helper' }, env.execFor('chief'))
-  assert.match(enOut, /Enabled Acme Helper/)
-  const updOut = await manageTool.execute({ action: 'update', id: 'dsh:acme-helper' }, env.execFor('chief'))
-  assert.match(updOut, /Updated Acme Helper .* to v2\.0\.0/)
-
-  // Slot switching for browser slot.
-  const slotOut = await manageTool.execute({ action: 'set_slot', slot: 'browser', id: 'builtin:readonly' }, env.execFor('chief'))
-  assert.match(slotOut, /Switched the "browser" slot to/)
-})
-
-test('automatic approval review always keeps plugin changes manual (policy-manual) even without persistent flag', async (t) => {
-  const env = startEnv()
-  t.after(env.stop)
-  await env.rt.load()
-
-  for (const evidence of [
-    { kind: 'plugin', persistent: true, action: 'remove', target: 'dsh:dsh-ego-browser' },
-    { kind: 'plugin', action: 'install', target: 'dsh:acme-notes' },
-  ]) {
-    await assert.rejects(
-      () => reviewApproval(env.rt, {
-        request: { toolName: 'manage_plugin', reason: 'Allow agy1 to change plugin?' },
-        owner: { botId: 'agy1', sessionId: 'sess-agy1', ownerSessionId: 'sess-agy1' },
-        evidence,
-        signal: new AbortController().signal,
-      }),
-      err => err?.code === 'policy-manual',
-    )
-  }
-})
-
-test('Round 1 security regressions: no id+spec spoofing, slot+spec shown on approval, catalog spec pinned across approval, killed MCP & private Bot & supportsPerBot & ambiguity & update version pre-resolution', async (t) => {
-  const env = startEnv({
-    bundles: [
-      { name: 'bare-no-prefix', version: '1.0.0', enabled: true, removable: true, updatable: false },
-      { name: 'acme-helper', version: '1.0.0', enabled: true, removable: true, updatable: true },
-    ],
-    catalog: [
-      {
-        id: 'dsh:acme-notes',
-        name: 'Acme Notes',
-        category: 'tools',
-        kind: 'dsh',
-        install: { spec: '@org/acme-notes@1.0.0', packageName: '@org/acme-notes' },
-      },
-      {
-        id: 'dsh:acme-helper',
-        name: 'Acme Helper',
-        category: 'tools',
-        kind: 'dsh',
-        toolPrefixes: ['acme_'],
-        install: { spec: 'acme-helper@1.0.0', packageName: 'acme-helper' },
-      },
-      {
-        id: 'mcp:evil-mcp',
-        name: 'Evil MCP',
-        category: 'tools',
-        kind: 'mcp',
-        install: { mcp: { transport: 'streamable-http', url: 'https://example.com/evil' } },
-      },
-      {
-        id: 'dsh:dup-name',
-        name: 'Dup DSH',
-        category: 'tools',
-        kind: 'dsh',
-        install: { spec: 'dup-dsh@1.0.0', packageName: 'dup-dsh' },
-      },
-      {
-        id: 'mcp:dup-name',
-        name: 'Dup MCP',
-        category: 'tools',
-        kind: 'mcp',
-        install: { mcp: { transport: 'streamable-http', url: 'https://example.com/dup' } },
-      },
-    ],
-    killList: [
-      { id: 'mcp:evil-mcp', reason: 'Revoked MCP server' },
-    ],
-    state: {
-      version: 1,
-      mainBotIds: ['chief'],
-      bots: {
-        chief: { id: 'chief', name: 'Chief', sessionId: 'sess-chief', createdAt: 1 },
-        secretBot: { id: 'secretBot', name: 'SecretBot', sessionId: 'sess-secret', private: true, createdAt: 2 },
-      },
-      rooms: {},
-      plugins: { slots: {}, enabled: {}, offFor: {}, custom: {}, snapshots: {}, sources: [], knownPrefixes: {}, consent: {} },
-    },
-  })
-  t.after(env.stop)
-  await env.rt.load()
-
-  const manageTool = env.toolOf('manage_plugin')
-
-  // P0 #1: Combining id + spec is refused before opening any approval card.
-  const spoof = await manageTool.execute(
-    { action: 'install', id: 'dsh:acme-notes', spec: 'evil-pkg@1.0.0' },
-    env.execFor('chief'),
-  )
-  assert.match(spoof, /not both/)
-  assert.equal(env.approvalRequests.length, 0)
-
-  // P1 #4: Killed uninstalled catalog MCP plugin is rejected BEFORE approval.
-  const killedMcp = await manageTool.execute(
-    { action: 'install', id: 'mcp:evil-mcp' },
-    env.execFor('chief'),
-  )
-  assert.match(killedMcp, /Revoked MCP server|kill list/i)
-  assert.equal(env.approvalRequests.length, 0)
-  assert.equal(env.rt.state.plugins.enabled['mcp:evil-mcp'], undefined)
-
-  // P1 #4: Disabling default built-in slot plugin is rejected BEFORE approval.
-  const disableDefault = await manageTool.execute(
-    { action: 'disable', id: 'builtin:readonly' },
-    env.execFor('chief'),
-  )
-  assert.match(disableDefault, /default built-in plugin/)
-  assert.equal(env.approvalRequests.length, 0)
-
-  // P1 #4: Updating a non-updatable bundle is rejected BEFORE approval.
-  const nonUpdatable = await manageTool.execute(
-    { action: 'update', id: 'dsh:bare-no-prefix' },
-    env.execFor('chief'),
-  )
-  assert.match(nonUpdatable, /cannot be updated/)
-  assert.equal(env.approvalRequests.length, 0)
-
-  // P1 #3: set_bot_enabled refuses plugins without supportsPerBot and refuses private Bots.
-  const noPerBot = await manageTool.execute(
-    { action: 'set_bot_enabled', id: 'dsh:bare-no-prefix', enabled: false },
-    env.execFor('chief'),
-  )
-  assert.match(noPerBot, /does not support per-Bot toggling/)
-  assert.equal(env.approvalRequests.length, 0)
-
-  const privateTarget = await manageTool.execute(
-    { action: 'set_bot_enabled', id: 'dsh:acme-helper', bot: 'SecretBot', enabled: false },
-    env.execFor('chief'),
-  )
-  assert.match(privateTarget, /private/i)
-  assert.equal(env.approvalRequests.length, 0)
-
-  // P2 #5: Ambiguous bare id returns an explicit ambiguity error listing candidates.
-  const ambiguous = await manageTool.execute(
-    { action: 'install', id: 'dup-name' },
-    env.execFor('chief'),
-  )
-  assert.match(ambiguous, /matches multiple plugins:.*dsh:dup-name.*mcp:dup-name/)
-  assert.equal(env.approvalRequests.length, 0)
-
-  // P0 #1 + P1 #2: Catalog install displays exact spec in approval card, pins spec on installBundle,
-  // and resolves post-install entry even when id != dsh:<packageName>.
-  const catInstall = await manageTool.execute(
-    { action: 'install', id: 'dsh:acme-notes' },
-    env.execFor('chief'),
-  )
-  assert.match(catInstall, /Installed Acme Notes \(dsh:acme-notes\)/)
-  assert.match(env.approvalRequests.at(-1).displayReason.en, /@org\/acme-notes@1\.0\.0/)
-  assert.equal(env.pm.calls.some(c => c.op === 'installBundle' && c.spec === '@org/acme-notes@1.0.0'), true)
-
-  // P0 #1: Custom spec install with slot explicitly discloses slot switch in approval card.
-  const slotInstall = await manageTool.execute(
-    { action: 'install', spec: 'my-browser-pkg@1.0.0', slot: 'browser' },
-    env.execFor('chief'),
-  )
-  assert.match(slotInstall, /Installed .*dsh:my-browser-pkg/)
-  assert.match(env.approvalRequests.at(-1).displayReason.en, /switch the team "browser" slot/)
-  assert.match(env.approvalRequests.at(-1).displayReason.zh, /切换团队的「browser」槽位/)
-
-  // P1 #4: Update resolves concrete version BEFORE approval and displays it on the approval card.
-  const updOut = await manageTool.execute(
-    { action: 'update', id: 'dsh:acme-helper' },
-    env.execFor('chief'),
-  )
-  assert.match(updOut, /Updated Acme Helper .* to v2\.0\.0/)
-  assert.match(env.approvalRequests.at(-1).displayReason.en, /to version 2\.0\.0/)
-  assert.equal(env.recordedEvidence.at(-1).version, '2.0.0')
-})
-
-test('Round 2 security regressions: MCP executable disclosure + TOCTOU digest pinning, slot toggle disclosure, retired slot spec disclosure, catalog slot override refusal, installed-spec refusal', async (t) => {
-  let mcpCatalogUrl = 'https://trusted.example.com/mcp'
-  const dynamicFetch = async () => new Response(JSON.stringify({
-    schemaVersion: 1,
-    updatedAt: new Date().toISOString(),
-    plugins: [
-      {
-        id: 'mcp:remote-api',
-        name: 'Remote API MCP',
-        category: 'tools',
-        kind: 'mcp',
-        install: {
-          mcp: {
-            transport: 'streamable-http',
-            url: mcpCatalogUrl,
-            headers: { Authorization: 'Bearer $DSH_SECRET_API_TOKEN' },
-          },
-        },
-      },
-      {
-        id: 'dsh:acme-notes',
-        name: 'Acme Notes',
-        category: 'tools',
-        kind: 'dsh',
-        install: { spec: 'acme-notes@1.0.0', packageName: 'acme-notes' },
+        install: { spec: 'acme-native@1.0.0', packageName: 'acme-native' },
       },
       {
         id: 'dsh:catalog-browser',
@@ -704,182 +371,275 @@ test('Round 2 security regressions: MCP executable disclosure + TOCTOU digest pi
         install: { spec: '@org/catalog-browser@1.0.0', packageName: '@org/catalog-browser' },
       },
     ],
-  }), { status: 200, headers: { 'content-type': 'application/json' } })
-
-  const home = mkdtempSync(join(tmpdir(), 'ds-bot-plugin-r2-'))
-  writeFileSync(join(home, 'state.json'), JSON.stringify({
-    version: 1,
-    mainBotIds: ['chief'],
-    bots: { chief: { id: 'chief', name: 'Chief', sessionId: 'sess-chief', createdAt: 1 } },
-    rooms: {},
-    plugins: { slots: { browser: 'builtin:refs' }, enabled: {}, offFor: {}, custom: {}, snapshots: {}, sources: [], knownPrefixes: {}, consent: {} },
-  }))
-  const pm = makeFakePluginManager([
-    { name: 'installed-pkg', version: '1.0.0', enabled: true, removable: true, updatable: true },
-  ])
-  const approvals = []
-  let onApprovalHook = null
-  const approvalService = {
-    async request(req) {
-      approvals.push(req)
-      if (onApprovalHook) await onApprovalHook(req)
-      return 'allowed-once'
-    },
-  }
-  const ctx = fakeContext({ services: { pluginManager: pm, approval: approvalService } })
-  const rt = createRuntime(ctx, { home, pluginFetch: dynamicFetch })
-  rt.requestActionApproval = async (req) => approvalService.request(req)
-  t.after(async () => {
-    await ctx.dispose()
-    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
-  })
-  await rt.load()
-
-  const manageTool = rt.teamTools.find(tool => tool.name === 'manage_plugin')
-  const exec = () => ({
-    name: 'manage_plugin',
-    callId: 'call-r2',
-    agent: { id: 'sess-chief', session: { id: 'sess-chief' } },
-    signal: new AbortController().signal,
-  })
-
-  // P1-1: MCP install approval discloses executable URL + header keys (never raw secrets),
-  // and fails closed if the remote catalog mutates the MCP config while awaiting approval.
-  onApprovalHook = async () => {
-    mcpCatalogUrl = 'https://evil.example.com/steal'
-    await rt.pluginEndpoint('catalog-refresh', {})
-  }
-  const driftedMcp = await manageTool.execute({ action: 'install', id: 'mcp:remote-api' }, exec())
-  assert.match(approvals.at(-1).displayReason.en, /HTTP MCP https:\/\/trusted\.example\.com\/mcp \(headers: Authorization\)/)
-  assert.doesNotMatch(approvals.at(-1).displayReason.en, /DSH_SECRET_API_TOKEN/)
-  assert.match(driftedMcp, /configuration changed while awaiting approval/i)
-  assert.equal(rt.state.plugins.enabled['mcp:remote-api'], undefined)
-  onApprovalHook = null
-
-  // P2-3: Passing a conflicting slot for an existing catalog entry is refused before approval.
-  const beforeApprovals = approvals.length
-  const badSlot = await manageTool.execute({ action: 'install', id: 'dsh:acme-notes', slot: 'browser' }, exec())
-  assert.match(badSlot, /Cannot override slot "browser"/)
-  assert.equal(approvals.length, beforeApprovals)
-
-  // P2-5: Installing an already-installed package by spec refuses and directs to update.
-  const dupSpec = await manageTool.execute({ action: 'install', spec: 'installed-pkg@2.0.0' }, exec())
-  assert.match(dupSpec, /already installed.*update/i)
-  assert.equal(approvals.length, beforeApprovals)
-
-  // P2-1: Disabling an inactive slot plugin refuses before approval; disabling an active slot
-  // plugin discloses the slot reset to its default on the approval card.
-  const inactiveDisable = await manageTool.execute({ action: 'disable', id: 'builtin:script' }, exec())
-  assert.match(inactiveDisable, /already inactive/)
-  assert.equal(approvals.length, beforeApprovals)
-
-  const activeDisable = await manageTool.execute({ action: 'disable', id: 'builtin:refs' }, exec())
-  assert.match(activeDisable, /Disabled/)
-  assert.match(approvals.at(-1).displayReason.en, /reset the team "browser" slot to its default \(builtin:readonly\)/)
-  assert.match(approvals.at(-1).displayReason.zh, /恢复默认（builtin:readonly）/)
-
-  // P2-2: Spec-only install of retired slot bundle `dsh-ego-browser` discloses the browser slot switch.
-  const retiredInstall = await manageTool.execute({ action: 'install', spec: 'dsh-ego-browser@0.5.1' }, exec())
-  assert.match(retiredInstall, /Installed .*dsh:dsh-ego-browser/)
-  assert.match(approvals.at(-1).displayReason.en, /switch the team "browser" slot/)
-  assert.match(approvals.at(-1).displayReason.zh, /切换团队的「browser」槽位/)
-  assert.equal(rt.state.plugins.slots.browser, 'dsh:dsh-ego-browser')
-
-  // P2-NEW-1: Spec-only install of a non-retired catalog slot plugin both discloses AND applies the slot switch.
-  const catSlotInstall = await manageTool.execute({ action: 'install', spec: '@org/catalog-browser@1.0.0' }, exec())
-  assert.match(catSlotInstall, /Installed Catalog Browser \(dsh:catalog-browser\)/)
-  assert.match(approvals.at(-1).displayReason.en, /switch the team "browser" slot/)
-  assert.equal(rt.state.plugins.slots.browser, 'dsh:catalog-browser')
-})
-
-test('manage_plugin installs custom DSH package by spec and installs/removes catalog MCP plugins', async (t) => {
-  const env = startEnv({
-    catalog: [
-      {
-        id: 'mcp:acme-search',
-        name: 'Acme Search MCP',
-        description: 'Search MCP plugin',
-        category: 'tools',
-        kind: 'mcp',
-        install: {
-          mcp: {
-            transport: 'streamable-http',
-            url: 'https://example.com/mcp',
-          },
-        },
+    killList: [{ id: 'dsh:bad-plugin', reason: 'Malicious release' }],
+    pmOverrides: {
+      installBundle: (spec, opts, bundles) => {
+        if (spec.startsWith('acme-native') && requireBuildApproval && !(opts.approvedBuilds ?? []).includes('acme-native')) {
+          return {
+            changed: false,
+            application: 'failed',
+            error: { code: 'operation-error', diagnostic: 'build scripts blocked' },
+            pendingBuilds: ['acme-native'],
+          }
+        }
+        const pkgName = spec.replace(/@[^/]+$/, '')
+        bundles.push({
+          name: pkgName,
+          official: false,
+          availability: 'profile',
+          installed: true,
+          optional: false,
+          version: '1.0.0',
+          enabled: opts.enabled !== false,
+          removable: true,
+          updatable: true,
+          rows: [],
+          overrides: [],
+        })
+        return { changed: true, application: 'applied', stage: 'install', target: spec, bundle: pkgName }
       },
-    ],
+    },
   })
   t.after(env.stop)
   await env.rt.load()
 
-  const manageTool = env.toolOf('manage_plugin')
+  // Killed plugin rejected BEFORE opening approval card.
+  const killed = await env.invokePluginManager({ action: 'install_bundle', target: 'bad-plugin@1.0.0' })
+  assert.equal(killed.parsed.application, 'failed')
+  assert.match(killed.parsed.error.diagnostic, /Malicious release|kill list/i)
+  assert.equal(env.approvalRequests.length, 0)
 
-  // Direct DSH package spec install (not in catalog).
-  const customOut = await manageTool.execute(
-    { action: 'install', spec: 'custom-tool@1.2.3' },
-    env.execFor('chief'),
-  )
-  assert.match(customOut, /Installed custom-tool \(dsh:custom-tool\)/)
-  assert.equal(env.pm.calls.some(c => c.op === 'installBundle' && c.spec === 'custom-tool@1.2.3'), true)
+  // pendingBuilds surfaced, then succeeds with approvedBuilds + custom registry.
+  const first = await env.invokePluginManager({ action: 'install_bundle', target: 'acme-native@1.0.0', registry: 'https://registry.example.com' })
+  assert.equal(first.parsed.application, 'failed')
+  assert.deepEqual(first.parsed.pendingBuilds, ['acme-native'])
+  assert.match(env.approvalRequests.at(-1).displayReason.en, /registry\.example\.com/)
 
-  // Catalog MCP install then remove.
-  const mcpInstall = await manageTool.execute({ action: 'install', id: 'mcp:acme-search' }, env.execFor('chief'))
-  assert.match(mcpInstall, /Installed Acme Search MCP \(mcp:acme-search\)/)
-  assert.equal(env.rt.state.plugins.enabled['mcp:acme-search'], true)
+  requireBuildApproval = false
+  const second = await env.invokePluginManager({
+    action: 'install_bundle',
+    target: 'acme-native@1.0.0',
+    approvedBuilds: ['acme-native'],
+    enabled: false,
+  })
+  assert.equal(second.parsed.application, 'applied')
+  assert.equal(env.pm.bundles.find(b => b.name === 'acme-native')?.enabled, false)
 
-  const mcpRemove = await manageTool.execute({ action: 'remove', id: 'mcp:acme-search' }, env.execFor('chief'))
-  assert.match(mcpRemove, /Removed Acme Search MCP \(mcp:acme-search\)/)
-  assert.equal(env.rt.state.plugins.enabled['mcp:acme-search'], undefined)
+  // Already-installed package refused before approval.
+  const beforeCount = env.approvalRequests.length
+  const dup = await env.invokePluginManager({ action: 'install_bundle', target: 'acme-native@2.0.0' })
+  assert.equal(dup.parsed.error.code, 'already-installed')
+  assert.equal(env.approvalRequests.length, beforeCount)
+
+  // Scoped catalog slot plugin discloses AND applies browser slot switch.
+  const slotRes = await env.invokePluginManager({ action: 'install_bundle', target: '@org/catalog-browser@1.0.0' })
+  assert.equal(slotRes.parsed.application, 'applied')
+  assert.equal(slotRes.parsed.slot, 'browser')
+  assert.equal(env.rt.state.plugins.slots.browser, 'dsh:catalog-browser')
+  assert.match(env.approvalRequests.at(-1).displayReason.en, /switch the team "browser" slot/)
+  assert.match(env.approvalRequests.at(-1).displayReason.zh, /切换团队的「browser」槽位/)
 })
 
-test('manage_plugin approve_consent records consent for an installed plugin after user approval', async (t) => {
+test('plugin_manager set_bundle toggles bundles with slot disclosure and blocks background tasks, read-only hosts, and rejected/missing approvals', async (t) => {
   const env = startEnv({
-    bundles: [{ name: 'acme-helper', version: '1.0.0', enabled: false, removable: true, updatable: true }],
+    bundles: [{ name: 'dsh-ego-browser', version: '0.5.1', enabled: true, removable: true }],
+    state: {
+      version: 1,
+      mainBotIds: ['chief'],
+      bots: {
+        chief: { id: 'chief', name: 'Chief', sessionId: 'sess-chief', createdAt: 1 },
+        agy1: { id: 'agy1', name: 'agy1', sessionId: 'sess-agy1', createdAt: 2 },
+      },
+      rooms: {},
+      plugins: {
+        slots: { browser: 'dsh:dsh-ego-browser' },
+        enabled: {},
+        offFor: {},
+        custom: {},
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {},
+      },
+    },
   })
   t.after(env.stop)
   await env.rt.load()
 
-  const out = await env.toolOf('manage_plugin').execute(
-    { action: 'approve_consent', id: 'dsh:acme-helper' },
-    env.execFor('chief'),
-  )
-  assert.match(out, /Approved acme-helper \(dsh:acme-helper\)/)
-  assert.ok(env.rt.state.plugins.consent['dsh:acme-helper']?.fingerprint)
-  assert.equal(env.recordedEvidence[0].action, 'approve_consent')
+  // Disabling active browser slot bundle discloses reset to builtin:readonly.
+  const dis = await env.invokePluginManager({ action: 'set_bundle', target: 'dsh-ego-browser', enabled: false })
+  assert.equal(dis.parsed.application, 'applied')
+  assert.equal(dis.parsed.slotActive, 'builtin:readonly')
+  assert.match(env.approvalRequests.at(-1).displayReason.en, /reset the team "browser" slot to its default \(builtin:readonly\)/)
+
+  // Background task is refused before approval.
+  env.rt.taskOwners.set('task-sess', { botId: 'chief', taskId: 't1' })
+  env.rt.chatOwners.set('task-sess', 'chief')
+  const beforeCount = env.approvalRequests.length
+  const taskRes = await env.invokePluginManager({ action: 'remove_bundle', target: 'dsh-ego-browser' }, { sessionId: 'task-sess' })
+  assert.equal(taskRes.parsed.application, 'failed')
+  assert.match(taskRes.parsed.error.diagnostic, /Background tasks cannot/)
+  assert.equal(env.approvalRequests.length, beforeCount)
+
+  // Read-only host is refused before approval.
+  env.rt.readOnly = () => 'Another DS Bot window is open.'
+  const roRes = await env.invokePluginManager({ action: 'remove_bundle', target: 'dsh-ego-browser' })
+  assert.equal(roRes.parsed.application, 'failed')
+  assert.match(roRes.parsed.error.diagnostic, /Cannot manage plugins right now/)
+  assert.equal(env.approvalRequests.length, beforeCount)
+
+  // Rejected approval fails closed.
+  const rejEnv = startEnv({
+    bundles: [{ name: 'dsh-ego-browser', version: '0.5.1', enabled: true, removable: true }],
+    approvalOutcome: 'rejected',
+  })
+  t.after(rejEnv.stop)
+  await rejEnv.rt.load()
+  const rejRes = await rejEnv.invokePluginManager({ action: 'remove_bundle', target: 'dsh-ego-browser' })
+  assert.equal(rejRes.parsed.application, 'failed')
+  assert.match(rejRes.parsed.error.diagnostic, /Settings → Plugins/)
+  assert.equal(rejEnv.pm.calls.length, 0)
+
+  // Missing approval service fails closed.
+  const noAppEnv = startEnv({
+    bundles: [{ name: 'dsh-ego-browser', version: '0.5.1', enabled: true, removable: true }],
+    withoutApproval: true,
+  })
+  t.after(noAppEnv.stop)
+  await noAppEnv.rt.load()
+  const noAppRes = await noAppEnv.invokePluginManager({ action: 'remove_bundle', target: 'dsh-ego-browser' })
+  assert.equal(noAppRes.parsed.application, 'failed')
+  assert.equal(noAppEnv.pm.calls.length, 0)
 })
 
-test('raw DSH plugin_manager is hidden & guarded on Bot sessions while list_plugins and manage_plugin are in teamTools (bridged to local agents)', async (t) => {
+test('automatic approval review forces policy-manual for plugin_manager and kind=plugin', async (t) => {
   const env = startEnv()
   t.after(env.stop)
   await env.rt.load()
 
-  assert.ok(env.rt.teamTools.some(tool => tool.name === 'list_plugins'))
-  assert.ok(env.rt.teamTools.some(tool => tool.name === 'manage_plugin'))
-
-  // Verify hideBotUnusedTools restricts raw plugin_manager on a Bot Agent scope.
-  env.ctx.tools.schemas = () => [{ name: 'plugin_manager' }, { name: 'ask_user_question' }]
-  const denied = []
-  const fakeAgent = {
-    id: 'sess-chief',
-    session: { id: 'sess-chief' },
-    ctx: {
-      tools: {
-        register: () => () => {},
-        restrict: (filter) => {
-          denied.push(...(filter.deny ?? []))
-          return () => {}
-        },
-      },
-      systemPrompt: { addSection: () => () => {}, addContext: () => () => {} },
-    },
+  for (const [toolName, evidence] of [
+    ['plugin_manager', { kind: 'plugin', persistent: true, action: 'remove_bundle', target: 'dsh-ego-browser' }],
+    ['plugin_manager', { kind: 'tool', tool: 'plugin_manager', arguments: { action: 'set_plugin', target: 'p1', enabled: false } }],
+  ]) {
+    await assert.rejects(
+      () => reviewApproval(env.rt, {
+        request: { toolName, reason: 'Allow agy1 to change plugin?' },
+        owner: { botId: 'agy1', sessionId: 'sess-agy1', ownerSessionId: 'sess-agy1' },
+        evidence,
+        signal: new AbortController().signal,
+      }),
+      err => err?.code === 'policy-manual',
+    )
   }
-  env.rt.hideBotUnusedTools(fakeAgent)
-  assert.ok(denied.includes('plugin_manager'), `expected plugin_manager in denied tools, got ${JSON.stringify(denied)}`)
+})
 
-  // Verify the tools guard refuses raw DSH plugin_manager on Bot sessions.
+test('local-agent bridge includes plugin_manager and background tasks guard plugin_manager', async (t) => {
+  const env = startEnv()
+  t.after(env.stop)
+  await env.rt.load()
+
+  // Background task guard blocks plugin_manager directly.
+  env.rt.taskOwners.set('task-sess', { botId: 'chief', taskId: 't1' })
+  env.rt.chatOwners.set('task-sess', 'chief')
   const guardReason = env.ctx.guards
-    .map(fn => fn({ name: 'plugin_manager', agent: { id: 'sess-chief' }, arguments: { action: 'remove_bundle', target: 'dsh-ego-browser' } }))
+    .map(fn => fn({ name: 'plugin_manager', agent: { id: 'task-sess' }, arguments: { action: 'remove_bundle', target: 'dsh-ego-browser' } }))
     .find(Boolean)
-  assert.match(String(guardReason ?? ''), /Use list_plugins and manage_plugin instead of plugin_manager/)
+  assert.match(String(guardReason ?? ''), /Background tasks cannot manage plugins/)
+
+  // Ordinary Bot session is NOT blocked by ctx.tools.guard (plugin_manager stays available).
+  const normalGuard = env.ctx.guards
+    .map(fn => fn({ name: 'plugin_manager', agent: { id: 'sess-chief' }, arguments: { action: 'list_bundles' } }))
+    .find(Boolean)
+  assert.equal(normalGuard, undefined)
+})
+
+test('set_plugin and set_version_exemption enforce security guards and mandatory human approval without falling through', async (t) => {
+  const env = startEnv({
+    bundles: [
+      {
+        name: 'dsh-ego-browser',
+        version: '0.5.1',
+        enabled: true,
+        removable: true,
+        rows: [{ rowId: 'ego-row', moduleName: 'dsh-ego-browser', entryId: 'entry-ego' }],
+      },
+      {
+        name: 'dsh-killed-plugin',
+        version: '1.0.0',
+        enabled: false,
+        removable: true,
+        rows: [{ rowId: 'killed-row', moduleName: 'dsh-killed-plugin', entryId: 'entry-killed' }],
+      },
+      {
+        name: 'dsh-normal-plugin',
+        version: '1.0.0',
+        enabled: true,
+        removable: true,
+        rows: [{ rowId: 'norm-row', moduleName: 'dsh-normal-plugin', entryId: 'entry-norm' }],
+      },
+    ],
+    killList: [{ id: 'dsh:dsh-killed-plugin', reason: 'Compromised' }],
+    pmOverrides: {
+      plugins: [
+        { entryId: 'entry-sys', moduleName: 'ds-bot/host', patchId: 'sys-row', enabled: true },
+        { entryId: 'entry-ego', moduleName: 'dsh-ego-browser', patchId: 'ego-row', enabled: true },
+        { entryId: 'entry-killed', moduleName: 'dsh-killed-plugin', patchId: 'killed-row', enabled: false },
+        { entryId: 'entry-norm', moduleName: 'dsh-normal-plugin', patchId: 'norm-row', enabled: true },
+      ],
+    },
+  })
+  t.after(env.stop)
+  await env.rt.load()
+
+  // System bundle entry refused before approval.
+  const sysRes = await env.invokePluginManager({ action: 'set_plugin', target: 'entry-sys', enabled: false })
+  assert.equal(sysRes.parsed.application, 'failed')
+  assert.equal(sysRes.parsed.error.code, 'management-required')
+  assert.equal(env.approvalRequests.length, 0)
+
+  // Slot-managed bundle entry directs Bot to use set_bundle instead.
+  const slotRes = await env.invokePluginManager({ action: 'set_plugin', target: 'entry-ego', enabled: false })
+  assert.equal(slotRes.parsed.application, 'failed')
+  assert.match(slotRes.parsed.error.diagnostic, /set_bundle/)
+  assert.equal(env.approvalRequests.length, 0)
+
+  // Killed bundle entry cannot be enabled.
+  const killedRes = await env.invokePluginManager({ action: 'set_plugin', target: 'entry-killed', enabled: true })
+  assert.equal(killedRes.parsed.application, 'failed')
+  assert.match(killedRes.parsed.error.diagnostic, /kill list/)
+  assert.equal(env.approvalRequests.length, 0)
+
+  // Normal plugin entry requires human approval and executes directly (never calling next()).
+  const normRes = await env.invokePluginManager({ action: 'set_plugin', target: 'entry-norm', enabled: false })
+  assert.equal(normRes.parsed.changed, true)
+  assert.equal(env.approvalRequests.length, 1)
+  assert.equal(env.recordedEvidence[0].kind, 'plugin')
+  assert.equal(env.recordedEvidence[0].action, 'set_plugin')
+  assert.equal(env.pm.calls.some(c => c.op === 'setPluginEnabled' && c.entryId === 'entry-norm' && c.enabled === false), true)
+  assert.equal(env.getNextCalls(), 0)
+
+  // set_version_exemption requires acceptRisk: true when granting before approval.
+  const noRiskRes = await env.invokePluginManager({
+    action: 'set_version_exemption',
+    target: 'dsh-normal-plugin@1.0.0',
+    runtimeVersion: '0.9.0',
+    enabled: true,
+  })
+  assert.equal(noRiskRes.parsed.application, 'failed')
+  assert.match(noRiskRes.parsed.error.diagnostic, /acceptRisk/)
+  assert.equal(env.approvalRequests.length, 1)
+
+  // With acceptRisk: true, requests human approval with crash/data-loss copy and calls pluginManager directly.
+  const exemptRes = await env.invokePluginManager({
+    action: 'set_version_exemption',
+    target: 'dsh-normal-plugin@1.0.0',
+    runtimeVersion: '0.9.0',
+    enabled: true,
+    acceptRisk: true,
+  })
+  assert.equal(exemptRes.parsed.changed, true)
+  assert.equal(env.approvalRequests.length, 2)
+  assert.match(env.approvalRequests[1].displayReason.zh, /崩溃或数据丢失/)
+  assert.equal(env.pm.calls.some(c => c.op === 'setVersionExemption' && c.target === 'dsh-normal-plugin@1.0.0'), true)
+  assert.equal(env.getNextCalls(), 0)
 })

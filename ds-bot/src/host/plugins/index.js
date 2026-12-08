@@ -24,7 +24,7 @@ import { createKillListStore } from './kill-list.js'
 import { normalizeExecutionWithImplied, tryNormalizeExecution } from './tiers.js'
 import { defaultRegistryUrl } from './registry-url.js'
 import { defineBotPlugin, defineBrowserProvider, PLUGIN_CATEGORIES } from './sdk.js'
-import { registerPluginTools } from './tools.js'
+import { installPluginManagerBridge } from './bridge.js'
 
 const MCP_CLIENT = '@deepseek-ai/dsh-mcp-client'
 const CUSTOM_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i
@@ -2833,13 +2833,6 @@ function oversizedConsentMessage(hashError) {
     return buildPluginsView()
   }
 
-  function canonicalJson(value) {
-    if (value === null || typeof value !== 'object') return JSON.stringify(value)
-    if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
-    const keys = Object.keys(value).filter(k => value[k] !== undefined).sort()
-    return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`
-  }
-
   function findCatalogDshByPackage(pkg, entries = peekCatalog().entries) {
     if (!pkg) return null
     return findCatalogEntry(`dsh:${pkg}`, entries)
@@ -2851,39 +2844,7 @@ function oversizedConsentMessage(hashError) {
       ?? null
   }
 
-  function mcpInstallDigest(entry) {
-    if (!entry || entry.kind !== 'mcp') return null
-    const payload = {
-      id: entry.id,
-      slot: entry.slot ?? null,
-      mcp: entry.install?.mcp ?? null,
-    }
-    return createHash('sha256').update(canonicalJson(payload)).digest('hex')
-  }
-
-  function describeMcpInstall(entry) {
-    if (!entry || entry.kind !== 'mcp') return null
-    const rawMcp = entry.install?.mcp ?? null
-    const sanitized = rawMcp ? sanitizeMcpConfig(rawMcp) : null
-    if (!sanitized) return { summary: 'MCP server', digest: mcpInstallDigest(entry) }
-    let summary
-    if (sanitized.transport === 'streamable-http') {
-      const headers = sanitized.headerKeys?.length ? ` (headers: ${sanitized.headerKeys.join(', ')})` : ''
-      summary = `HTTP MCP ${sanitized.url || ''}${headers}`.trim()
-    } else {
-      const target = [sanitized.command || sanitized.packageSpec || '', ...(Array.isArray(sanitized.args) ? sanitized.args : [])]
-        .filter(Boolean)
-        .join(' ')
-      const env = sanitized.envKeys?.length ? ` (env: ${sanitized.envKeys.join(', ')})` : ''
-      summary = `stdio MCP ${target}${env}`.trim()
-    }
-    return {
-      summary: summary.slice(0, 220),
-      digest: mcpInstallDigest(entry),
-    }
-  }
-
-  async function installPlugin({ id, spec, approvedBuilds, customMeta, expectedMcpDigest } = {}) {
+  async function installPlugin({ id, spec, approvedBuilds, customMeta, registry, enableAfterInstall = true } = {}) {
     ensureWritable()
     await rt.load()
     await Promise.all([refreshBundles(), loadCatalogFresh()])
@@ -2893,20 +2854,7 @@ function oversizedConsentMessage(hashError) {
     const customEntry = id ? findCustomEntry(id) : null
     const existingEntry = customEntry ?? (id ? (findCatalogEntry(id, catalogEntries) ?? findSnapshotEntry(id)) : null)
 
-    if (expectedMcpDigest && existingEntry?.kind !== 'mcp') {
-      throw Object.assign(
-        new Error('This MCP plugin is no longer available with the approved configuration. Re-list and try again.'),
-        { code: 'bot/refused' },
-      )
-    }
-
     if (existingEntry?.kind === 'mcp') {
-      if (expectedMcpDigest && mcpInstallDigest(existingEntry) !== expectedMcpDigest) {
-        throw Object.assign(
-          new Error('This MCP plugin configuration changed while awaiting approval. Re-list and try again.'),
-          { code: 'bot/refused' },
-        )
-      }
       const rawMcp = existingEntry.install?.mcp ?? null
       const mcpPkg = rawMcp?.packageSpec ? (registrySpecPackageName(rawMcp.packageSpec) ?? null) : null
       const mcpPin = rawMcp?.transport === 'stdio' && rawMcp.packageSpec
@@ -2971,6 +2919,7 @@ function oversizedConsentMessage(hashError) {
     const result = await pm.installBundle(installSpec, {
       enabled: false,
       ...(Array.isArray(approvedBuilds) && approvedBuilds.length > 0 ? { approvedBuilds } : {}),
+      ...(registry ? { registry } : {}),
     })
     if (result?.application === 'failed' || result?.application === 'cancelled') {
       const detail = result.error?.diagnostic || result.packageResult?.output?.trim() || result.error?.code || 'Installation failed.'
@@ -3059,7 +3008,7 @@ function oversizedConsentMessage(hashError) {
       })
       if (!pendingRestartPackages.has(remappedOldPkg)) delete store.knownPrefixes[remappedOldPkg]
     }
-    if (desiredSlot) {
+    if (desiredSlot && enableAfterInstall !== false) {
       if (previousSlotTarget && previousSlotTarget !== activeTargetId) {
         await disableReplacedSlotBundle(desiredSlot, previousSlotTarget, previousSlotMount, actualPkg, { prevEntry: previousSlotEntry })
       }
@@ -3072,7 +3021,8 @@ function oversizedConsentMessage(hashError) {
     // `installBundle`. Installing IS the user's explicit activation intent (for both
     // slot-bound and general plugins), so we gate and enable here right after install —
     // reconciliation itself will never re-enable a bundle the user disabled in Engine plugins.
-    if (result?.application !== 'failed' && result?.application !== 'cancelled'
+    if (enableAfterInstall !== false
+      && result?.application !== 'failed' && result?.application !== 'cancelled'
       && typeof pm.setBundleEnabled === 'function') {
       try {
         const targetEntry = findKnownEntry(activeTargetId) ?? { kind: 'dsh', install: { packageName: actualPkg } }
@@ -3793,21 +3743,24 @@ function oversizedConsentMessage(hashError) {
     await unmountAll()
   }, 'ds-bot: plugins')
 
-  registerPluginTools(rt, {
+  if (typeof ctx.on === 'function') {
+    ctx.on('plugin-manager/changed', () => {
+      if (stopped || isReadOnly()) return
+      void refreshBundles().then(() => reconcileAll()).catch(() => {})
+    })
+  }
+
+  installPluginManagerBridge(rt, {
     buildPluginsView,
     installPlugin,
     removePlugin,
     togglePlugin,
-    updatePlugin,
-    setSlot,
-    grantPluginConsent,
-    setBotPluginEnabled,
     canInstallBundles: () => typeof pluginManager()?.installBundle === 'function',
     canRemoveBundles: () => typeof pluginManager()?.removeBundle === 'function',
     canToggleBundles: () => typeof pluginManager()?.setBundleEnabled === 'function',
-    canUpdateBundles: () => typeof pluginManager()?.updateBundle === 'function',
     slotDefaultFor: slot => (slot ? (slotDefaults.get(slot) ?? null) : null),
     pendingRestartFor: pkgName => (pkgName ? (pendingRestartPackages.get(pkgName) ?? null) : null),
+    isSystemPackage: pkg => Boolean(pkg && SYSTEM_BUNDLES.has(pkg)),
     packageNameForSpec: spec => registrySpecPackageName(String(spec ?? '').trim()) ?? null,
     inferredSlotForSpec: (spec) => {
       const raw = String(spec ?? '').trim()
@@ -3818,28 +3771,9 @@ function oversizedConsentMessage(hashError) {
       const retired = findRetiredSlotBundle(pkg)
       return retired?.slot ?? null
     },
-    describeMcpInstallById: (id) => {
-      const targetId = String(id ?? '').trim()
-      if (!targetId) return null
-      const entry = findCustomEntry(targetId) ?? findCatalogEntry(targetId, peekCatalog().entries) ?? findSnapshotEntry(targetId)
-      return describeMcpInstall(entry)
-    },
     assertInstallAllowed: async ({ id, spec, signal } = {}) => {
       await loadCatalogFresh({ signal })
       const existingEntry = id ? findKnownEntry(id, peekCatalog().entries) : null
-      if (existingEntry?.kind === 'mcp') {
-        const rawMcp = existingEntry.install?.mcp ?? null
-        const mcpPkg = rawMcp?.packageSpec ? (registrySpecPackageName(rawMcp.packageSpec) ?? null) : null
-        const mcpPin = rawMcp?.transport === 'stdio' && rawMcp.packageSpec
-          ? analyzePackageSpecPin(rawMcp.packageSpec).pinned
-          : null
-        await assertNotKilled({
-          ids: [existingEntry.id],
-          packageName: mcpPkg,
-          version: mcpPin,
-        })
-        return
-      }
       const installSpec = String(spec ?? existingEntry?.install?.spec ?? existingEntry?.packageName ?? '').trim()
       const specName = registrySpecPackageName(installSpec) ?? existingEntry?.install?.packageName ?? existingEntry?.packageName
       const specPin = analyzePackageSpecPin(installSpec)
@@ -3851,31 +3785,6 @@ function oversizedConsentMessage(hashError) {
         packageName: specName ?? null,
         version: specPin.pinned,
       })
-    },
-    resolveUpdateTarget: async ({ id, version, signal } = {}) => {
-      const targetId = String(id ?? '').trim()
-      const pm = pluginManager()
-      if (!pm || typeof pm.updateBundle !== 'function') {
-        throw Object.assign(new Error('Plugin updates are unavailable in this environment.'), { code: 'bot/refused' })
-      }
-      await rt.load()
-      await Promise.all([refreshBundles(), loadCatalogFresh({ signal })])
-      const entry = findKnownEntry(targetId)
-      const bundle = entry ? resolveDshBundleForEntry(entry) : cachedBundles.get(targetId.replace(/^dsh:/, ''))
-      if (!bundle) throw Object.assign(new Error('Installed plugin bundle not found.'), { code: 'bot/not-found' })
-      let targetVersion = version ? String(version).trim() : ''
-      if (!targetVersion && typeof pm.listVersions === 'function') {
-        const list = await pm.listVersions(bundle.name)
-        if (list?.status === 'refused') {
-          throw Object.assign(new Error(list.reason || 'Could not query plugin versions.'), { code: 'bot/refused' })
-        }
-        const compatible = (list?.versions ?? []).filter(v => v && v.bundle !== false && !v.incompatible)
-        const stable = compatible.find(v => typeof v.version === 'string' && !v.version.includes('-'))
-        targetVersion = (stable ?? compatible[0])?.version ?? ''
-      }
-      if (!targetVersion) throw Object.assign(new Error('No compatible newer version available.'), { code: 'bot/refused' })
-      await assertNotKilled({ ids: entry?.id ? [entry.id] : [targetId], packageName: bundle.name, version: targetVersion })
-      return { packageName: bundle.name, targetVersion }
     },
   })
 
