@@ -1729,19 +1729,20 @@ test('custom connectors get unique ids that never collide with the catalog', asy
   assert.equal(validateCapabilityName('my-tool'), 'my-tool')
 })
 
-test('an expired remote MCP session remounts only its connector without replaying calls', async (t) => {
+test('an expired remote MCP session transparently re-initializes in the gateway without remounting or replaying calls', async (t) => {
   const plugin = await import('@deepseek-ai/dsh-mcp-client')
   const home = teamHome()
   const ctx = fakeContext({ services: { loader: { import: async () => plugin } } })
   const tools = new Map()
   const ready = new Map()
+  let unregisterCount = 0
   ctx.plugin = (mounted, config) => {
     const disposers = []
     const fiber = { uid: 1 }
     const child = {
       root: ctx, fiber, get() {}, logger: ctx.logger, on() {}, inject() {},
       effect(fn) { disposers.push(fn()) },
-      tools: { register(tool) { tools.set(tool.name, tool); return () => tools.delete(tool.name) } },
+      tools: { register(tool) { tools.set(tool.name, tool); return () => { unregisterCount++; tools.delete(tool.name) } } },
     }
     const startup = mounted.apply(child, mounted.Config(config))
     ready.set(config.serverName, startup)
@@ -1754,7 +1755,7 @@ test('an expired remote MCP session remounts only its connector without replayin
   const calls = []
   const expired = []
   let expireSession
-  let discoverCount = 0
+  let failNextInit = false
   const upstream = createServer(async (req, res) => {
     if (req.method !== 'POST') return res.writeHead(405).end()
     let raw = ''
@@ -1766,10 +1767,13 @@ test('an expired remote MCP session remounts only its connector without replayin
       .end(JSON.stringify({ jsonrpc: '2.0', id, result }))
     switch (method) {
       case 'server/discover':
-        discoverCount++
         return res.writeHead(404).end()
       case 'initialize': {
         assert.equal(session, undefined)
+        if (connector === '/target' && failNextInit) {
+          failNextInit = false
+          return res.writeHead(500).end('init failed')
+        }
         const count = (sessions.get(connector) ?? 0) + 1
         sessions.set(connector, count)
         return send({ protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'Mock MCP', version: '1' } },
@@ -1806,26 +1810,40 @@ test('an expired remote MCP session remounts only its connector without replayin
   const priorReady = ready.get('target')
   const probe = (id) => tools.get(`mcp__${id}__probe`).execute({}, { signal: AbortSignal.timeout(2500) })
   assert.equal((await probe('target')).content[0].text, '/target-1')
+  unregisterCount = 0
   expireSession = '/target-1'
   await Promise.all([assert.rejects(probe('target')), assert.rejects(probe('target'))])
-  const deadline = Date.now() + 2500
-  while (ready.get('target') === priorReady && Date.now() < deadline) await delay(10)
-  assert.notEqual(ready.get('target'), priorReady, 'the rejected session should trigger a new mount')
-  await ready.get('target')
-  const gateway = rt.connectorsInternals.gateways.gw
-  const stale = await fetch(gateway.urlFor('target'), {
-    method: 'POST',
-    headers: { ...gateway.headers(), 'content-type': 'application/json', 'mcp-session-id': '/target-1' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'probe' } }),
-  })
-  assert.equal(stale.status, 404)
-  await stale.text()
+  // Failed calls are never replayed, and the client fiber stays mounted with zero tool churn.
+  assert.equal(ready.get('target'), priorReady, 'expired session should recover in-gateway without remounting')
+  assert.equal(unregisterCount, 0, 'registered MCP tools must stay intact across upstream session expiry')
+  // The very next call transparently re-initializes upstream to /target-2 and succeeds.
   assert.equal((await probe('target')).content[0].text, '/target-2')
   assert.equal((await probe('other')).content[0].text, '/other-2')
   assert.equal(rt.connectorsInternals.mounts.get('other'), otherMount)
+  assert.equal(unregisterCount, 0)
   assert.deepEqual([...sessions], [['/other', 2], ['/target', 2]])
-  assert.equal(discoverCount, 4)
-  assert.deepEqual(calls, ['/target-1', '/target-1', '/target-1', '/target-1', '/target-2', '/other-2'])
+  assert.deepEqual(calls, ['/target-1', '/target-1', '/target-1', '/target-2', '/other-2'])
+  // A stale client session id that does not match the active gateway session is forwarded as-is
+  // and must not trigger a spurious re-init or remount.
+  const gateway = rt.connectorsInternals.gateways.gw
+  const stale = await fetch(gateway.urlFor('target'), {
+    method: 'POST',
+    headers: { ...gateway.headers(), 'content-type': 'application/json', 'mcp-session-id': '/target-stale' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'probe' } }),
+  })
+  assert.equal(stale.status, 200)
+  await stale.text()
+  // When transparent re-initialization itself fails, it still falls back to remounting only target.
+  expireSession = '/target-2'
+  await assert.rejects(probe('target'))
+  failNextInit = true
+  await assert.rejects(probe('target'))
+  const deadline = Date.now() + 2500
+  while (ready.get('target') === priorReady && Date.now() < deadline) await delay(10)
+  assert.notEqual(ready.get('target'), priorReady, 'failed in-gateway re-init must fall back to remounting')
+  await ready.get('target')
+  assert.equal((await probe('target')).content[0].text, '/target-3')
+  assert.equal(rt.connectorsInternals.mounts.get('other'), otherMount)
 })
 
 test('only a Bot with access can retry a connected remote MCP connector', async (t) => {

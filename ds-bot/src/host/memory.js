@@ -25,15 +25,15 @@
 // provider's prefix cache holds; a fresh part, or a checkpoint (which breaks the cache
 // anyway), freezes it anew.
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { appendFile, mkdir, open as openFile, readdir, readFile, rename, stat, truncate, unlink, writeFile } from 'node:fs/promises'
-import { basename, dirname, join } from 'node:path'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync } from 'node:fs'
+import { appendFile, mkdir, open as openFile, readdir, readFile, rename, stat, truncate, unlink } from 'node:fs/promises'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { setImmediate as yieldToLoop } from 'node:timers/promises'
 import { HarnessError, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { REPLY_KIND } from './constants.js'
 import { isActiveTask, openSessions } from './threads.js'
-import { replaceFile, replaceFileSync } from './files.js'
+import { replaceFile, replaceFileSync, syncDir, syncFile, writeFileFlushed, writeFileFlushedSync } from './files.js'
 import { assembleLlmStream } from './models.js'
 import { stableCacheKey } from './cache-key.js'
 import { inside, pendingPath, read as readPending, readAsync as readPendingAsync, record as pendingRecord, relativePath, serialize as serializePending } from './memory-pending.js'
@@ -379,6 +379,39 @@ export function install(rt) {
     return lease
   }
 
+  const memoryRoot = resolve(root)
+  const memoryRootPrefix = memoryRoot.endsWith(sep) ? memoryRoot : `${memoryRoot}${sep}`
+
+  function collectMemoryDirs(dirs, dir) {
+    let cur = resolve(dir)
+    if (cur !== memoryRoot && !cur.startsWith(memoryRootPrefix)) {
+      dirs.add(cur)
+      return
+    }
+    while (true) {
+      dirs.add(cur)
+      if (cur === memoryRoot) break
+      const parent = dirname(cur)
+      if (parent === cur) break
+      cur = parent
+    }
+  }
+
+  function collectCreatedDirs(dirs, firstCreated, dir) {
+    if (firstCreated === undefined) return
+    const stop = resolve(firstCreated)
+    let cur = resolve(dir)
+    while (true) {
+      dirs.add(cur)
+      if (cur === stop) break
+      const parent = dirname(cur)
+      if (parent === cur) break
+      cur = parent
+    }
+    const anchor = dirname(stop)
+    if (anchor !== stop) dirs.add(anchor)
+  }
+
   async function writeText(path, text, check, lease) {
     const useLease = leaseAware()
     const activeLease = lease !== undefined ? lease : captureWriteLease('memory')
@@ -387,19 +420,21 @@ export function install(rt) {
       check?.()
     }
     fence()
-    await mkdir(dirname(path), { recursive: true })
+    const dir = dirname(path)
+    const firstCreated = await mkdir(dir, { recursive: true })
     // The temporary name sits next to the file and stays short however long the
     // file's own name is: a legal name near the system's per-name limit must
     // still write, and one made of the whole path would not.
-    const temp = join(dirname(path), `.${basename(path).slice(0, 32)}.${process.pid}.${randomUUID()}.tmp`)
+    const temp = join(dir, `.${basename(path).slice(0, 32)}.${process.pid}.${randomUUID()}.tmp`)
     try {
-      await writeFile(temp, text, 'utf8')
+      await writeFileFlushed(temp, text, 'utf8')
       fence()
       await replaceFile(temp, path, fence, { sync: useLease })
     } catch (error) {
       await unlink(temp).catch(() => {})
       throw error
     }
+    return firstCreated
   }
   let writing = Promise.resolve()
   const queued = (job) => {
@@ -431,32 +466,63 @@ export function install(rt) {
   // recovering an interrupted change produces the exact same bytes on disk.
   async function applySteps(steps, lease) {
     const activeLease = lease !== undefined ? lease : captureWriteLease('memory')
+    const requiredDirs = new Set()
+    const optionalDirs = new Set()
     for (const step of steps) {
       assertWriteLease(activeLease, 'memory')
       const path = inside(root, step.path)
       if (step.action === 'remove') {
         assertWriteLease(activeLease, 'memory')
         await unlink(path).catch(error => { if (error?.code !== 'ENOENT') throw error })
+        collectMemoryDirs(optionalDirs, dirname(path))
       } else if (step.action === 'append') {
-        await mkdir(dirname(path), { recursive: true })
+        const dir = dirname(path)
+        await mkdir(dir, { recursive: true })
         const size = await statSizeAsync(path)
         if (size < step.offset) throw new Error(`Cannot append to ${step.path} at offset ${step.offset}: file size is ${size}`)
         assertWriteLease(activeLease, 'memory')
         if (size > step.offset) await truncate(path, step.offset)
         assertWriteLease(activeLease, 'memory')
-        await appendFile(path, step.text, 'utf8')
+        await appendFile(path, step.text, { encoding: 'utf8', flush: true })
+        collectMemoryDirs(requiredDirs, dir)
       } else if (step.action === 'truncate') {
         if (step.offset === 0) {
           assertWriteLease(activeLease, 'memory')
           await unlink(path).catch(error => { if (error?.code !== 'ENOENT') throw error })
+          collectMemoryDirs(optionalDirs, dirname(path))
         } else {
-          const size = await statSizeAsync(path)
           assertWriteLease(activeLease, 'memory')
-          if (size > step.offset) await truncate(path, step.offset)
+          let fh
+          try {
+            fh = await openFile(path, 'r+')
+          } catch (error) {
+            if (error?.code !== 'ENOENT') throw error
+          }
+          if (fh !== undefined) {
+            try {
+              const { size } = await fh.stat()
+              assertWriteLease(activeLease, 'memory')
+              if (size > step.offset) await fh.truncate(step.offset)
+              await fh.sync()
+            } finally {
+              await fh.close().catch(() => {})
+            }
+            collectMemoryDirs(requiredDirs, dirname(path))
+          }
         }
       } else {
         await writeText(path, step.text, undefined, activeLease)
+        collectMemoryDirs(requiredDirs, dirname(path))
       }
+    }
+    for (const dir of requiredDirs) {
+      assertWriteLease(activeLease, 'memory')
+      await syncDir(dir)
+    }
+    for (const dir of optionalDirs) {
+      if (requiredDirs.has(dir)) continue
+      assertWriteLease(activeLease, 'memory')
+      await syncDir(dir).catch(error => { if (error?.code !== 'ENOENT') throw error })
     }
   }
 
@@ -480,7 +546,7 @@ export function install(rt) {
     try {
       fh = await openFile(path, 'r')
     } catch (error) {
-      if (error?.code === 'ENOENT') return { start: 0, text: '' }
+      if (error?.code === 'ENOENT') return { start: 0, bytes: Buffer.alloc(0), text: '' }
       unreadable(path, error)
     }
     try {
@@ -498,7 +564,8 @@ export function install(rt) {
         // keeps the text and its offset in bytes whole.
         if (start > 0 && !(last > 0 && bytes.lastIndexOf(0x0a, last - 1) >= 0)) continue
         const from = start === 0 ? 0 : bytes.indexOf(0x0a) + 1
-        return { start: start + from, text: bytes.subarray(from).toString('utf8') }
+        const tail = bytes.subarray(from)
+        return { start: start + from, bytes: tail, text: tail.toString('utf8') }
       }
     } catch (error) {
       unreadable(path, error)
@@ -507,13 +574,25 @@ export function install(rt) {
     }
   }
 
-  // Whether the change log already holds the row of a change. Only a row that parses
-  // counts: a half-written row is not proof that anything was done.
-  function journalled(text, id) {
-    return text.split('\n').some(line => {
-      if (!line.includes(id)) return false
-      try { return JSON.parse(line)?.id === id } catch { return false }
-    })
+  // Locate the exact byte span of a whole row matching `id` in `bytes`.
+  // Only a row that parses counts: a half-written row is not proof that anything was done.
+  function findJournalRowSpan(bytes, id) {
+    let pos = 0
+    while (pos < bytes.length) {
+      const nl = bytes.indexOf(0x0a, pos)
+      const lineEnd = nl === -1 ? bytes.length : nl
+      const spanEnd = nl === -1 ? bytes.length : nl + 1
+      const line = bytes.subarray(pos, lineEnd).toString('utf8')
+      if (line.includes(id)) {
+        try {
+          if (JSON.parse(line)?.id === id) {
+            return { offset: pos, slice: bytes.subarray(pos, spanEnd) }
+          }
+        } catch { /* ignore unparseable line */ }
+      }
+      pos = spanEnd
+    }
+    return undefined
   }
 
   // Whether a line of the change log is a whole row.
@@ -538,8 +617,40 @@ export function install(rt) {
     const activeLease = lease !== undefined ? lease : captureWriteLease('memory/journal')
     assertWriteLease(activeLease, 'memory/journal')
     const { path, torn } = journalFor(row.scope, row.op)
-    const { start, text } = await journalTailAsync(path)
-    if (journalled(text, row.id)) {
+    const { start, bytes, text } = await journalTailAsync(path)
+    const journalDir = dirname(path)
+    const journalDirs = new Set()
+    collectMemoryDirs(journalDirs, journalDir)
+    const existing = findJournalRowSpan(bytes, row.id)
+    if (existing !== undefined) {
+      // On Linux, a prior writeback failure can clear the dirty bit while leaving
+      // the row readable in page cache, so reopening and calling fsync() alone
+      // may succeed without flushing those bytes. Rewrite the exact row bytes at
+      // their existing offset to re-dirty the page, then sync file and dirs before
+      // the WAL caller may remove pending.json.
+      assertWriteLease(activeLease, 'memory/journal')
+      const fh = await openFile(path, 'r+')
+      try {
+        let written = 0
+        while (written < existing.slice.length) {
+          const { bytesWritten } = await fh.write(
+            existing.slice,
+            written,
+            existing.slice.length - written,
+            start + existing.offset + written,
+          )
+          if (bytesWritten <= 0) throw new Error(`short write rewriting journal row ${row.id}`)
+          written += bytesWritten
+        }
+        assertWriteLease(activeLease, 'memory/journal')
+        await fh.sync()
+      } finally {
+        await fh.close().catch(() => {})
+      }
+      for (const dir of journalDirs) {
+        assertWriteLease(activeLease, 'memory/journal')
+        await syncDir(dir)
+      }
       rememberRow(row)
       return false
     }
@@ -547,25 +658,34 @@ export function install(rt) {
     const half = text.slice(cut)
     const line = JSON.stringify(row)
     assertWriteLease(activeLease, 'memory/journal')
-    await mkdir(dirname(path), { recursive: true })
+    const firstCreated = await mkdir(journalDir, { recursive: true })
+    collectCreatedDirs(journalDirs, firstCreated, journalDir)
     assertWriteLease(activeLease, 'memory/journal')
     if (half === '') {
-      await appendFile(path, `${line}\n`, 'utf8')
-      rememberRow(row)
-      return true
-    }
-    if (whole(half)) {
+      await appendFile(path, `${line}\n`, { encoding: 'utf8', flush: true })
+    } else if (whole(half)) {
       // A whole row that lost its newline: it is ended, and the row after it starts
       // on a line of its own.
-      await appendFile(path, `\n${line}\n`, 'utf8')
-      rememberRow(row)
-      return true
+      await appendFile(path, `\n${line}\n`, { encoding: 'utf8', flush: true })
+    } else {
+      // Persist the torn line and its directory entry before truncating the original
+      // journal so a crash between truncate and commit cannot lose the torn evidence.
+      await appendFile(torn, `${half}\n`, { encoding: 'utf8', flush: true })
+      const tornDirs = new Set()
+      collectMemoryDirs(tornDirs, dirname(torn))
+      for (const dir of tornDirs) {
+        assertWriteLease(activeLease, 'memory/journal')
+        await syncDir(dir)
+      }
+      assertWriteLease(activeLease, 'memory/journal')
+      await truncate(path, start + Buffer.byteLength(text.slice(0, cut), 'utf8'))
+      assertWriteLease(activeLease, 'memory/journal')
+      await appendFile(path, `${line}\n`, { encoding: 'utf8', flush: true })
     }
-    await appendFile(torn, `${half}\n`, 'utf8')
-    assertWriteLease(activeLease, 'memory/journal')
-    await truncate(path, start + Buffer.byteLength(text.slice(0, cut), 'utf8'))
-    assertWriteLease(activeLease, 'memory/journal')
-    await appendFile(path, `${line}\n`, 'utf8')
+    for (const dir of journalDirs) {
+      assertWriteLease(activeLease, 'memory/journal')
+      await syncDir(dir)
+    }
     rememberRow(row)
     return true
   }
@@ -1062,16 +1182,28 @@ export function install(rt) {
     // The record has to be readable back, so its size is checked before the change
     // is accepted: a record that cannot be read would stop the memory for good.
     const text = serializePending(record)
-    await writeText(pendingPath(root), text, signal === undefined ? undefined : () => {
+    const pendingFile = pendingPath(root)
+    const pendingDir = resolve(dirname(pendingFile))
+    const pendingParent = dirname(pendingDir)
+    const pendingCreated = await writeText(pendingFile, text, signal === undefined ? undefined : () => {
       signal.throwIfAborted()
       if (!reviewOn()) throw new DOMException('Automatic memory review is off', 'AbortError')
     }, lease)
+    const pendingDirs = new Set()
+    collectMemoryDirs(pendingDirs, pendingDir)
+    if (pendingParent !== pendingDir) pendingDirs.add(pendingParent)
+    collectCreatedDirs(pendingDirs, pendingCreated, pendingDir)
     try {
+      for (const dir of pendingDirs) {
+        assertWriteLease(lease, 'memory')
+        await syncDir(dir)
+      }
       await applySteps(steps, lease)
       await journalRow(record.row, lease)
       droppedCache.clear()
       assertWriteLease(lease, 'memory')
-      await unlink(pendingPath(root)).catch(error => { if (error?.code !== 'ENOENT') throw error })
+      await unlink(pendingFile).catch(error => { if (error?.code !== 'ENOENT') throw error })
+      await syncDir(pendingDir)
     } catch (error) {
       rt.warn('ds-bot: memory change %s is pending: %s', id, error)
       throw error
@@ -1086,12 +1218,27 @@ export function install(rt) {
     const lease = captureWriteLease('memory/recover')
     const record = await readPendingAsync(root)
     if (record === undefined) return
+    const pendingFile = pendingPath(root)
+    const pendingDir = resolve(dirname(pendingFile))
+    const pendingParent = dirname(pendingDir)
+    // Enforce the WAL durability barrier before replaying any mutations: a
+    // pending.json readable from page cache after an earlier publish syncDir EIO
+    // is not durable yet.
+    assertWriteLease(lease, 'memory/recover')
+    await syncFile(pendingFile)
+    assertWriteLease(lease, 'memory/recover')
+    await syncDir(pendingDir)
+    if (pendingParent !== pendingDir) {
+      assertWriteLease(lease, 'memory/recover')
+      await syncDir(pendingParent)
+    }
     assertWriteLease(lease, 'memory/recover')
     await applySteps(record.steps, lease)
     await journalRow(record.row, lease)
     droppedCache.clear()
     assertWriteLease(lease, 'memory/recover')
-    await unlink(pendingPath(root)).catch(error => { if (error?.code !== 'ENOENT') throw error })
+    await unlink(pendingFile).catch(error => { if (error?.code !== 'ENOENT') throw error })
+    await syncDir(pendingDir)
   }
 
   // The recovery runs in the writer's line, so it never runs beside a change that is
@@ -1259,9 +1406,11 @@ export function install(rt) {
     let moved = []
     let placed = new Map()
     const linked = () => [...placed.keys()].filter(name => !main.links.includes(name)).reduce((list, name) => addLink(list, name), kept)
-    // A file already past its size (edited by hand) may still shrink.
-    const grew = bodyOf(lines) > bodySize(main)
-    while (grew && bodyOf(linked()) > limit) {
+    // Every change heals a file that is already past its size — edited by hand, or
+    // written before the limit was lowered. The loop itself only runs while the counted
+    // body is over the limit, so a write that shrinks but still leaves it over moves its
+    // oldest entries to a topic, where bot_recall finds them: nothing is lost.
+    while (bodyOf(linked()) > limit) {
       const entries = parseMemory(joinLines(kept)).entries.filter(entry => kept[entry.line] !== keep && !isPinned(entry))
       if (entries.length === 0) break
       const age = entry => (isExpired(entry, today()) ? '' : String(entry.meta.added ?? ''))
@@ -1445,8 +1594,20 @@ export function install(rt) {
       }
       const hasUntil = Object.hasOwn(meta, 'until')
       const keptUntil = !hasUntil && old.meta.until !== undefined ? { until: old.meta.until } : {}
-      const nextMeta = { id: entryId(old), ...keptUntil, ...meta, ...(old.meta.pinned === undefined ? {} : { pinned: old.meta.pinned }) }
+      // A replace changes the fact, not where the entry came from: the day it was saved,
+      // the session it came from and the actor that wrote it stay on the line, and the
+      // change itself is recorded as `updated`. Written over, the old values survived only
+      // in journal.jsonl, so a batch of updates lost the provenance of every entry it
+      // touched (#3389). A change a person makes in the panel still records the panel as
+      // its source: that is where this text came from.
+      const keptFrom = {}
+      if (old.meta.added !== undefined) keptFrom.added = old.meta.added
+      if (actor?.id !== 'user') {
+        for (const key of ['source', 'by']) if (old.meta[key] !== undefined) keptFrom[key] = old.meta[key]
+      }
+      const nextMeta = { id: entryId(old), ...keptUntil, ...meta, ...keptFrom, ...(old.meta.pinned === undefined ? {} : { pinned: old.meta.pinned }) }
       if (hasUntil && (meta.until === undefined || meta.until === null || meta.until === '')) delete nextMeta.until
+      if (squash(text) !== squash(old.text)) nextMeta.updated = today()
       const line = formatEntry(text, nextMeta)
       const lines = [...old.file.lines]
       const before = lines[old.line]
@@ -1837,7 +1998,7 @@ export function install(rt) {
     mkdirSync(dirname(path), { recursive: true })
     const temp = join(dirname(path), `.${basename(path).slice(0, 32)}.${process.pid}.${randomUUID()}.tmp`)
     try {
-      writeFileSync(temp, text, 'utf8')
+      writeFileFlushedSync(temp, text, 'utf8')
       assertWriteLease(lease, 'memory/snapshot')
       replaceFileSync(temp, path)
     } catch (error) {

@@ -1,6 +1,6 @@
 // Telegram Bot API adapter: getUpdates long polling in, sendMessage out. Parts of the
 // protocol mapping follow dsh-im (MIT, © 2026 xmanrui — see NOTICE).
-import { chunkTelegram, toPlain } from '../format.js'
+import { chunkTelegram, hasVisibleTelegramText, telegramGraphemes, telegramGraphemeEnds, telegramHtmlText, telegramPrefixEnd, toPlain, unescapeTelegramHtml } from '../format.js'
 import { discardBody, FILE_LIMIT, IMAGE_LIMIT, readCappedBytes } from './media.js'
 import { retryDelay, retryWait } from './retry.js'
 
@@ -437,34 +437,38 @@ export default {
 const points = text => Array.from(text).length
 
 const escapeHtmlChar = ch => (ch === '&' ? '&amp;' : ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch)
-const escapedPoints = ch => (ch === '&' ? 5 : ch === '<' || ch === '>' ? 4 : 1)
 
-// Longest trailing suffix of plain text whose plain and HTML-escaped forms both fit in `limit`
-// code points. Used when the appended tail itself exceeds a single Telegram message so we never
-// emit broken tags/entities or drop the answer on plain-text fallback.
+function trimTelegramEnd(text) {
+  let end = 0
+  for (const { index, segment } of telegramGraphemes(text)) {
+    if (hasVisibleTelegramText(segment)) end = index + segment.length
+  }
+  return text.slice(0, end)
+}
+
+// Keep the trailing answer within Telegram's message limit without breaking entities.
 function plainTailPair(tail, limit) {
   const plain = toPlain(tail)
-  if (plain.trim() === '') return null
-  const sliceTail = (source) => {
-    const chars = Array.from(source)
-    const kept = []
-    let htmlLen = 0
-    let textLen = 0
-    for (let i = chars.length - 1; i >= 0; i -= 1) {
-      const ch = chars[i]
-      const escLen = escapedPoints(ch)
-      if (htmlLen + escLen > limit || textLen + 1 > limit) break
-      kept.push(ch)
-      htmlLen += escLen
-      textLen += 1
+  if (!hasVisibleTelegramText(plain)) return null
+  const sliceTail = source => {
+    const segments = Array.from(telegramGraphemes(source))
+    let start = source.length
+    let remaining = limit
+    for (let i = segments.length - 1; i >= 0 && remaining > 0; i -= 1) {
+      const { index, segment } = segments[i]
+      const chars = Array.from(segment)
+      if (chars.length > remaining) {
+        if (chars.length > limit) start -= chars.slice(-remaining).join('').length
+        break
+      }
+      start = index
+      remaining -= chars.length
     }
-    kept.reverse()
-    const text = kept.join('')
-    return { html: kept.map(escapeHtmlChar).join(''), text }
+    return source.slice(start)
   }
   const suffix = sliceTail(plain)
-  if (suffix.text.trim() !== '') return suffix
-  return sliceTail(plain.trimEnd())
+  const text = hasVisibleTelegramText(suffix) ? suffix : sliceTail(trimTelegramEnd(plain))
+  return hasVisibleTelegramText(text) ? { html: Array.from(text, escapeHtmlChar).join(''), text } : null
 }
 
 // The {html, text} pair an edit has to write. `send` spreads a long reply over several
@@ -480,20 +484,27 @@ function plainTailPair(tail, limit) {
 function editedPair(text, sentLength) {
   const whole = String(text ?? '')
   if (!Number.isFinite(sentLength) || sentLength <= 0 || sentLength >= whole.length) {
-    return chunkTelegram(whole, TEXT_LIMIT).at(-1) ?? { html: '', text: '' }
+    const chunks = chunkTelegram(whole, TEXT_LIMIT)
+    const last = chunks.at(-1) ?? { html: '', text: '' }
+    if (chunks.length > 1 && sentLength !== whole.length) {
+      const plain = trimTelegramEnd(toPlain(whole))
+      const lastLine = plain.slice(plain.lastIndexOf('\n') + 1)
+      if (!trimTelegramEnd(last.text).endsWith(lastLine)) return plainTailPair(whole, TEXT_LIMIT) ?? last
+    }
+    return last
   }
-  const sent = whole.slice(0, sentLength)
-  const tail = whole.slice(sentLength)
+  const split = telegramGraphemes(whole).containing(sentLength).index
+  const sent = whole.slice(0, split)
+  const tail = whole.slice(split)
   const tailChunks = chunkTelegram(tail, TEXT_LIMIT)
   if (tailChunks.length === 0) {
     // Nothing came after the sent part: the message keeps exactly the chunk it showed.
     return chunkTelegram(sent, TEXT_LIMIT).at(-1) ?? { html: '', text: '' }
   }
-  if (tailChunks.length > 1) {
-    // The appended tail alone exceeds one message (where `chunkTelegram` force-cuts HTML and
-    // plain text independently, risking unclosed tags, broken entities, or an empty plain-text
-    // slice). Keep the full trailing suffix of the answer, matching Discord and Feishu.
-    return plainTailPair(tail, TEXT_LIMIT) ?? chunkTelegram(sent, TEXT_LIMIT).at(-1) ?? { html: '', text: '' }
+  if (tailChunks.length > 1 || points(tail.slice(trimTelegramEnd(tail).length)) >= TEXT_LIMIT) {
+    // The appended tail alone exceeds one message, including padding the chunker
+    // may have dropped. Keep its full visible suffix, matching Discord and Feishu.
+    return plainTailPair(tail, TEXT_LIMIT) ?? tailChunks.at(-1)
   }
   const tailPair = tailChunks[0]
   // The parts join with the line break the leading newline of `tail` meant, so that
@@ -502,7 +513,7 @@ function editedPair(text, sentLength) {
   const roomText = TEXT_LIMIT - points(tailPair.text) - 1
   const head = chunkTelegram(sent, TEXT_LIMIT).at(-1) ?? { html: '', text: '' }
   const keptHtml = trimHtml(head.html, roomHtml)
-  const keptText = Array.from(head.text).slice(0, Math.max(0, roomText)).join('')
+  const keptText = head.text.slice(0, telegramPrefixEnd(head.text, roomText))
   const join = (kept, addition) => kept === '' ? addition : addition === '' ? kept : `${kept}\n${addition}`
   return { html: join(keptHtml, tailPair.html), text: join(keptText, tailPair.text) }
 }
@@ -515,10 +526,13 @@ function editedPair(text, sentLength) {
 function trimHtml(html, budget) {
   const limit = Number.isFinite(budget) ? Math.max(0, Math.trunc(budget)) : 0
   const closingCost = stack => stack.reduce((sum, open) => sum + open.length + 3, 0)
+  const ends = telegramGraphemeEnds(telegramHtmlText(html))
   const stack = []
-  let out = ''
   let used = 0
+  let visibleAt = 0
   let at = 0
+  let end = 0
+  let close = ''
   while (at < html.length) {
     // Cost is counted in code points, the unit the chunker measures the limit in.
     // Tags and entities are ASCII, so their code-point count is their length.
@@ -551,17 +565,17 @@ function trimHtml(html, budget) {
     if (used + cost + afterCost > limit) break
     if (!closing && name !== '') stack.push(name)
     else if (closing && name !== '' && stack.at(-1) === name) stack.pop()
-    out += html.slice(at, next)
+    if (name === '') {
+      visibleAt += unescapeTelegramHtml(html.slice(at, next)).length
+      if (ends.has(visibleAt)) {
+        end = next
+        close = stack.slice().reverse().map(open => `</${open}>`).join('')
+      }
+    }
     used += cost
     at = next
   }
-  let result = out + stack.slice().reverse().map(open => `</${open}>`).join('')
-  let prev
-  do {
-    prev = result
-    result = result.replace(/<([a-z]+)(?:\s[^>]*)?><\/\1>(?=(?:<\/[a-z]+>)*$)/, '')
-  } while (result !== prev)
-  return result
+  return html.slice(0, end) + close
 }
 
 const apiBase = env => String(env.config?.api ?? 'https://api.telegram.org').replace(/\/+$/, '')

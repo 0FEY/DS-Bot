@@ -79,7 +79,7 @@ test('local agent quota is manual, cached and single-flight, even for refresh', 
   const agents = await rt.localAgentsEndpoint('local-agents', {})
   assert.equal(agents.detected.find(agent => agent.route === route).supportsQuota, true)
   assert.equal(calls, 0)
-  assert.equal((await quota({ route: 'local-claude-code' })).status, 'unsupported')
+  assert.equal((await quota({ route: 'local-goose' })).status, 'unsupported')
   assert.equal((await quota({ route: 'local-antigravity@work' })).status, 'unsupported')
   assert.equal(calls, 0)
 
@@ -89,6 +89,10 @@ test('local agent quota is manual, cached and single-flight, even for refresh', 
   assert.equal(calls, 1)
   now += 1000
   assert.deepEqual(await quota(), first)
+  // Cached snapshot is surfaced in local-agents without spawning a probe.
+  const cachedAgents = await rt.localAgentsEndpoint('local-agents', {})
+  assert.deepEqual(cachedAgents.detected.find(agent => agent.route === route).quota, first)
+  assert.equal(calls, 1)
   const [refresh, whileRefreshing] = await Promise.all([quota({ refresh: true }), quota()])
   assert.equal(refresh.fetchedAt, now)
   assert.deepEqual(whileRefreshing, refresh)
@@ -96,6 +100,29 @@ test('local agent quota is manual, cached and single-flight, even for refresh', 
   now += 61_000
   assert.equal((await quota()).fetchedAt, now)
   assert.equal(calls, 3)
+
+  // Batch endpoint returns cached snapshots without probing when cachedOnly is set.
+  const batchCached = await rt.localAgentsEndpoint('local-agent-quotas', { routes: [route], cachedOnly: true })
+  assert.equal(batchCached.quotas[route].fetchedAt, now)
+  assert.equal(calls, 3)
+})
+
+test('quota skips signed-out CLIs without spawning a probe', async (t) => {
+  const { rt } = await localHost(t)
+  const route = 'local-antigravity'
+  ENGINES[route].quota = {
+    ...ENGINES[route].quota,
+    probe: t.mock.fn(),
+  }
+  install(rt, {
+    probeVersion: async () => ({ ok: true, version: 'agy 1.5.22' }),
+    probeSignIn: async () => false,
+  })
+  await rt.localAgentsEndpoint('local-agents', {})
+  const view = await rt.localAgentsEndpoint('local-agent-quota', { route })
+  assert.equal(view.status, 'unsupported')
+  assert.equal(view.unsupportedReason, 'not-signed-in')
+  assert.equal(ENGINES[route].quota.probe.mock.callCount(), 0)
 })
 
 test('quota does not run /usage on an older CLI', async (t) => {

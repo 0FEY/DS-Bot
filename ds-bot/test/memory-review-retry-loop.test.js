@@ -171,13 +171,26 @@ function start({
 
 const settle = (ms = 10) => new Promise(resolve => setTimeout(resolve, ms))
 
+// All three wait loops share one contract: the retry/backoff timers run on the
+// injected fake clock (fired deterministically by clock.advance), but the review
+// work itself — model stream consumption, one WAL commit per kept change, and
+// the cursor write — is real asynchronous I/O that takes real wall-clock time.
+// That cost is platform-dependent: Windows file flushes and temp-file renames
+// can stall for hundreds of milliseconds each under antivirus scanning, so a
+// fixed ITERATION budget (whose wall-clock value varies with event-loop lag)
+// flakes in either direction on a slow or loaded machine. A wall-clock deadline
+// with a real yield per round tracks the work instead: generous enough for a
+// slow CI runner, bounded enough that a genuinely stuck review still fails fast.
+const SETTLE_DEADLINE_MS = 30_000
+
 async function reviewed(r) {
-  for (let tries = 0; tries < 200; tries += 1) {
+  const deadline = Date.now() + SETTLE_DEADLINE_MS
+  for (;;) {
     r.clock.advance(0)
-    await settle(10)
     if ((await r.call('state', {})).value.memoryReviews === 0) return
+    if (Date.now() >= deadline) throw new Error('memory review did not settle')
+    await settle(15)
   }
-  throw new Error('memory review did not settle')
 }
 
 // Every failed review logs exactly one `memory review of <key> failed` warning,
@@ -185,17 +198,23 @@ async function reviewed(r) {
 // place once it appears.
 async function failuresReached(r, count) {
   const failures = () => r.warnings.filter(line => line.includes('memory review of') && line.includes(' failed: ')).length
-  for (let i = 0; i < 300 && failures() < count; i += 1) {
+  const deadline = Date.now() + SETTLE_DEADLINE_MS
+  while (failures() < count) {
     r.clock.advance(0)
-    await settle(10)
+    if (failures() >= count) break
+    assert.ok(Date.now() < deadline, `timed out waiting for ${count} recorded failures, saw ${failures()}: ${r.warnings.join('\n')}`)
+    await settle(15)
   }
   assert.equal(failures(), count, `expected ${count} recorded failures, saw ${failures()}: ${r.warnings.join('\n')}`)
 }
 
 async function requestsReached(r, count) {
-  for (let i = 0; i < 300 && r.requests.length < count; i += 1) {
+  const deadline = Date.now() + SETTLE_DEADLINE_MS
+  while (r.requests.length < count) {
     r.clock.advance(0)
-    await settle(10)
+    if (r.requests.length >= count) break
+    assert.ok(Date.now() < deadline, `timed out waiting for ${count} model calls, saw ${r.requests.length}`)
+    await settle(15)
   }
   assert.equal(r.requests.length, count, `expected ${count} model calls, saw ${r.requests.length}`)
 }

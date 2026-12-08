@@ -10,7 +10,7 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isLoopbackHost } from '../src/host/api/auth.js'
@@ -147,6 +147,36 @@ function usage() {
     '  --token-file <path>     Read Bearer token from file (default: DS_BOT_API_TOKEN env)',
     '  --json                  Output raw JSON',
   ].join('\n')
+}
+
+function offlineRepairGuidance(error, args, positional) {
+  const catalog = '@deepseek-ai/dsh-session-format-catalog'
+  if (error.code !== 'ERR_MODULE_NOT_FOUND' || !error.message.startsWith(`Cannot find package '${catalog}' imported from `)) return undefined
+
+  const docs = 'https://github.com/Fei-Craft/DS-Bot/blob/main/docs/known-issues.md#a-bot-session-will-not-open-toolresult-is-outside-an-open-turn-or-out-of-step-orphan-toolresult'
+  const guidance = `Quit DS Bot and any DSH instances using the same data folder. With Node.js 24 or later, open a terminal in an empty directory outside DSH and any npm project, then follow the offline npm exec instructions: ${docs}`
+  if (process.platform === 'win32') return guidance
+  let cwd = ''
+  if (!positional.every(isAbsolute)) {
+    try {
+      cwd = process.cwd().replace(/\/$/u, '')
+    } catch {
+      return guidance
+    }
+  }
+  const paths = positional.map(path => isAbsolute(path) ? path : `${cwd}/${path}`)
+  if (paths.some(path => /[\p{Cc}\p{Cf}]/u.test(path))) return guidance
+
+  const dsh = '0.2.2-rc.5'
+  const packages = ['ds-bot', '@deepseek-ai/cordis@4.1.0', ...[
+    '@deepseek-ai/dsh-error', '@deepseek-ai/dsh-scope', '@deepseek-ai/dsh-session', catalog,
+  ].map(name => `${name}@${dsh}`)]
+  const quotedPaths = paths.map(path => `'${path.replaceAll("'", "'\\''")}'`)
+  const command = [
+    'npm exec --legacy-peer-deps', ...packages.map(name => `--package=${name}`),
+    '-- ds-bot repair-session', ...args, ...quotedPaths,
+  ].join(' ')
+  return `${guidance}\nIn a POSIX shell, run:\n  ${command}`
 }
 
 async function apiRequest({ endpoint, token, method = 'GET', path, body, headers = {} }) {
@@ -389,10 +419,17 @@ export async function main(argv) {
       }
       return 0
     } catch (error) {
+      const guidance = offlineRepairGuidance(error,
+        [...(checkOnly ? ['--check'] : inPlace ? ['--in-place'] : []), ...(asJson ? ['--json'] : [])],
+        positional)
       if (asJson) {
-        console.log(JSON.stringify({ repaired: false, error: error.message, violations: error.violations ?? [] }, null, 2))
+        console.log(JSON.stringify({
+          repaired: false, error: error.message, violations: error.violations ?? [],
+          ...(guidance === undefined ? {} : { guidance }),
+        }, null, 2))
       } else {
         console.error(`Session repair refused: ${error.message}`)
+        if (guidance !== undefined) console.error(guidance)
         if (Array.isArray(error.violations) && error.violations.length > 0) {
           for (const v of error.violations) {
             const loc = v.seq >= 0 ? `seq ${v.seq} (${v.type})` : v.type

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
-import { createServer } from 'node:http'
 import { test } from 'node:test'
 import discord from '../src/host/im/platforms/discord.js'
+import { rawWsServer } from './fake-ws.js'
+import { clearProxyEnv, connectProxy, withProxyEnv } from './proxy-fixture.js'
+
+clearProxyEnv()
 
 // In-memory Discord harness: a fake WebSocket class that records every constructor
 // URL, greets with an op-10 hello, and can be told to drop, refuse writes or skip
@@ -500,6 +502,49 @@ test('a blackholed close handshake on heartbeat loss still reconnects', async (t
   assert.equal(fix.sockets.length, countBefore)
 })
 
+test('a drop whose close verdict is slow never reconnects ahead of the classification', async (t) => {
+  // The regression this guards: the fallback reconnect timer was armed on
+  // every drop, spaced to fire after the terminate grace in a healthy event
+  // loop. Under a stall both timers expire together and the fallback's open()
+  // ran before terminate()'s close event delivered the close code — a second
+  // socket identified next to an unclassified fatal close. On a socket that
+  // can terminate() the close event is guaranteed, so no fallback may exist:
+  // only the classified close may start the reconnect. This fake blackholes
+  // the close handshake and its terminate() delivers the close event slowly,
+  // past the moment the fallback (CLOSE_GRACE_MS + first backoff) would fire.
+  const events = []
+  const fix = fixture(t, {
+    heartbeatInterval: 25,
+    onConstruct: (sock, index) => {
+      events.push(['construct', index])
+      if (index !== 0) return
+      sock.close = (code, reason) => { sock.closeCalls.push({ code, reason }); sock.readyState = 2 }
+      sock.terminate = () => {
+        sock.readyState = 3
+        // The verdict arrives 600ms after terminate(): past CLOSE_GRACE_MS +
+        // retryDelay(0) = 1250ms from the drop, where the removed fallback
+        // timer used to dial the replacement.
+        setTimeout(() => {
+          events.push(['close', 0])
+          sock.emitClose(1006, 'blackholed')
+        }, 600)
+      }
+    },
+  })
+  const { socket } = await connectReady(t, fix)
+  events.length = 0
+  socket.receive({ op: 7, d: null })
+  const recovered = await until(() => fix.sockets[1], 200)
+  assert.ok(recovered, 'the classified non-fatal close still reconnects')
+  const closeAt = events.findIndex(event => event[0] === 'close')
+  const replacementAt = events.findIndex(event => event[0] === 'construct')
+  assert.ok(closeAt >= 0, 'the close event fired')
+  assert.ok(replacementAt > closeAt, `the replacement is dialed only after the close verdict arrived (events: ${JSON.stringify(events)})`)
+  assert.ok(socket.closeCalls.some(call => call.reason === 'Reconnect requested'), 'the polite close was attempted first')
+  await until(() => recovered.sent.some(packet => packet.op === 6))
+  recovered.receive({ op: 0, t: 'RESUMED', s: 9, d: {} })
+})
+
 test('a body-read abort on a non-2xx reply preserves the HTTP status and Retry-After header', async (t) => {
   const aborted429 = () => ({
     ok: false,
@@ -537,19 +582,22 @@ test('blank or boolean retry_after in body falls back to the Retry-After header'
   }
 })
 
-test('a socket stuck in CLOSING without a close event is dropped after the bounded grace window and reconnects', async (t) => {
+test('a socket stuck in CLOSING without a close event is dropped at the first beat that notices and reconnects', async (t) => {
   const fix = fixture(t, { heartbeatInterval: 25 })
   const { socket, statuses } = await connectReady(t, fix)
   const readyIndex = statuses.findIndex(s => s.state === 'ready')
   assert.ok(readyIndex >= 0)
   // Half-open TCP peer: socket moves to CLOSING (readyState 2) and never emits 'close'.
+  // The first beat that notices drops it at once — no grace window, because a
+  // terminating teardown preserves the close code the peer already sent — and
+  // the fallback reconnects even though this fake never delivers a close event.
   socket.close = (code, reason) => { socket.closeCalls.push({ code, reason }) }
   socket.readyState = 2
   const recovered = await until(() => fix.sockets[1], 400)
-  assert.ok(recovered, 'watchdog must drop the stuck CLOSING socket after the bounded grace window and open a new generation')
+  assert.ok(recovered, 'watchdog must drop the stuck CLOSING socket and open a new generation')
   assert.ok(
-    socket.closeCalls.some(call => call.code === 4000 && call.reason === 'Heartbeat lost'),
-    'dropSocket attempts close(4000, "Heartbeat lost") on the stuck socket',
+    socket.closeCalls.some(call => call.code === 4000 && call.reason === 'Socket closing'),
+    'dropSocket tears the stuck socket down as closing, not as a missed heartbeat',
   )
   assert.ok(
     statuses.slice(readyIndex + 1).some(s => s.state === 'connecting'),
@@ -567,7 +615,7 @@ test('a socket stuck in CLOSING without a close event is dropped after the bound
   assert.equal(fix.attempts.length, attemptsBefore)
 })
 
-test('op 10 arriving while the socket is not open drops after bounded grace and reconnects instead of wedging', async (t) => {
+test('op 10 arriving while the socket is not open drops the socket at once instead of writing into it', async (t) => {
   const fix = fixture(t, {
     heartbeatInterval: 25,
     onConstruct: (sock, index) => {
@@ -585,11 +633,11 @@ test('op 10 arriving while the socket is not open drops after bounded grace and 
   })
   t.after(() => handle.stop())
   const recovered = await until(() => fix.sockets[1], 400)
-  assert.ok(recovered, 'op 10 on a non-open socket arms bounded watchdog fallback and opens a new generation')
+  assert.ok(recovered, 'op 10 on a non-open socket drops it and opens a new generation')
   assert.equal(fix.sockets[0].sent.length, 0, 'IDENTIFY is not written to the non-open socket')
   assert.ok(
-    fix.sockets[0].closeCalls.some(call => call.code === 4000 && call.reason === 'Heartbeat lost'),
-    'first socket is closed via dropSocket after bounded grace',
+    fix.sockets[0].closeCalls.some(call => call.code === 4000 && call.reason === 'Socket closing'),
+    'first socket is torn down as closing the moment the write into it is attempted',
   )
   await until(() => recovered.sent.some(packet => packet.op === 2))
   recovered.receive({
@@ -597,143 +645,6 @@ test('op 10 arriving while the socket is not open drops after bounded grace and 
     d: { session_id: 's1', resume_gateway_url: 'wss://resume.discord.example', user: { id: '81', username: 'fakebot' } },
   })
   await until(() => statuses.some(s => s.state === 'ready'))
-})
-
-test('a real WebSocket receiving fatal close 4004 with delayed TCP teardown stays in error even if heartbeat fires while CLOSING (with or without prior ACK)', async () => {
-  const wsFrame = (opcode, payload) => {
-    const body = Buffer.isBuffer(payload) ? payload : Buffer.from(payload)
-    if (body.length < 126) return Buffer.concat([Buffer.from([0x80 | opcode, body.length]), body])
-    const hdr = Buffer.alloc(4)
-    hdr[0] = 0x80 | opcode
-    hdr[1] = 126
-    hdr.writeUInt16BE(body.length, 2)
-    return Buffer.concat([hdr, body])
-  }
-  const runCase = async ({ leaveHeartbeatUnacked }) => {
-    const openSockets = new Set()
-    const timeline = []
-    let upgrades = 0
-    let observedClosingRead = false
-    const server = createServer()
-    server.on('upgrade', (req, sock) => {
-      upgrades += 1
-      openSockets.add(sock)
-      sock.on('close', () => openSockets.delete(sock))
-      const key = req.headers['sec-websocket-key']
-      const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
-      sock.write(
-        'HTTP/1.1 101 Switching Protocols\r\n'
-        + 'Upgrade: websocket\r\n'
-        + 'Connection: Upgrade\r\n'
-        + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
-      )
-      const interval = leaveHeartbeatUnacked ? 250 : 400
-      sock.write(wsFrame(0x1, JSON.stringify({ op: 10, d: { heartbeat_interval: interval } })))
-      let frames = 0
-      sock.on('data', () => {
-        frames += 1
-        if (frames === 1) {
-          sock.write(wsFrame(0x1, JSON.stringify({
-            op: 0, t: 'READY', s: 1,
-            d: { session_id: 'real-s1', resume_gateway_url: `ws://127.0.0.1:${server.address().port}`, user: { id: '81', username: 'realbot' } },
-          })))
-          if (!leaveHeartbeatUnacked) {
-            const closePayload = Buffer.alloc(2)
-            closePayload.writeUInt16BE(4004, 0)
-            setTimeout(() => {
-              if (sock.destroyed) return
-              timeline.push('server-4004')
-              sock.write(wsFrame(0x8, closePayload))
-              setTimeout(() => {
-                if (!sock.destroyed) {
-                  timeline.push('server-fin')
-                  sock.end()
-                }
-              }, 140)
-            }, 20)
-          }
-          return
-        }
-        // In the unacked-heartbeat case, the 2nd client frame is op:1 heartbeat;
-        // do NOT send op:11 ACK, instead send fatal close 4004 with delayed FIN so
-        // the 2nd beat fires while heartbeatAcked === false AND readyState === CLOSING.
-        if (leaveHeartbeatUnacked && frames === 2) {
-          const closePayload = Buffer.alloc(2)
-          closePayload.writeUInt16BE(4004, 0)
-          setTimeout(() => {
-            if (sock.destroyed) return
-            timeline.push('server-4004')
-            sock.write(wsFrame(0x8, closePayload))
-            setTimeout(() => {
-              if (!sock.destroyed) {
-                timeline.push('server-fin')
-                sock.end()
-              }
-            }, 160)
-          }, 180)
-        }
-      })
-    })
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-    const port = server.address().port
-    const closeServer = () => new Promise((resolve) => {
-      for (const sock of openSockets) sock.destroy()
-      server.close(() => resolve())
-    })
-    const statuses = []
-    const origRandom = Math.random
-    Math.random = () => (leaveHeartbeatUnacked ? 0.08 : 0.15)
-    // Spy on readyState reads on the real Node WebSocket to prove beat() observed CLOSING before FIN.
-    const RealWS = globalThis.WebSocket
-    class ObservedWebSocket extends RealWS {
-      get readyState() {
-        const value = super.readyState
-        if (value === 2 && !observedClosingRead) {
-          observedClosingRead = true
-          timeline.push('beat-saw-closing')
-        }
-        return value
-      }
-    }
-    const env = {
-      fetch: async () => ({
-        ok: true, status: 200,
-        headers: { get: () => null },
-        json: async () => ({ url: `ws://127.0.0.1:${port}` }),
-        text: async () => JSON.stringify({ url: `ws://127.0.0.1:${port}` }),
-      }),
-      WebSocket: ObservedWebSocket,
-      log: { warn() {} },
-      baseUrl: 'https://discord.example/api/v10',
-      gatewayUrl: `ws://127.0.0.1:${port}`,
-    }
-    const handle = discord.connect({ token: 'tok' }, env, {
-      onMessage: () => {},
-      onAction: () => {},
-      onStatus: status => statuses.push(status),
-    })
-    try {
-      await until(() => statuses.some(s => s.state === 'error'), 2500)
-      const err = statuses.find(s => s.state === 'error')
-      assert.match(err.error, /4004/)
-      assert.equal(observedClosingRead, true, `beat() must observe readyState===CLOSING before FIN (timeline=${timeline.join(' -> ')})`)
-      assert.ok(
-        timeline.indexOf('server-4004') >= 0
-          && timeline.indexOf('beat-saw-closing') > timeline.indexOf('server-4004')
-          && timeline.indexOf('server-fin') > timeline.indexOf('beat-saw-closing'),
-        `expected server-4004 -> beat-saw-closing -> server-fin order, got ${timeline.join(' -> ')}`,
-      )
-      await sleep(380)
-      assert.equal(upgrades, 1, 'fatal close 4004 must never trigger a reconnect')
-      assert.equal(statuses.at(-1)?.state, 'error')
-    } finally {
-      Math.random = origRandom
-      await handle.stop()
-      await closeServer()
-    }
-  }
-  await runCase({ leaveHeartbeatUnacked: false })
-  await runCase({ leaveHeartbeatUnacked: true })
 })
 
 test('a fatal close detaches the socket and ignores late op 7/9/dispatch messages', async (t) => {
@@ -759,4 +670,555 @@ test('a fatal close detaches the socket and ignores late op 7/9/dispatch message
   assert.equal(socket.closeCalls.length, 0, 'late op 7/9 never invokes dropSocket on the detached socket')
   assert.equal(socket.sent.length, sentBefore, 'no heartbeats or identify frames fire after fatal close')
   assert.equal(messages.length, 0, 'late dispatch packets are ignored after fatal close')
+})
+
+// ---- real TCP blackhole tests ----------------------------------------------
+// These run the production socket class (`ws`, chosen automatically because no
+// fake WebSocket is injected) against a real loopback peer that blackholes
+// close frames. The server-side `closed` flag proves the client reclaimed the
+// TCP transport instead of leaking it in CLOSING forever; undici's WebSocket,
+// which the host passes in without this fix, has no terminate() and leaks.
+
+const rawDiscordEnv = (port, extraConfig = {}) => ({
+  fetch: async () => ({
+    ok: true, status: 200,
+    headers: { get: () => null },
+    json: async () => ({ url: `ws://127.0.0.1:${port}` }),
+    text: async () => JSON.stringify({ url: `ws://127.0.0.1:${port}` }),
+  }),
+  config: Object.keys(extraConfig).length > 0 ? extraConfig : undefined,
+  log: { warn() {} },
+})
+
+const discordHello = (interval = 150) => JSON.stringify({ op: 10, d: { heartbeat_interval: interval } })
+const discordReady = (url) => JSON.stringify({
+  op: 0, t: 'READY', s: 1,
+  // The resume address is the same server, reachable: a test that asserts no
+  // second connection is only meaningful when a wrong reconnect would actually
+  // land here and be seen.
+  d: { session_id: 'raw-s1', resume_gateway_url: url, user: { id: '81', username: 'realbot' } },
+})
+// Script for a healthy gateway connection: hello, READY on identify, RESUMED on
+// resume, heartbeat ACKs. Used for every connection after the blackholed one.
+const healthyGateway = (conn, url) => {
+  conn.send(discordHello())
+  conn.onFrame = ({ payload }) => {
+    const packet = JSON.parse(payload)
+    if (packet.op === 2) conn.send(discordReady(url ?? 'ws://127.0.0.1:1'))
+    if (packet.op === 6) conn.send(JSON.stringify({ op: 0, t: 'RESUMED', s: 9, d: {} }))
+    if (packet.op === 1) conn.send(JSON.stringify({ op: 11, d: null }))
+  }
+}
+
+test('a blackholed gateway reclaims the dead TCP socket and reconnects (production ws path)', async (t) => {
+  const server = await rawWsServer({
+    script(conn) {
+      conn.send(discordHello())
+      if (conn.index !== 0) healthyGateway(conn)
+      // Connection 0 blackholes after the hello: no identify reply, no heartbeat
+      // ACKs, and the close frame is read but never answered.
+    },
+  })
+  t.after(() => server.close())
+  const port = server.server.address().port
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, rawDiscordEnv(port), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  const first = await until(() => server.connections[0])
+  assert.ok(first, 'the first connection reached the gateway')
+  assert.equal(await until(() => first.closeReceived, 150), true, 'the watchdog close() reached the blackholed peer')
+  assert.equal(await until(() => first.closed, 150), true, 'the blackholed TCP socket is reclaimed instead of leaked')
+  assert.equal(
+    await until(() => server.connections.length >= 2 && statuses.filter(s => s.state === 'ready').length >= 1, 150),
+    true, 'the bot reconnects on a fresh socket and reaches ready',
+  )
+  assert.equal(server.connections.length, 2, 'exactly one replacement socket — no reconnect storm')
+  await sleep(400)
+  assert.equal(server.connections.length, 2, 'the dead socket never resurrects a second reconnect')
+})
+
+test('a blackholed upgrade before hello times out, reclaims the socket and recovers', async (t) => {
+  const server = await rawWsServer({
+    hangUpgrade: index => index === 0,
+    script(conn) { healthyGateway(conn) },
+  })
+  t.after(() => server.close())
+  const port = server.server.address().port
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, rawDiscordEnv(port, { socketTimeoutMs: 150 }), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  const first = await until(() => server.connections[0])
+  assert.ok(first, 'the first connection reached TCP')
+  assert.equal(await until(() => first.closed, 150), true, 'the stalled handshake is reclaimed instead of stranded forever')
+  assert.equal(
+    await until(() => server.connections.length >= 2 && statuses.some(s => s.state === 'ready'), 150),
+    true, 'the retry completes the upgrade and identifies',
+  )
+})
+
+test('an upgrade that completes but never delivers hello times out and recovers', async (t) => {
+  const server = await rawWsServer({
+    script(conn) {
+      if (conn.index !== 0) healthyGateway(conn)
+      // Connection 0 finishes the upgrade and then never speaks: no op 10 at all.
+    },
+  })
+  t.after(() => server.close())
+  const port = server.server.address().port
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, rawDiscordEnv(port, { socketTimeoutMs: 150 }), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  const first = await until(() => server.connections[0])
+  assert.equal(await until(() => first.upgraded, 40), true, 'the upgrade itself completed')
+  assert.equal(await until(() => first.closed, 150), true, 'the hello-less socket is reclaimed')
+  assert.equal(
+    await until(() => server.connections.length >= 2 && statuses.some(s => s.state === 'ready'), 150),
+    true, 'the retry receives a hello and reaches ready',
+  )
+})
+
+// A fatal close frame from the server with the TCP FIN withheld. The client's
+// close event cannot come from the transport — only the watchdog tearing the
+// stuck CLOSING socket down delivers it, with the frame's real code. The
+// verdict must be error, the resume address (reachable on this same server)
+// must never be dialed, and no second upgrade may ever appear.
+test('a fatal 4004 close frame with blackholed FIN reaches error fast and never reconnects (production ws path)', async (t) => {
+  const server = await rawWsServer({
+    script(conn) {
+      conn.send(discordHello(150))
+      if (conn.index !== 0) { healthyGateway(conn, server?.url); return }
+      conn.holdOpen = true
+      conn.onFrame = ({ payload }) => {
+        const packet = JSON.parse(payload)
+        if (packet.op === 2) {
+          conn.send(discordReady(server?.url ?? rawUrl()))
+          // The gateway refuses the session fatally, then blackholes the TCP
+          // teardown: no close handshake answer to the client's echo, no FIN.
+          setTimeout(() => {
+            if (conn.tcp.destroyed) return
+            conn.sendClose(4004)
+            conn.onFrame = () => {}
+          }, 30)
+          conn.onFrame = () => {}
+        }
+      }
+    },
+  })
+  t.after(() => server.close())
+  const port = server.server.address().port
+  const rawUrl = () => `ws://127.0.0.1:${port}`
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, rawDiscordEnv(port), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  assert.equal(await until(() => statuses.some(s => s.state === 'ready'), 100), true, 'the session is ready before the fatal close')
+  const error = await until(() => statuses.find(s => s.state === 'error'), 100)
+  assert.ok(error, 'the fatal close code reaches the status even though the FIN never comes')
+  assert.match(error.error, /4004/)
+  const first = server.connections[0]
+  assert.equal(await until(() => first.ended || first.closed, 100), true, 'the fatally closed socket is reclaimed')
+  await sleep(600)
+  assert.equal(server.connections.length, 1, 'a fatal close never reconnects, even with a reachable resume address')
+  assert.equal(statuses.at(-1)?.state, 'error')
+})
+
+// The race the classification redesign exists for: the server asks for a
+// reconnect (op 7), so the client closes its socket, and the fatal close frame
+// is already on the wire answering that close. The reconnect must wait for the
+// verdict instead of racing ahead of it: before the fix the first backoff
+// (250ms) beat the terminate grace (1s), so a second connection identified
+// next to the in-flight 4004 and was stranded half-dead when the late close
+// detached its generation. Now no second upgrade may ever appear, and the
+// error verdict still lands once the bounded teardown delivers the real code.
+test('a fatal 4004 racing the client\'s own reconnect close never produces a second upgrade (production ws path)', async (t) => {
+  const server = await rawWsServer({
+    script(conn) {
+      conn.send(discordHello(150))
+      if (conn.index !== 0) { healthyGateway(conn, server?.url); return }
+      conn.holdOpen = true
+      conn.onFrame = ({ payload }) => {
+        const packet = JSON.parse(payload)
+        if (packet.op === 2) {
+          conn.send(discordReady(server?.url ?? `ws://127.0.0.1:${server.server.address().port}`))
+          setTimeout(() => {
+            if (conn.tcp.destroyed) return
+            // Same TCP flight: the client reads the reconnect request first and
+            // close()s, with the fatal frame arriving as the answer to that
+            // close — exactly a 4004 delivered on a socket the watchdog owns.
+            conn.send(JSON.stringify({ op: 7, d: null }))
+            conn.sendClose(4004)
+            conn.onFrame = () => {}
+          }, 30)
+          conn.onFrame = () => {}
+        }
+      }
+    },
+  })
+  t.after(() => server.close())
+  const port = server.server.address().port
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, rawDiscordEnv(port), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  const first = await until(() => server.connections[0])
+  assert.ok(first, 'the first connection reached the gateway')
+  assert.equal(await until(() => statuses.some(s => s.state === 'ready'), 100), true, 'the session is ready before the reconnect request')
+  assert.equal(await until(() => first.closeReceived, 100), true, 'the client answers the reconnect request with a close frame')
+  const error = await until(() => statuses.find(s => s.state === 'error'), 150)
+  assert.ok(error, 'the in-flight fatal close still decides the connection')
+  assert.match(error.error, /4004/)
+  await sleep(600)
+  assert.equal(server.connections.length, 1, 'no second upgrade is ever dialed, even though the resume address is reachable')
+  assert.equal(server.connections.length, 1, 'still one connection after the full backoff window')
+  assert.ok(
+    !first.frames.some(frame => frame.opcode === 1 && JSON.parse(frame.payload).op === 6),
+    'no resume frame left the client after the fatal close',
+  )
+  assert.equal(statuses.at(-1)?.state, 'error')
+})
+
+// A non-fatal server close (1000) with the TCP FIN withheld: the close frame's
+// code is not fatal, so the connection must recover — and promptly, because
+// the watchdog's teardown delivers the close event instead of the transport.
+// Before the drop-on-closing fix the adapter sat in `ready` until the ws close
+// timeout (30s) with a dead socket.
+test('a non-fatal server close with blackholed FIN reconnects promptly on the production ws path', async (t) => {
+  const server = await rawWsServer({
+    script(conn) {
+      conn.send(discordHello(150))
+      if (conn.index !== 0) { healthyGateway(conn); return }
+      conn.holdOpen = true
+      conn.onFrame = ({ payload }) => {
+        const packet = JSON.parse(payload)
+        if (packet.op === 2) {
+          conn.send(discordReady())
+          setTimeout(() => {
+            if (conn.tcp.destroyed) return
+            conn.sendClose(1000)
+            conn.onFrame = () => {}
+          }, 30)
+          conn.onFrame = () => {}
+        }
+      }
+    },
+  })
+  t.after(() => server.close())
+  const port = server.server.address().port
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, rawDiscordEnv(port), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  assert.equal(await until(() => statuses.some(s => s.state === 'ready'), 100), true, 'the session is ready before the close')
+  const recovered = await until(() => server.connections[1], 100)
+  assert.ok(recovered, 'the watchdog reclaims the stuck CLOSING socket and reconnects well before the ws close timeout')
+  assert.equal(await until(() => statuses.filter(s => s.state === 'ready').length >= 2, 100), true, 'the replacement socket reaches ready')
+})
+
+// The production case the peer-close bounding exists for: Discord's real
+// heartbeat interval is 41.25 seconds, so the first watchdog beat lands long
+// after ws's own 30-second close timer — a server-initiated fatal close whose
+// FIN never arrives used to surface in `error` half a minute late while the
+// connection sat in `ready` on a dead socket. The bounded peer close must
+// deliver the verdict inside the terminate grace, and no heartbeat may be
+// what triggers it: the interval is the production one, so no beat fires at
+// all inside the verdict window.
+test('a server-initiated 4004 with withheld FIN reaches error in seconds under the production 41.25s heartbeat (production ws path)', async (t) => {
+  const server = await rawWsServer({
+    script(conn) {
+      conn.send(discordHello(41_250))
+      if (conn.index !== 0) { healthyGateway(conn); return }
+      conn.holdOpen = true
+      conn.onFrame = ({ payload }) => {
+        const packet = JSON.parse(payload)
+        if (packet.op === 2) {
+          conn.send(discordReady())
+          setTimeout(() => {
+            if (conn.tcp.destroyed) return
+            // The fatal close frame, then silence: no close handshake answer,
+            // no FIN. With the production heartbeat no client write ever
+            // notices the stuck CLOSING socket — only the bounded peer close
+            // can deliver the verdict.
+            conn.closeSentAt = Date.now()
+            conn.sendClose(4004)
+            conn.onFrame = () => {}
+          }, 30)
+          conn.onFrame = () => {}
+        }
+      }
+    },
+  })
+  t.after(() => server.close())
+  const port = server.server.address().port
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, rawDiscordEnv(port), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  assert.equal(await until(() => statuses.some(s => s.state === 'ready'), 100), true, 'the session is ready before the fatal close')
+  const first = server.connections[0]
+  const error = await until(() => statuses.find(s => s.state === 'error'), 100)
+  assert.ok(error, 'the fatal close code reaches the status even though the FIN never comes')
+  assert.match(error.error, /4004/)
+  const elapsed = Date.now() - first.closeSentAt
+  assert.ok(
+    elapsed < 3_000,
+    `the verdict lands inside the terminate grace (~1s), not after the ws 30s close timeout or the first 41s heartbeat (took ${elapsed}ms)`,
+  )
+  assert.equal(first.ended, true, 'the stuck socket is reclaimed by terminating the transport')
+  await sleep(600)
+  assert.equal(server.connections.length, 1, 'a fatal close never reconnects, even with a reachable resume address')
+  assert.equal(statuses.at(-1)?.state, 'error')
+})
+
+// The inverse case the peer-close bounding must never regress: a graceful
+// server close — the close frame AND the TCP FIN arriving promptly, the
+// normal way every healthy teardown goes — completes within milliseconds, so
+// the terminate timer the hook arms is cancelled by the close event and the
+// transport is never destroyed mid-handshake. The proof is the verdict
+// arriving well before the terminate grace could: a close event that only
+// terminate() delivered would land at ~1s, while the natural one is measured
+// in single-digit milliseconds. No error and a fast recovery close the case.
+test('a graceful server close reconnects through the transport FIN inside milliseconds, never the terminate grace (production ws path)', async (t) => {
+  const server = await rawWsServer({
+    script(conn) {
+      conn.send(discordHello(41_250))
+      if (conn.index !== 0) { healthyGateway(conn); return }
+      conn.onFrame = ({ payload }) => {
+        const packet = JSON.parse(payload)
+        if (packet.op === 2) {
+          conn.send(discordReady())
+          setTimeout(() => {
+            if (conn.tcp.destroyed) return
+            // A polite peer: the close frame, then its own FIN right behind
+            // it — the normal end of every long-lived gateway connection.
+            conn.closeSentAt = Date.now()
+            conn.sendClose(1000)
+            conn.tcp.end()
+            conn.onFrame = () => {}
+          }, 30)
+          conn.onFrame = () => {}
+        }
+      }
+    },
+  })
+  t.after(() => server.close())
+  const port = server.server.address().port
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, rawDiscordEnv(port), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  assert.equal(await until(() => statuses.some(s => s.state === 'ready'), 100), true, 'the session is ready before the close')
+  const first = server.connections[0]
+  const readyCount = statuses.filter(s => s.state === 'ready').length
+  // The startup already emitted `connecting` once: only a transition AFTER
+  // the ready state is the close verdict, so the elapsed measurement below
+  // cannot be fooled by the connection's own startup.
+  const readyAt = statuses.findIndex(s => s.state === 'ready')
+  assert.equal(
+    await until(() => statuses.slice(readyAt + 1).some(s => s.state === 'connecting'), 60),
+    true, 'the close verdict classifies the drop',
+  )
+  const elapsed = Date.now() - first.closeSentAt
+  assert.ok(
+    elapsed < 500,
+    `the verdict came from the transport FIN, not the 1s terminate grace (took ${elapsed}ms)`,
+  )
+  assert.equal(first.hadError, false, 'the server end of the transport closed cleanly, never reset by a mid-handshake destroy')
+  assert.equal(await until(() => statuses.filter(s => s.state === 'ready').length > readyCount, 100), true, 'the non-fatal close reconnects and reaches ready again')
+  assert.equal(statuses.some(s => s.state === 'error'), false, 'a graceful close is never an error')
+})
+
+// The race the classification redesign exists for, forced deterministically:
+// the gateway asks for a reconnect (op 7) and its fatal close frame is on the
+// same TCP flight, so the client close()s and the in-flight verdict is already
+// bounded. Then the event loop stalls past BOTH deadlines at once — the
+// terminate grace (1s) and the removed fallback reconnect timer (1.25s) — so
+// they expire in the same timers phase, the exact ordering that let the
+// fallback dial a replacement before terminate()'s close event delivered the
+// close code. Atomics.wait freezes the loop for real; the fixed code arms no
+// fallback on a terminable socket at all, so only the classification may
+// reconnect, and the classification of 4004 is fatal: no second upgrade ever.
+test('an op 7 drop racing a 4004 close under an event-loop stall never dials ahead of the verdict (production ws path)', async (t) => {
+  const server = await rawWsServer({
+    script(conn) {
+      conn.send(discordHello(150))
+      if (conn.index !== 0) { healthyGateway(conn); return }
+      conn.holdOpen = true
+      conn.onFrame = ({ payload }) => {
+        const packet = JSON.parse(payload)
+        if (packet.op === 2) {
+          conn.send(discordReady(server?.url ?? `ws://127.0.0.1:${server.server.address().port}`))
+          setTimeout(() => {
+            if (conn.tcp.destroyed) return
+            // One TCP flight: the client processes the reconnect request and
+            // close()s, and the fatal frame is already the answer to that
+            // close when the loop freezes — both the terminate grace and the
+            // removed fallback reconnect are pending when the stall begins.
+            conn.send(JSON.stringify({ op: 7, d: null }))
+            conn.sendClose(4004)
+            conn.onFrame = () => {}
+          }, 30)
+          conn.onFrame = () => {}
+        }
+      }
+    },
+  })
+  t.after(() => server.close())
+  const port = server.server.address().port
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, rawDiscordEnv(port), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  const first = await until(() => server.connections[0])
+  assert.ok(first, 'the first connection reached the gateway')
+  assert.equal(await until(() => statuses.some(s => s.state === 'ready'), 100), true, 'the session is ready before the reconnect request')
+  // The close frame arriving at the server proves dropSocket already armed
+  // every timer: freeze the loop now, past the 1.25s fallback the fixed code
+  // no longer arms — the race window the regression lived in.
+  assert.equal(await until(() => first.closeReceived, 100), true, 'the reconnect request is answered with a close frame')
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_800)
+  const error = await until(() => statuses.find(s => s.state === 'error'), 120)
+  assert.ok(error, 'the stalled verdict still decides the connection')
+  assert.match(error.error, /4004/)
+  await sleep(600)
+  assert.equal(server.connections.length, 1, 'no reconnect is ever dialed ahead of the fatal verdict — even after the fallback deadline passed inside the stall')
+  assert.equal(statuses.at(-1)?.state, 'error')
+})
+
+// ---------------------------------------------------------------------------
+// Proxy regression tests (production ws path). The blackhole fix replaced the
+// built-in WebSocket — which followed the host's HTTP(S)_PROXY environment —
+// with the ws package, which dialed direct and left every user behind an
+// HTTPS proxy (the normal way Discord is reached at all) connected on REST
+// and dead on the gateway socket. These run the real discord adapter against
+// a real CONNECT proxy and a real gateway peer whose hostname the client can
+// never resolve: the connection existing at all is the proof it tunneled.
+
+const proxiedDiscordEnv = (port, extraConfig = {}) => ({
+  fetch: async () => ({
+    ok: true, status: 200,
+    headers: { get: () => null },
+    json: async () => ({ url: `ws://gw-proxied.test:${port}` }),
+    text: async () => JSON.stringify({ url: `ws://gw-proxied.test:${port}` }),
+  }),
+  config: Object.keys(extraConfig).length > 0 ? extraConfig : undefined,
+  log: { warn() {} },
+})
+
+test('the discord gateway connects through the CONNECT proxy the environment configures (production ws path)', async (t) => {
+  const server = await rawWsServer({
+    script(conn) { healthyGateway(conn) },
+  })
+  t.after(() => server.close())
+  const proxy = await connectProxy()
+  t.after(() => proxy.close())
+  const port = server.server.address().port
+  withProxyEnv(t, { http_proxy: proxy.url, https_proxy: proxy.url, no_proxy: '' })
+
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, proxiedDiscordEnv(port), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  assert.equal(await until(() => statuses.some(s => s.state === 'ready'), 150), true, 'the bot reaches ready through the tunnel')
+  assert.equal(await until(() => proxy.connects.length >= 1, 40), true, 'the gateway socket went through CONNECT')
+  assert.equal(proxy.connects[0].authority, `gw-proxied.test:${port}`)
+  assert.equal(await until(() => server.connections.length >= 1, 40), true, 'exactly the tunneled connection reached the gateway')
+  assert.equal(server.connections.length, 1, 'no parallel direct connection exists — direct could not even resolve the name')
+})
+
+test('a fatal close over the CONNECT tunnel is classified fatal inside the bounded window and never reconnects (production ws path)', async (t) => {
+  const server = await rawWsServer({
+    script(conn) {
+      conn.send(discordHello(150))
+      if (conn.index !== 0) { healthyGateway(conn); return }
+      conn.holdOpen = true
+      conn.onFrame = ({ payload }) => {
+        const packet = JSON.parse(payload)
+        if (packet.op === 2) {
+          conn.send(discordReady(`ws://gw-proxied.test:${server.server.address().port}`))
+          setTimeout(() => {
+            if (conn.tcp.destroyed) return
+            // The fatal close frame with its FIN withheld: over a tunnel the
+            // close event cannot arrive from the transport at all — only the
+            // bounded teardown delivers it, with the real close code.
+            conn.sendClose(4004)
+            conn.onFrame = () => {}
+          }, 30)
+          conn.onFrame = () => {}
+        }
+      }
+    },
+  })
+  t.after(() => server.close())
+  const proxy = await connectProxy()
+  t.after(() => proxy.close())
+  const port = server.server.address().port
+  withProxyEnv(t, { http_proxy: proxy.url, https_proxy: proxy.url, no_proxy: '' })
+
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, proxiedDiscordEnv(port), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  assert.equal(await until(() => statuses.some(s => s.state === 'ready'), 150), true, 'the session is ready before the close')
+  const first = server.connections[0]
+  // The error verdict must land in the bounded window — the 1s grace plus
+  // slack — not the 30s ws close timer the tunnel would otherwise wait out.
+  const deadline = Date.now() + 4000
+  assert.equal(await until(() => statuses.some(s => s.state === 'error'), 160), true, 'the fatal close reaches error over the tunnel')
+  assert.ok(Date.now() < deadline, 'the verdict did not wait out the 30s ws close timer')
+  assert.match(statuses.find(s => s.state === 'error')?.error ?? '', /4004/, 'the real close code survived the tunnel teardown')
+  assert.equal(await until(() => first.ended, 60), true, 'the tunneled transport was terminated, not left blackholed')
+  await sleep(600)
+  assert.equal(server.connections.length, 1, 'no reconnect is ever dialed after the fatal verdict')
+  assert.equal(proxy.connects.length, 1, 'and no second tunnel was opened either')
+})
+
+test('no_proxy bypass leaves the gateway direct, which fails fast on the unresolvable name instead of tunneling (production ws path)', async (t) => {
+  const server = await rawWsServer({
+    script(conn) { healthyGateway(conn) },
+  })
+  t.after(() => server.close())
+  const proxy = await connectProxy()
+  t.after(() => proxy.close())
+  const port = server.server.address().port
+  withProxyEnv(t, { http_proxy: proxy.url, https_proxy: proxy.url, no_proxy: 'gw-proxied.test' })
+
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, proxiedDiscordEnv(port), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  // The bypass dials direct; direct cannot resolve the .test name, so the
+  // connection retries in connecting forever and — the actual assertion —
+  // never opens a tunnel and never reaches the gateway.
+  await sleep(800)
+  assert.equal(proxy.connects.length, 0, 'the bypassed host never went through the proxy')
+  assert.equal(server.connections.length, 0, 'and never reached the gateway either')
+  assert.equal(statuses.some(s => s.state === 'ready'), false)
+  assert.equal(statuses.some(s => s.state === 'connecting'), true, 'the adapter keeps retrying direct, as configured')
 })

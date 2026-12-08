@@ -742,7 +742,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     }
   })
 
-  it('kickScheduler avoids CLI livelock and merges concurrent workId kicks without dropping later targets', async () => {
+  it('kickScheduler serializes same-session CLI works without livelock while concurrent CLI Bots share the same folder', async () => {
     const home = makeHome()
     const cliAgent1 = makeFakeAgent('sess-cli-1')
     const cliAgent2 = makeFakeAgent('sess-cli-2')
@@ -767,31 +767,34 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
         if (id === 'sess-cli-1') await slowFirstPromise
         return ctx.get('agents').get(id)
       },
-      localAgentCapability: (botId) => (botId === 'botCli'
-        ? { isLocalAgent: true, supportsSteer: false, serialPerSession: true, exclusiveWorkspace: true }
+      localAgentCapability: (botId) => (botId === 'botCli1' || botId === 'botCli2'
+        ? { isLocalAgent: true, supportsSteer: false, serialPerSession: true, exclusiveWorkspace: false }
         : { isLocalAgent: false, supportsSteer: true, serialPerSession: false, exclusiveWorkspace: false }),
     }
     installCoordDb(rt)
     installAdapter(rt)
 
-    const { work: wCli1 } = rt.coordDb.createWork({ botId: 'botCli', kind: 'task', sessionId: 'sess-cli-1', workspaceDir: '/repo', workspaceMode: 'read' })
-    const { work: wCli2 } = rt.coordDb.createWork({ botId: 'botCli', kind: 'task', sessionId: 'sess-cli-2', workspaceDir: '/repo', workspaceMode: 'read' })
-    const { work: wOther } = rt.coordDb.createWork({ botId: 'botOther', kind: 'task', sessionId: 'sess-other', workspaceDir: '/other' })
-    rt.coordDb.receiveMessage({ workId: wCli1.workId, kind: 'request', bodyPreview: 'CLI task 1', wake: true })
-    rt.coordDb.receiveMessage({ workId: wCli2.workId, kind: 'request', bodyPreview: 'CLI task 2', wake: true })
-    rt.coordDb.receiveMessage({ workId: wOther.workId, kind: 'request', bodyPreview: 'Other task', wake: true })
+    const { work: wCli1 } = rt.coordDb.createWork({ botId: 'botCli1', kind: 'task', sessionId: 'sess-cli-1', executionKind: 'local_cli', workspaceDir: '/repo', workspaceMode: 'write' })
+    const { work: wCli1Queued } = rt.coordDb.createWork({ botId: 'botCli1', kind: 'task', sessionId: 'sess-cli-1', executionKind: 'local_cli', workspaceDir: '/repo', workspaceMode: 'write' })
+    const { work: wCli2 } = rt.coordDb.createWork({ botId: 'botCli2', kind: 'task', sessionId: 'sess-cli-2', executionKind: 'local_cli', workspaceDir: '/repo', workspaceMode: 'write' })
+    const { work: wOther } = rt.coordDb.createWork({ botId: 'botOther', kind: 'task', sessionId: 'sess-other', workspaceDir: '/repo', workspaceMode: 'write' })
+    rt.coordDb.receiveMessage({ workId: wCli1.workId, kind: 'request', bodyPreview: 'CLI 1 task 1', wake: true })
+    rt.coordDb.receiveMessage({ workId: wCli1Queued.workId, kind: 'request', bodyPreview: 'CLI 1 task 2 (same session)', wake: true })
+    rt.coordDb.receiveMessage({ workId: wCli2.workId, kind: 'request', bodyPreview: 'CLI 2 task in shared repo', wake: true })
+    rt.coordDb.receiveMessage({ workId: wOther.workId, kind: 'request', bodyPreview: 'Hosted Bot task in shared repo', wake: true })
 
-    // Kick targeted wCli1 first, then while pumping concurrently kick all (must not lose wOther!).
+    // Kick targeted wCli1 first, then while pumping concurrently kick all (must not lose wCli2 or wOther!).
     const p1 = rt.kickScheduler({ workId: wCli1.workId })
     const p2 = rt.kickScheduler()
     resolveSlowFirst()
     await Promise.all([p1, p2])
 
-    // wCli1 dispatched, wCli2 deferred due to exclusiveWorkspace (not livelocked), wOther dispatched immediately!
+    // Same session (sess-cli-1) stays strictly 1:1 serialized, while the second CLI Bot and hosted Bot
+    // sharing `/repo` both dispatch concurrently with zero folder-lock blocking.
     assert.equal(cliAgent1.followups.length, 1)
-    assert.equal(cliAgent2.followups.length, 0)
+    assert.equal(rt.coordDb.getWork(wCli1Queued.workId).status, 'queued')
+    assert.equal(cliAgent2.followups.length, 1)
     assert.equal(otherAgent.followups.length, 1)
-    assert.equal(rt.coordDb.getWork(wCli2.workId).status, 'queued')
     ctx.dispose()
   })
 
@@ -1984,6 +1987,11 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     )
     assert.equal(agent.inbox.nextTurn.length, 0, 'both parked deliveries were admitted exactly once')
     assert.equal(rt.hasActiveWorkClaim('w-shared-2'), true, 'the second delivery now owns the Session claim')
+    const deliverySource = work => ({ coordWorkId: work.workId, coordClaimToken: work.claimToken, coordDeliveryKey: work.activeDeliveryKey })
+    rt.settleUnadmittedDelivery('sess-shared', 1, deliverySource(works[0]))
+    assert.equal(rt.hasActiveWorkClaim('w-shared-2'), true, 'a late cancellation cannot release the replacement Session claim')
+    rt.settleUnadmittedDelivery('sess-shared', 2, deliverySource(works[1]))
+    assert.equal(rt.coordDb.getWork('w-shared-2').status, 'stopped', 'the exact unadmitted work reaches its terminal outcome')
     ctx.dispose()
   })
 
