@@ -117,6 +117,32 @@ async function openPreauthSocket(url: string, device: ReturnType<typeof identity
   return { ws, connectionId: String(reply.payload.connectionId) }
 }
 
+async function tryPreauthSocket(url: string, device: ReturnType<typeof identity>, hostDeviceId: string) {
+  const ws = await openSocket(url)
+  const helloAck = nextFrame(ws, frame => frame.type === 'hello.ack')
+  sendFrame(ws, 'hello', {
+    role: 'client',
+    deviceId: device.deviceId,
+    identityKey: device.publicKey,
+    accessToken: randomToken(),
+    protocols: [PROTOCOL_VERSION],
+    capabilities: ['transport.relay'],
+  })
+  await helloAck
+  const replyPromise = nextFrame(ws, frame => frame.type === 'connect.accepted' || frame.type === 'connect.rejected' || frame.type === 'error')
+  sendFrame(ws, 'connect.request', { hostDeviceId })
+  const reply = await replyPromise
+  return { ws, reply, connectionId: typeof reply.payload.connectionId === 'string' ? reply.payload.connectionId : '' }
+}
+
+async function waitForCondition(check: () => boolean, message: string, timeoutMs = 2_000): Promise<void> {
+  const started = Date.now()
+  while (!check()) {
+    if (Date.now() - started > timeoutMs) throw new Error(message)
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+}
+
 async function closeAll(sockets: WsClient[]): Promise<void> {
   for (const ws of sockets) {
     try { ws.terminate() } catch {}
@@ -207,7 +233,7 @@ test('direct handshake timeout, handshake failure, and repeated connect.request 
 })
 
 test('relay half-open Noise floods neither block a paired phone nor drop the host control socket', async () => {
-  const server = await startRelayServer({ maxNewDevicesPerHour: 100 })
+  const server = await startRelayServer({ maxNewDevicesPerHour: 100, maxConnectRequestsPerHostPerSecond: 1000, connectRequestBurstPerHost: 1000 })
   const hostIdentity = identity()
   const victim = identity()
   const attackers = Array.from({ length: 24 }, () => identity())
@@ -317,4 +343,471 @@ async function exerciseReadyQuota(mode: 'direct' | 'relay'): Promise<void> {
 test('ready quota is enforced only after Noise IK authentication and same-device reconnects still replace', async () => {
   await exerciseReadyQuota('direct')
   await exerciseReadyQuota('relay')
+})
+
+test('direct pending eviction is per-device FIFO then global FIFO, closes the victim, and returns physical quota', async () => {
+  const host = identity()
+  const deviceA = identity()
+  const deviceB = identity()
+  const deviceC = identity()
+  const registry = new DeviceRegistry([deviceA, deviceB, deviceC].map(paired))
+  const link = new DirectHostLink({
+    host: '127.0.0.1',
+    port: 0,
+    identity: host,
+    admits: (deviceId, key) => registry.admits(deviceId, key),
+    authorize: (deviceId, key, hello) => registry.authorize(deviceId, key, hello),
+    handle: async () => null,
+    maxPendingTunnels: 2,
+    maxPendingTunnelsPerDevice: 1,
+    handshakeTimeoutMs: 10_000,
+  })
+  const sockets: WsClient[] = []
+  try {
+    link.start()
+    await link.waitOnline()
+
+    const a1 = await openPreauthSocket(link.url!, deviceA, host.deviceId)
+    sockets.push(a1.ws)
+    const a1Close = waitClose(a1.ws)
+    const a2 = await openPreauthSocket(link.url!, deviceA, host.deviceId)
+    sockets.push(a2.ws)
+    assert.equal((await a1Close).reason, 'PENDING_EVICTED', 'per-device FIFO did not evict the oldest tunnel of that device')
+
+    const b1 = await openPreauthSocket(link.url!, deviceB, host.deviceId)
+    sockets.push(b1.ws)
+    const a2Close = waitClose(a2.ws)
+    const c1 = await openPreauthSocket(link.url!, deviceC, host.deviceId)
+    sockets.push(c1.ws)
+    assert.equal((await a2Close).reason, 'PENDING_EVICTED', 'global FIFO did not evict the oldest pending tunnel')
+    assert.equal(b1.ws.readyState, WsClient.OPEN)
+    assert.equal(c1.ws.readyState, WsClient.OPEN)
+
+    await closeAll([b1.ws, c1.ws])
+    const internals = link as unknown as { physicalSockets: Set<unknown>; socketsByAddr: Map<string, number> }
+    await waitForCondition(() => internals.physicalSockets.size === 0 && internals.socketsByAddr.size === 0, 'closed sockets did not return their physical quota')
+  } finally {
+    await closeAll(sockets)
+    await link.stop()
+  }
+})
+
+async function exerciseBusyPairing(mode: 'direct' | 'relay'): Promise<void> {
+  const hostIdentity = identity()
+  const devices = Array.from({ length: 16 }, () => identity())
+  const newcomer = identity()
+  const registry = new DeviceRegistry(devices.map(paired))
+  const server = mode === 'relay' ? await startRelayServer() : undefined
+  const common = {
+    identity: hostIdentity,
+    admits: (deviceId: string, key: string) => registry.admits(deviceId, key),
+    authorize: (deviceId: string, key: string, hello: HandshakeHello) => registry.authorize(deviceId, key, hello),
+    handle: async (method: string) => ({ ok: method }),
+    maxTunnels: 16,
+  }
+  const link = mode === 'direct'
+    ? new DirectHostLink({ host: '127.0.0.1', port: 0, ...common })
+    : new HostLink({ url: server!.url, accessToken: randomToken(), retryMs: [50, 100], ...common })
+  const clients: RpcClient[] = []
+  const url = () => mode === 'direct' ? (link as DirectHostLink).url! : server!.url
+  try {
+    link.start()
+    await link.waitOnline()
+    for (let index = 0; index < 16; index += 1) {
+      const phone = connectPhone(url(), hostIdentity, { name: `Phone ${index}` }, devices[index])
+      clients.push(phone.client)
+      await phone.client.connect()
+    }
+    const { code } = registry.openPairing()
+    const newcomerToken = randomToken()
+    const firstTry = connectPhone(url(), hostIdentity, { name: 'New phone', pairingCode: code }, newcomer, newcomerToken)
+    clients.push(firstTry.client)
+    await assert.rejects(firstTry.client.connect(), (error: unknown) => (error as { code?: unknown }).code === 'HOST_BUSY')
+    assert.equal(registry.pairingOpen(), true, `${mode}: HOST_BUSY consumed the pairing code`)
+    assert.equal(registry.list().some(device => device.deviceId === newcomer.deviceId), false, `${mode}: HOST_BUSY registered the device`)
+
+    await clients[0].close()
+    await waitForCondition(() => !link.connectedDevices().includes(devices[0].deviceId), `${mode}: first device did not leave ready`)
+    const secondTry = connectPhone(url(), hostIdentity, { name: 'New phone', pairingCode: code }, newcomer, newcomerToken)
+    clients.push(secondTry.client)
+    await secondTry.client.connect()
+    assert.equal(registry.list().some(device => device.deviceId === newcomer.deviceId), true, `${mode}: the preserved pairing code did not pair after a slot opened`)
+  } finally {
+    await Promise.all(clients.map(client => client.close().catch(() => {})))
+    await link.stop()
+    await server?.close()
+  }
+}
+
+test('a full host rejects a new pairing with HOST_BUSY before consuming the code or registering the device', async () => {
+  await exerciseBusyPairing('direct')
+  await exerciseBusyPairing('relay')
+})
+
+test('concurrent handshakes atomically reserve the last ready slot before authorization', async () => {
+  for (const mode of ['direct', 'relay'] as const) {
+    const hostIdentity = identity()
+    const filler = identity()
+    const contenders = [identity(), identity()]
+    const registry = new DeviceRegistry([filler, ...contenders].map(paired))
+    const server = mode === 'relay' ? await startRelayServer() : undefined
+    const started: string[] = []
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const authorize = (deviceId: string, key: string, hello: HandshakeHello) => {
+      if (contenders.some(device => device.deviceId === deviceId)) {
+        started.push(deviceId)
+        return gate.then(() => registry.authorize(deviceId, key, hello))
+      }
+      return registry.authorize(deviceId, key, hello)
+    }
+    const common = {
+      identity: hostIdentity,
+      admits: (deviceId: string, key: string) => registry.admits(deviceId, key),
+      authorize,
+      handle: async () => null,
+      maxTunnels: 2,
+    }
+    const link = mode === 'direct'
+      ? new DirectHostLink({ host: '127.0.0.1', port: 0, ...common })
+      : new HostLink({ url: server!.url, accessToken: randomToken(), retryMs: [50, 100], ...common })
+    const clients: RpcClient[] = []
+    try {
+      link.start()
+      await link.waitOnline()
+      const url = mode === 'direct' ? (link as DirectHostLink).url! : server!.url
+      const first = connectPhone(url, hostIdentity, { name: 'filler' }, filler)
+      clients.push(first.client)
+      await first.client.connect()
+
+      const attempts = contenders.map((device, index) => {
+        const phone = connectPhone(url, hostIdentity, { name: `contender ${index}` }, device)
+        clients.push(phone.client)
+        return phone.client.connect().then(() => 'ready' as const, error => ((error as { code?: unknown }).code ?? 'error') as string)
+      })
+      await waitForCondition(() => started.length === 1, `${mode}: exactly one contender did not enter authorization`)
+      release()
+      const results = await Promise.all(attempts)
+      assert.deepEqual(results.sort(), ['HOST_BUSY', 'ready'], `${mode}: last-slot race did not produce exactly one winner`)
+      assert.equal(started.length, 1, `${mode}: the losing handshake consumed authorization instead of reserving atomically`)
+    } finally {
+      release()
+      await Promise.all(clients.map(client => client.close().catch(() => {})))
+      await link.stop()
+      await server?.close()
+    }
+  }
+})
+
+test('eviction while authorization is unresolved releases the reservation and never commits ready', async () => {
+  for (const mode of ['direct', 'relay'] as const) {
+    const hostIdentity = identity()
+    const device = identity()
+    const registry = new DeviceRegistry([paired(device)])
+    const server = mode === 'relay' ? await startRelayServer() : undefined
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let entered = 0
+    const authorize = (deviceId: string, key: string, hello: HandshakeHello) => {
+      entered += 1
+      return gate.then(() => registry.authorize(deviceId, key, hello))
+    }
+    const common = {
+      identity: hostIdentity,
+      admits: (deviceId: string, key: string) => registry.admits(deviceId, key),
+      authorize,
+      handle: async () => null,
+      maxTunnels: 1,
+    }
+    const link = mode === 'direct'
+      ? new DirectHostLink({ host: '127.0.0.1', port: 0, ...common })
+      : new HostLink({ url: server!.url, accessToken: randomToken(), retryMs: [50, 100], ...common })
+    let phone: RpcClient | undefined
+    try {
+      link.start()
+      await link.waitOnline()
+      const url = mode === 'direct' ? (link as DirectHostLink).url! : server!.url
+      phone = connectPhone(url, hostIdentity, { name: 'evicted' }, device).client
+      const attempt = phone.connect().then(() => 'ready', error => ((error as { code?: unknown }).code ?? 'error'))
+      await waitForCondition(() => entered === 1, `${mode}: authorization did not start`)
+      link.disconnect(device.deviceId)
+      release()
+      assert.notEqual(await attempt, 'ready')
+      assert.equal(link.connectedDevices().length, 0, `${mode}: an evicted pending tunnel committed ready`)
+    } finally {
+      release()
+      await phone?.close().catch(() => {})
+      await link.stop()
+      await server?.close()
+    }
+  }
+})
+
+test('shared-address pre-auth sockets are evicted before a legitimate direct reconnect is refused', async () => {
+  const host = identity()
+  const victim = identity()
+  const registry = new DeviceRegistry([paired(victim)])
+  const link = new DirectHostLink({
+    host: '127.0.0.1',
+    port: 0,
+    identity: host,
+    admits: (deviceId, key) => registry.admits(deviceId, key),
+    authorize: (deviceId, key, hello) => registry.authorize(deviceId, key, hello),
+    handle: async method => ({ ok: method }),
+    maxTunnels: 1,
+    maxSocketsPerAddress: 2,
+  })
+  const attackers: WsClient[] = []
+  let legit: RpcClient | undefined
+  try {
+    link.start()
+    await link.waitOnline()
+    attackers.push(await openSocket(link.url!), await openSocket(link.url!))
+    const firstClose = waitClose(attackers[0])
+    legit = connectPhone(link.url!, host, { name: 'Victim' }, victim).client
+    await legit.connect()
+    assert.deepEqual(await legit.rpc('bot', { endpoint: 'ping' }), { ok: 'bot' })
+    assert.equal((await firstClose).reason, 'PREAUTH_EVICTED')
+    assert.equal(attackers[1].readyState, WsClient.OPEN, 'admission evicted more than the oldest reclaimable pre-auth peer')
+  } finally {
+    await closeAll(attackers)
+    await legit?.close().catch(() => {})
+    await link.stop()
+  }
+})
+
+test('relay limits pending inbound requests and burst rate without dropping the host control channel', async () => {
+  for (const scenario of ['pending' , 'burst'] as const) {
+    const server = await startRelayServer(scenario === 'pending'
+      ? { maxPendingLinksPerHost: 2, maxConnectRequestsPerHostPerSecond: 1000, connectRequestBurstPerHost: 1000 }
+      : { maxPendingLinksPerHost: 32, maxConnectRequestsPerHostPerSecond: 1, connectRequestBurstPerHost: 2 })
+    const hostIdentity = identity()
+    const host = new HostLink({
+      url: server.url,
+      identity: hostIdentity,
+      accessToken: randomToken(),
+      admits: () => true,
+      authorize: () => true,
+      handle: async () => null,
+      retryMs: [50, 100],
+    })
+    const sockets: WsClient[] = []
+    try {
+      host.start()
+      await host.waitOnline()
+      const first = await tryPreauthSocket(server.url, identity(), hostIdentity.deviceId)
+      const second = await tryPreauthSocket(server.url, identity(), hostIdentity.deviceId)
+      sockets.push(first.ws, second.ws)
+      assert.equal(first.reply.type, 'connect.accepted')
+      assert.equal(second.reply.type, 'connect.accepted')
+      const third = await tryPreauthSocket(server.url, identity(), hostIdentity.deviceId)
+      sockets.push(third.ws)
+      assert.equal(third.reply.type, 'connect.rejected')
+      assert.equal(third.reply.payload.code, scenario === 'pending' ? 'HOST_BUSY' : 'RATE_LIMITED')
+      assert.equal(host.status, 'online', 'relay-side admission control tore down the shared host control channel')
+    } finally {
+      await closeAll(sockets)
+      await host.stop()
+      await server.close()
+    }
+  }
+})
+
+
+async function exerciseNoiseReplacement(mode: 'direct' | 'relay'): Promise<void> {
+  const hostIdentity = identity()
+  const wrongHostKey = identity()
+  const device = identity()
+  const registry = new DeviceRegistry([paired(device)])
+  const server = mode === 'relay' ? await startRelayServer() : undefined
+  const counts: number[] = []
+  const common = {
+    identity: hostIdentity,
+    admits: (deviceId: string, key: string) => registry.admits(deviceId, key),
+    authorize: (deviceId: string, key: string, hello: HandshakeHello) => registry.authorize(deviceId, key, hello),
+    handle: async (method: string) => ({ ok: method }),
+    maxTunnels: 2,
+    onReadyCount: (count: number) => {
+      counts.push(count)
+      if (counts.length === 2) throw new Error('observer failure must not interrupt replacement')
+    },
+  }
+  const link = mode === 'direct'
+    ? new DirectHostLink({ host: '127.0.0.1', port: 0, ...common })
+    : new HostLink({ url: server!.url, accessToken: randomToken(), retryMs: [50, 100], ...common })
+  const clients: RpcClient[] = []
+  try {
+    link.start()
+    await link.waitOnline()
+    const url = mode === 'direct' ? (link as DirectHostLink).url! : server!.url
+    const deviceToken = randomToken()
+    const original = connectPhone(url, hostIdentity, { name: 'original' }, device, deviceToken)
+    clients.push(original.client)
+    await original.client.connect()
+    assert.deepEqual(await original.client.rpc('bot', { generation: 1 }), { ok: 'bot' })
+
+    const failed = connectPhone(url, { deviceId: hostIdentity.deviceId, publicKey: wrongHostKey.publicKey }, { name: 'bad noise' }, device, deviceToken)
+    clients.push(failed.client)
+    await assert.rejects(failed.client.connect())
+    assert.deepEqual(await original.client.rpc('bot', { after: 'failed-noise' }), { ok: 'bot' }, `${mode}: Noise failure replaced the old ready connection`)
+
+    const replacement = connectPhone(url, hostIdentity, { name: 'replacement' }, device, deviceToken)
+    clients.push(replacement.client)
+    await replacement.client.connect()
+    assert.deepEqual(await replacement.client.rpc('bot', { generation: 2 }), { ok: 'bot' })
+    assert.equal(link.connectedDevices().length, 1)
+    assert.equal(counts.includes(0), false, `${mode}: same-device replacement emitted a false 0 ready count`)
+  } finally {
+    await Promise.all(clients.map(client => client.close().catch(() => {})))
+    await link.stop()
+    await server?.close()
+  }
+}
+
+test('noise failure preserves the old ready connection and a successful noise handshake replaces it atomically', async () => {
+  await exerciseNoiseReplacement('direct')
+  await exerciseNoiseReplacement('relay')
+})
+
+test('a replacement reservation survives loss of its old ready tunnel while authorization is unresolved', async () => {
+  for (const mode of ['direct', 'relay'] as const) {
+    const hostIdentity = identity()
+    const deviceA = identity()
+    const deviceB = identity()
+    const registry = new DeviceRegistry([deviceA, deviceB].map(paired))
+    const server = mode === 'relay' ? await startRelayServer() : undefined
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let replacementAuthorizationStarted = false
+    const authorize = (deviceId: string, key: string, hello: HandshakeHello) => {
+      if (deviceId === deviceA.deviceId && hello.name === 'replacement') {
+        replacementAuthorizationStarted = true
+        return gate.then(() => registry.authorize(deviceId, key, hello))
+      }
+      return registry.authorize(deviceId, key, hello)
+    }
+    const common = {
+      identity: hostIdentity,
+      admits: (deviceId: string, key: string) => registry.admits(deviceId, key),
+      authorize,
+      handle: async () => null,
+      maxTunnels: 1,
+    }
+    const link = mode === 'direct'
+      ? new DirectHostLink({ host: '127.0.0.1', port: 0, ...common })
+      : new HostLink({ url: server!.url, accessToken: randomToken(), retryMs: [50, 100], ...common })
+    const clients: RpcClient[] = []
+    try {
+      link.start()
+      await link.waitOnline()
+      const url = mode === 'direct' ? (link as DirectHostLink).url! : server!.url
+      const deviceToken = randomToken()
+      const original = connectPhone(url, hostIdentity, { name: 'original' }, deviceA, deviceToken)
+      clients.push(original.client)
+      await original.client.connect()
+
+      const replacement = connectPhone(url, hostIdentity, { name: 'replacement' }, deviceA, deviceToken)
+      clients.push(replacement.client)
+      const replacementAttempt = replacement.client.connect().then(() => 'ready', error => ((error as { code?: unknown }).code ?? 'error'))
+      await waitForCondition(() => replacementAuthorizationStarted, `${mode}: replacement authorization did not start`)
+      await original.client.close()
+      await waitForCondition(() => link.connectedDevices().length === 0, `${mode}: old ready tunnel did not close`)
+
+      const contender = connectPhone(url, hostIdentity, { name: 'contender' }, deviceB)
+      clients.push(contender.client)
+      await assert.rejects(contender.client.connect(), (error: unknown) => (error as { code?: unknown }).code === 'HOST_BUSY')
+      release()
+      assert.equal(await replacementAttempt, 'ready', `${mode}: replacement did not commit after authorization`)
+      assert.deepEqual(link.connectedDevices(), [deviceA.deviceId])
+    } finally {
+      release()
+      await Promise.all(clients.map(client => client.close().catch(() => {})))
+      await link.stop()
+      await server?.close()
+    }
+  }
+})
+
+test('stopping while authorization is unresolved releases the reservation and never commits ready', async () => {
+  for (const mode of ['direct', 'relay'] as const) {
+    const hostIdentity = identity()
+    const device = identity()
+    const registry = new DeviceRegistry([paired(device)])
+    const server = mode === 'relay' ? await startRelayServer() : undefined
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let entered = 0
+    const authorize = (deviceId: string, key: string, hello: HandshakeHello) => {
+      entered += 1
+      return gate.then(() => registry.authorize(deviceId, key, hello))
+    }
+    const common = {
+      identity: hostIdentity,
+      admits: (deviceId: string, key: string) => registry.admits(deviceId, key),
+      authorize,
+      handle: async () => null,
+      maxTunnels: 1,
+    }
+    const link = mode === 'direct'
+      ? new DirectHostLink({ host: '127.0.0.1', port: 0, ...common })
+      : new HostLink({ url: server!.url, accessToken: randomToken(), retryMs: [50, 100], ...common })
+    let phone: RpcClient | undefined
+    try {
+      link.start()
+      await link.waitOnline()
+      const url = mode === 'direct' ? (link as DirectHostLink).url! : server!.url
+      phone = connectPhone(url, hostIdentity, { name: 'stopping' }, device).client
+      const attempt = phone.connect().then(() => 'ready', error => ((error as { code?: unknown }).code ?? 'error'))
+      await waitForCondition(() => entered === 1, `${mode}: authorization did not start`)
+      const stopping = link.stop()
+      release()
+      assert.notEqual(await attempt, 'ready')
+      await stopping
+      assert.equal(link.connectedDevices().length, 0, `${mode}: a stopped pending tunnel committed ready`)
+    } finally {
+      release()
+      await phone?.close().catch(() => {})
+      await link.stop()
+      await server?.close()
+    }
+  }
+})
+
+test('relay idle-closes linkless client sockets without touching the shared host control channel', async () => {
+  const server = await startRelayServer({ clientIdleTimeoutMs: 60 })
+  const hostIdentity = identity()
+  const host = new HostLink({
+    url: server.url,
+    identity: hostIdentity,
+    accessToken: randomToken(),
+    admits: () => true,
+    authorize: () => true,
+    handle: async () => null,
+    retryMs: [50, 100],
+  })
+  let ws: WsClient | undefined
+  try {
+    host.start()
+    await host.waitOnline()
+    ws = await openSocket(server.url)
+    const helloAck = nextFrame(ws, frame => frame.type === 'hello.ack')
+    const client = identity()
+    sendFrame(ws, 'hello', {
+      role: 'client',
+      deviceId: client.deviceId,
+      identityKey: client.publicKey,
+      accessToken: randomToken(),
+      protocols: [PROTOCOL_VERSION],
+      capabilities: ['transport.relay'],
+    })
+    await helloAck
+    const closed = await waitClose(ws)
+    assert.equal(closed.reason, 'IDLE_TIMEOUT')
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(host.status, 'online', 'client idle reaping affected the host control channel')
+  } finally {
+    if (ws !== undefined && ws.readyState === WsClient.OPEN) ws.close()
+    await host.stop()
+    await server.close()
+  }
 })

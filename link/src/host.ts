@@ -25,6 +25,7 @@ import { NoiseIkSession, createNoisePrologue } from './noise.ts'
 import { decodeHandshakeHello, encodeHandshakeHello, type HandshakeHello } from './pairing.ts'
 import type { DeviceIdentity } from './secure-transport.ts'
 import { waitForRelayCapacity } from './transport.ts'
+import { closeSocketWithHardDeadline } from './socket-close.ts'
 
 export interface HostRequest {
   deviceId: string
@@ -73,6 +74,7 @@ interface Tunnel {
   sendTail: Promise<void>
   calls: Map<string, AbortController>
   handshakeTimer?: ReturnType<typeof setTimeout>
+  readyReserved?: boolean
   // Unsettled emit() sends; a phone too far behind gets dropped and reconnects.
   emitPending?: number
 }
@@ -85,6 +87,7 @@ const HOST_WATCHDOG_INTERVAL_MS = 10_000
 const HOST_PROBE_SILENCE_MS = 35_000
 const HOST_PROBE_TIMEOUT_MS = 15_000
 const HANDSHAKE_TIMEOUT_MS = 15_000
+const SOCKET_CLOSE_DEADLINE_MS = 1_000
 const DEFAULT_MAX_PENDING_TUNNELS = 32
 const DEFAULT_MAX_PENDING_TUNNELS_PER_DEVICE = 4
 
@@ -143,7 +146,7 @@ export class HostLink {
       this.wake()
       return
     }
-    this.socket?.close()
+    if (this.socket !== undefined) closeSocketWithHardDeadline(this.socket, 1000, 'reconnect', SOCKET_CLOSE_DEADLINE_MS)
     this.endAttempt?.()
   }
 
@@ -156,7 +159,7 @@ export class HostLink {
   async stop(): Promise<void> {
     this.running = false
     this.wake?.()
-    this.socket?.close()
+    if (this.socket !== undefined) closeSocketWithHardDeadline(this.socket, 1000, 'stop', SOCKET_CLOSE_DEADLINE_MS)
     // A socket closed while it is still connecting may never report its close, so
     // the attempt is ended here too.
     this.endAttempt?.()
@@ -215,8 +218,34 @@ export class HostLink {
     return this.pendingTunnels.get(connectionId) ?? this.readyTunnels.get(connectionId)
   }
 
-  private readyDeviceCount(): number {
-    return new Set([...this.readyTunnels.values()].map(tunnel => tunnel.deviceId)).size
+  private readyLimit(): number {
+    return positiveLimit(this.options.maxTunnels, 16)
+  }
+
+  private readyReservationUnion(): Set<string> {
+    const devices = new Set([...this.readyTunnels.values()].map(tunnel => tunnel.deviceId))
+    for (const tunnel of this.pendingTunnels.values()) {
+      if (tunnel.readyReserved === true) devices.add(tunnel.deviceId)
+    }
+    return devices
+  }
+
+  private reserveReadySlot(tunnel: Tunnel): boolean {
+    // A replacement reservation follows the device even if its old ready tunnel is
+    // dropped while authorization is still unresolved; otherwise another device could
+    // take that slot and the proven reconnect would commit above the ready quota.
+    const devices = this.readyReservationUnion()
+    if (!devices.has(tunnel.deviceId) && devices.size >= this.readyLimit()) return false
+    tunnel.readyReserved = true
+    return true
+  }
+
+  private releaseReadySlot(tunnel: Tunnel): void {
+    tunnel.readyReserved = undefined
+  }
+
+  private notifyReadyCount(): void {
+    try { this.options.onReadyCount?.(this.connectedDevices().length) } catch {}
   }
 
   private makePendingRoom(deviceId: string): void {
@@ -331,7 +360,7 @@ export class HostLink {
       }
       this.endAttempt = end
       const closeAndEnd = (): void => {
-        try { socket.close() } catch {}
+        closeSocketWithHardDeadline(socket, 1000, 'close', SOCKET_CLOSE_DEADLINE_MS)
         end()
       }
       const probeServer = (now: number): void => {
@@ -431,7 +460,7 @@ export class HostLink {
         this.lastError = 'The Server did not answer the connection.'
         if (closing) return
         closing = true
-        socket.close()
+        closeSocketWithHardDeadline(socket, 1000, 'error', SOCKET_CLOSE_DEADLINE_MS)
         end()
       }
       socket.onclose = () => {
@@ -518,7 +547,15 @@ export class HostLink {
       }
       tunnel.stage = 'handshake'
       const hello = decodeHandshakeHello(tunnel.noise.readHandshake(fromBase64Url(payload.data)))
-      const allowed = await this.options.authorize(tunnel.deviceId, tunnel.identityKey, hello)
+      if (!this.reserveReadySlot(tunnel)) throw new TunnelError('HOST_BUSY', 'The computer has no free phone slot.')
+      let allowed: boolean
+      try {
+        if (this.pendingTunnels.get(tunnel.connectionId) !== tunnel) return
+        allowed = await this.options.authorize(tunnel.deviceId, tunnel.identityKey, hello)
+      } catch (error) {
+        this.dropTunnel(tunnel, 'HANDSHAKE_FAILED')
+        throw error
+      }
       if (this.pendingTunnels.get(tunnel.connectionId) !== tunnel) return
       if (!allowed) throw new TunnelError('NOT_PAIRED', 'The phone is not paired.')
       const reply = tunnel.noise.writeHandshake(encodeHandshakeHello(this.options.name === undefined ? {} : { name: this.options.name }))
@@ -526,24 +563,21 @@ export class HostLink {
         clearTimeout(tunnel.handshakeTimer)
         tunnel.handshakeTimer = undefined
       }
-      // Only a device that proved its private key may occupy a ready slot. A proven
-      // reconnect replaces its own older tunnel even when the ready pool is full.
+      // Only a device that proved its private key may occupy a ready slot. Put the
+      // replacement into the ready map first so observers never see a vanished device.
       const replacing = [...this.readyTunnels.values()].filter(existing => existing.deviceId === tunnel.deviceId)
-      if (replacing.length === 0 && this.readyDeviceCount() >= (this.options.maxTunnels ?? 16)) {
-        this.dropTunnel(tunnel, 'HOST_BUSY')
-        return
-      }
       this.pendingTunnels.delete(tunnel.connectionId)
-      for (const existing of replacing) this.dropTunnel(existing, 'CONNECTION_REPLACED')
+      this.releaseReadySlot(tunnel)
       tunnel.stage = 'ready'
       this.readyTunnels.set(tunnel.connectionId, tunnel)
-      this.options.onReadyCount?.(this.connectedDevices().length)
+      this.notifyReadyCount()
       this.sendControl('secure.handshake', {
         connectionId: tunnel.connectionId,
         targetDeviceId: tunnel.deviceId,
         step: 2,
         data: toBase64Url(reply),
       } satisfies SecureHandshakePayload)
+      for (const existing of replacing) this.dropTunnel(existing, 'CONNECTION_REPLACED')
     } catch (error) {
       this.dropTunnel(tunnel, error instanceof TunnelError ? error.code : 'HANDSHAKE_FAILED')
     }
@@ -620,9 +654,10 @@ export class HostLink {
       clearTimeout(tunnel.handshakeTimer)
       tunnel.handshakeTimer = undefined
     }
+    this.releaseReadySlot(tunnel)
     if (wasPending) this.pendingTunnels.delete(tunnel.connectionId)
     if (wasReady) this.readyTunnels.delete(tunnel.connectionId)
-    if (wasReady) this.options.onReadyCount?.(this.connectedDevices().length)
+    if (wasReady) this.notifyReadyCount()
     for (const controller of tunnel.calls.values()) controller.abort(new Error('The phone link closed.'))
     tunnel.calls.clear()
     tunnel.noise.destroy()
