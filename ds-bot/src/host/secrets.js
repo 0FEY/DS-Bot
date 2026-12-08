@@ -521,6 +521,7 @@ export function install(rt) {
 
   let loaded = null
   let writing = Promise.resolve()
+  let writesInFlight = 0
   let mutating = Promise.resolve()
   const mutate = (run) => {
     const job = mutating.then(run)
@@ -597,6 +598,11 @@ export function install(rt) {
   let blocked
   const shouldReload = () => {
     if (loaded === null || blocked !== undefined) return true
+    // Atomic rename publishes secrets.json before the write continuation that records
+    // seenStamp can run. While that write is in flight the in-memory map is newer than
+    // anything a reload could read, so a poll must not mistake DS Bot's own write for
+    // an external one.
+    if (writesInFlight > 0) return false
     if (!loadedReadOnly && rt.readOnly() === undefined) return false
     if (loadedReadOnly && rt.readOnly() === undefined && rt.hasLoaded?.() !== false) return true
     return fileStamp() !== seenStamp
@@ -824,6 +830,7 @@ export function install(rt) {
     } catch (error) {
       return Promise.reject(error)
     }
+    writesInFlight += 1
     const job = writing.then(async () => {
       assertLease()
       await mkdir(home, { recursive: true })
@@ -838,6 +845,8 @@ export function install(rt) {
         await unlink(temp).catch(() => {})
         throw error
       }
+    }).finally(() => {
+      writesInFlight -= 1
     })
     writing = job.catch(error => rt.warn('ds-bot: secrets write failed (%s)', reason(error)))
     return job
@@ -2215,7 +2224,7 @@ export function install(rt) {
   function resolveEnv(botForSession, declaredKeys, command = '', { referencedOnly = false, caseInsensitive = false, refusal } = {}) {
     if (rt.hasLoaded?.() === false) void rt.load()
     if (loaded === null || loadedReadOnly || rt.readOnly() !== undefined || blocked !== undefined) {
-      if (loaded === null || fileStamp() !== seenStamp || (loadedReadOnly && rt.readOnly() === undefined && rt.hasLoaded?.() !== false)) {
+      if (shouldReload()) {
         readSecretsSync({ declare: declaredKeys === undefined })
         loaded = Promise.resolve()
       }

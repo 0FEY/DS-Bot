@@ -410,9 +410,6 @@ test('secrets.js avoids rt.save in noteUsed via shellEnv.resolve, skips reload o
     await new Promise(resolve => setTimeout(resolve, 10))
   }
   assert.equal(typeof persistedSecrets?.secrets[0].lastUsedAt, 'number', 'noteUsed persisted lastUsedAt to secrets.json')
-  // Wait a timer turn after rename visibility so libuv delivers replaceFile's completion
-  // and persist() records seenStamp before read-only onStoreSync checks fileStamp().
-  await new Promise(resolve => setTimeout(resolve, 20))
   assert.equal(saveCalls, savesAfterSet, 'noteUsed timer firing must persist secrets.json without calling rt.save()')
 
   // Unchanged objects/arrays in redactDeep return identical reference (zero allocation).

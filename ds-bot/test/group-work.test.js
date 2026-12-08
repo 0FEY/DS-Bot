@@ -1755,13 +1755,17 @@ test('a real caller work that finished does not swallow the hint (#2659)', async
   host.begin('gc')
   host.finish('gc', '测好了。')
   host.finish('gb', '整理好了。')
-  await loopTurn(200)
+  const callerWork = () => rt.coordDb.listWorks({ roomId: 'r1', botId: 'b', limit: 50 })
+    .find(work => String(work.workId).startsWith('rw_caller_'))
+  await settle(() => {
+    const caller = callerWork()
+    return caller !== undefined && ['done', 'failed', 'stopped'].includes(caller.status)
+  })
   first.cancel()
-  await loopTurn(100)
+  await waitRound(first, 'the cancelled round goes quiet')
 
   // `delegate_work` opened a caller work on the same room address; it is finished now.
-  const caller = rt.coordDb.listWorks({ roomId: 'r1', botId: 'b', limit: 50 })
-    .find(work => String(work.workId).startsWith('rw_caller_'))
+  const caller = callerWork()
   assert.ok(caller !== undefined, 'delegate_work opened a caller work for the group')
   assert.ok(['done', 'failed', 'stopped'].includes(caller.status), `caller work should be finished, got ${caller.status}`)
 
