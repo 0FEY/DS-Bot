@@ -72,6 +72,7 @@ import { SCHEDULE_CSS } from './schedules.js'
 import { APPEARANCE_PAGE_CSS } from './appearance-page.js'
 import { SHORTCUTS_PAGE_CSS } from './shortcuts-page.js'
 import { registerPluginShortcuts } from './plugin-shortcuts.js'
+import { resolveMouseShortcutEvent } from './shortcuts-model.js'
 import {
   attachMouseNavigation,
   canonicalNavigationTarget,
@@ -1466,11 +1467,33 @@ export function apply(ctx) {
     const offMouse = attachMouseNavigation({
       target: typeof window === 'undefined' ? null : window,
       isActive: () => surface.getSnapshot().mode === 'bot',
-      isBlocked: () => isSessionNavigationBlocked({
-        ui: ui.getSnapshot(),
-        doc: typeof document === 'undefined' ? null : document,
-      }),
-      onNavigate: (direction) => {
+      resolveEvent: (event) => {
+        const uiSnap = ui.getSnapshot()
+        const blocked = isSessionNavigationBlocked({
+          ui: uiSnap,
+          doc: typeof document === 'undefined' ? null : document,
+        })
+        const res = resolveMouseShortcutEvent(event, {
+          settingsOpen: Boolean(uiSnap.settings),
+          modal: blocked ? 'dialog' : (uiSnap.inbox ? 'inbox' : null),
+          capabilities: {
+            hasSurface: typeof actions.setSurface === 'function',
+            hasBrowser: roster.getSnapshot().browser !== false,
+            hasInbox: typeof actions.openInbox === 'function',
+          },
+        })
+        // Plugin mode delegates keyboard shortcuts to DSH's ShortcutRegistry and hides the
+        // desktop ShortcutsPage, so only history navigation runs here. If another command
+        // happens to be bound to a mouse side button in shared storage, keep `bound: true`
+        // so `preventDefault()` still stops native browser history navigation.
+        if (res.matchedId !== 'history-back' && res.matchedId !== 'history-forward') {
+          return { id: null, matchedId: res.matchedId, bound: res.bound, binding: res.binding }
+        }
+        return res
+      },
+      onCommand: (id) => {
+        const direction = id === 'history-back' ? 'back' : id === 'history-forward' ? 'forward' : null
+        if (!direction) return
         syncHistory()
         const target = history.step(direction, isReachable)
         if (!target) return

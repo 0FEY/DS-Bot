@@ -115,7 +115,6 @@ if (startPage !== undefined) {
     },
     onNavigateHistory: (run) => {
       if (typeof run !== 'function') return () => {}
-      ipcRenderer.removeAllListeners('ds-bot:navigate-history')
       const handler = (_event, direction) => {
         if (direction === 'back' || direction === 'forward') run(direction)
       }

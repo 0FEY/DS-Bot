@@ -50,7 +50,7 @@ const { outputFiles } = await build({
       export { ShortcutsDialog, matchGlobalShortcut, resolveActiveModal } from './ui/src/shortcuts.js'
       export { closeActiveSurface, isSurfaceCloseKeyEvent, isSurfaceReloadKeyEvent, reloadActiveSurface } from './ui/src/surface-shortcuts.js'
       export { ShortcutsPage } from '../ds-bot/src/client/shortcuts-page.js'
-      export { createShortcutStore } from '../ds-bot/src/client/shortcuts-model.js'
+      export { createShortcutStore, dispatchShortcutMouseRecord } from '../ds-bot/src/client/shortcuts-model.js'
       export { ESCAPE_PRIORITY, closeTopCloseLayer, hasCloseLayer, settingsOwnsKeyboard, useCloseLayer, useEscape } from '../ds-bot/src/client/overlay-hooks.js'
     `,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
@@ -787,4 +787,99 @@ test('matchBrowserViewSurfaceAction forwards Ctrl+W/R on Windows/Linux only and 
   assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'w', code: 'KeyW', control: false, meta: true, alt: false, shift: false }, 'darwin'), null)
   assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'w', code: 'KeyW', control: true, meta: false, alt: true, shift: false }, 'win32'), null)
   assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'w', code: 'KeyW', control: true, meta: false, alt: false, shift: false, isAutoRepeat: true }, 'win32'), null)
+})
+
+test('ShortcutsPage records mouse side buttons (bare, modified, and IPC), handles conflicts/unbinds, and resolveActiveModal ranks DOM modals above Inbox', () => {
+  const { exports, mount, all, textOf, winListeners } = loadUi()
+  const storageMap = new Map()
+  const store = exports.createShortcutStore({
+    mac: true,
+    storage: {
+      getItem: k => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => { storageMap.set(k, v) },
+    },
+  })
+  const Section = ({ title, children }) => ({ type: 'section', props: { title, children } })
+  const Row = ({ label, children }) => ({ type: 'row', props: { label, children: [label, ...(Array.isArray(children) ? children : [children])] } })
+  const pageInst = mount(exports.ShortcutsPage, {
+    roster: { prefs: { enterToSend: true }, browser: true },
+    actions: { setSurface() {}, openBrowser() {}, openInbox() {} },
+    Section,
+    Row,
+    store,
+  })
+  try {
+    let tree = pageInst.render()
+    assert.match(textOf(tree), /Back in history/)
+    assert.match(textOf(tree), /Forward in history/)
+    const backRow = all(tree, n => n.props?.['data-shortcut-row'] === 'history-back')[0]
+    assert.ok(backRow)
+    assert.match(textOf(backRow), /Mouse Back/)
+
+    // Record MouseBack onto browser -> conflict with history-back -> Replace transfers MouseBack and unbinds history-back.
+    const browserRow = all(tree, n => n.props?.['data-shortcut-row'] === 'browser')[0]
+    const browserBtn = all(browserRow, n => n.type === 'button' && n.props?.className === 'bt-sc-keybtn')[0]
+    browserBtn.props.onClick()
+    tree = pageInst.render()
+
+    let downPrevented = false
+    let upPrevented = false
+    let auxPrevented = false
+    for (const fn of [...(winListeners.get('mousedown') ?? [])]) {
+      fn({ button: 3, target: {}, preventDefault() { downPrevented = true }, stopPropagation() {} })
+    }
+    for (const fn of [...(winListeners.get('mouseup') ?? [])]) {
+      fn({ button: 3, target: {}, preventDefault() { upPrevented = true }, stopPropagation() {} })
+    }
+    for (const fn of [...(winListeners.get('auxclick') ?? [])]) {
+      fn({ button: 3, target: {}, preventDefault() { auxPrevented = true }, stopPropagation() {} })
+    }
+    assert.equal(downPrevented, true)
+    assert.equal(upPrevented, true)
+    assert.equal(auxPrevented, true)
+    tree = pageInst.render()
+    assert.match(textOf(tree), /Already used by/)
+    const replaceBtn = all(tree, n => n.type === 'button' && String(n.props?.className ?? '').includes('bt-sc-replace'))[0]
+    replaceBtn.props.onClick()
+    tree = pageInst.render()
+    assert.equal(store.bindingOf('browser')?.code, 'MouseBack')
+    assert.equal(store.bindingOf('history-back'), null)
+
+    // Record Shift+MouseForward onto history-back without conflict, then clear with Backspace.
+    const backRow2 = all(tree, n => n.props?.['data-shortcut-row'] === 'history-back')[0]
+    const backBtn2 = all(backRow2, n => n.type === 'button' && n.props?.className === 'bt-sc-keybtn')[0]
+    backBtn2.props.onClick()
+    tree = pageInst.render()
+    for (const fn of [...(winListeners.get('mouseup') ?? [])]) {
+      fn({ button: 4, shiftKey: true, target: {}, preventDefault() {}, stopPropagation() {} })
+    }
+    tree = pageInst.render()
+    assert.deepEqual({ ...store.bindingOf('history-back') }, { code: 'MouseForward', mod: false, ctrl: false, alt: false, shift: true })
+
+    // Re-open recorder on history-back and clear with Backspace.
+    const backBtn3 = all(all(tree, n => n.props?.['data-shortcut-row'] === 'history-back')[0], n => n.type === 'button' && n.props?.className === 'bt-sc-keybtn')[0]
+    backBtn3.props.onClick()
+    tree = pageInst.render()
+    for (const fn of [...(winListeners.get('keydown') ?? [])]) {
+      fn({ key: 'Backspace', preventDefault() {}, stopPropagation() {} })
+    }
+    tree = pageInst.render()
+    assert.equal(store.bindingOf('history-back'), null)
+
+    // Record via Electron app-command IPC fallback (dispatchShortcutMouseRecord) while recording.
+    const backBtn4 = all(all(tree, n => n.props?.['data-shortcut-row'] === 'history-back')[0], n => n.type === 'button' && n.props?.className === 'bt-sc-keybtn')[0]
+    backBtn4.props.onClick()
+    tree = pageInst.render()
+    assert.equal(exports.dispatchShortcutMouseRecord({ code: 'MouseForward', mod: false, ctrl: false, alt: true, shift: false }), true)
+    tree = pageInst.render()
+    assert.deepEqual({ ...store.bindingOf('history-back') }, { code: 'MouseForward', mod: false, ctrl: false, alt: true, shift: false })
+  } finally {
+    pageInst.unmount()
+  }
+
+  // resolveActiveModal ranks DOM modals (lightbox / native card) above Inbox while ignoring Inbox's own .bt-ib-page.
+  const inboxNode = { classList: { contains: c => c === 'bt-ib-page' }, closest: sel => (sel === '.bt-ib-pane' ? {} : null) }
+  const lightboxNode = { classList: { contains: () => false }, closest: () => null }
+  assert.equal(exports.resolveActiveModal({ inbox: true }, { querySelectorAll: () => [inboxNode] }), 'inbox')
+  assert.equal(exports.resolveActiveModal({ inbox: true }, { querySelectorAll: () => [inboxNode, lightboxNode] }), 'dialog')
 })

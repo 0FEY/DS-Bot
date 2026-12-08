@@ -19,7 +19,7 @@ function makeRoster({
     { id: 'bot-c', sessionId: 'bot-c', parts: ['bot-c'], name: 'Gamma' },
   ],
   rooms = [
-    { id: 'room-1', sessionId: 'room-1-p2', parts: ['room-1', 'room-1-p2'], name: 'Design', members: ['bot-a', 'bot-b'] },
+    { id: 'room-1', sessionId: 'room-1-p2', ownParts: ['room-1', 'room-1-p2'], name: 'Design', members: ['bot-a', 'bot-b'] },
   ],
   agents = [
     { id: 'agent-1', sessions: ['classic-1', 'classic-2'] },
@@ -378,5 +378,172 @@ describe('mouseSideButtonDirection, modal blocking, and deduplication', () => {
       setShortcutRecording(false)
     }
     assert.equal(isSessionNavigationBlocked({ ui: {}, doc: docWith([]) }), false)
+  })
+
+  it('supports unified shortcut mode: honors custom bindings, unbinds, modal preventDefault, and recording forwarding', () => {
+    let clock = 100
+    const commands = []
+    const recorded = []
+    let recording = false
+    let modal = null
+    let overrides = {}
+    const resolve = event => {
+      const code = event.code ?? (event.button === 3 ? 'MouseBack' : event.button === 4 ? 'MouseForward' : '')
+      if (!code) return { id: null, matchedId: null, bound: false }
+      const backTarget = Object.prototype.hasOwnProperty.call(overrides, 'MouseBack') ? overrides.MouseBack : 'history-back'
+      const matchedId = code === 'MouseBack' ? backTarget : null
+      if (!matchedId) return { id: null, matchedId: null, bound: false }
+      if (recording || modal === 'settings') return { id: null, matchedId, bound: true }
+      return { id: matchedId, matchedId, bound: true }
+    }
+    const dispatcher = createMouseNavDispatcher({
+      resolveEvent: resolve,
+      onCommand: id => commands.push(id),
+      isRecording: () => recording,
+      recordFromAppCommand: binding => { recorded.push(binding); return true },
+      now: () => clock,
+    })
+
+    // Default bound MouseBack triggers history-back once even with DOM + IPC echo.
+    const down1 = makeMouseEvent(3)
+    const up1 = makeMouseEvent(3)
+    assert.equal(dispatcher.handleMouseDown(down1), true)
+    assert.equal(down1.defaultPrevented, true)
+    assert.equal(dispatcher.handleMouseUp(up1), true)
+    assert.equal(up1.defaultPrevented, true)
+    clock += 10
+    assert.equal(dispatcher.handleAppCommand('back'), false)
+    assert.deepEqual(commands, ['history-back'])
+
+    // Modal blocks command execution but still prevents default browser navigation.
+    clock += 300
+    modal = 'settings'
+    const upModal = makeMouseEvent(3)
+    assert.equal(dispatcher.handleMouseUp(upModal), true)
+    assert.equal(upModal.defaultPrevented, true)
+    assert.deepEqual(commands, ['history-back'])
+    modal = null
+
+    // Unbound MouseBack neither intercepts nor prevents default.
+    clock += 300
+    overrides = { MouseBack: null }
+    const downUnbound = makeMouseEvent(3)
+    const upUnbound = makeMouseEvent(3)
+    assert.equal(dispatcher.handleMouseDown(downUnbound), false)
+    assert.equal(downUnbound.defaultPrevented, false)
+    assert.equal(dispatcher.handleMouseUp(upUnbound), false)
+    assert.equal(upUnbound.defaultPrevented, false)
+    assert.equal(dispatcher.handleAppCommand('back'), false)
+    assert.deepEqual(commands, ['history-back'])
+
+    // Rebinding MouseBack to another command (e.g. browser) dispatches that command.
+    clock += 300
+    overrides = { MouseBack: 'browser' }
+    dispatcher.handleMouseUp(makeMouseEvent(3))
+    assert.deepEqual(commands, ['history-back', 'browser'])
+
+    // Recording mode: DOM mouseup suppresses companion IPC echo; standalone IPC forwards to recorder.
+    clock += 300
+    recording = true
+    const recUp = makeMouseEvent(3)
+    assert.equal(dispatcher.handleMouseUp(recUp), true)
+    assert.equal(recUp.defaultPrevented, true)
+    clock += 5
+    assert.equal(dispatcher.handleAppCommand('back'), false)
+    assert.deepEqual(recorded, [])
+
+    clock += 300
+    assert.equal(dispatcher.handleAppCommand('forward'), true)
+    assert.deepEqual(recorded, [{ code: 'MouseForward', mod: false, ctrl: false, alt: false, shift: false }])
+    recording = false
+  })
+
+  it('prevents modifier-blind Windows app-command echoes from firing on chord mismatch or clobbering modified bindings', () => {
+    let clock = 100
+    const commands = []
+    const recorded = []
+    let recording = false
+    // Track required modifier: null = bare MouseBack -> history-back; 'ctrl' = Ctrl+MouseBack -> history-back.
+    let requiredMod = null
+    const resolve = (event) => {
+      const code = event.code ?? (event.button === 3 ? 'MouseBack' : event.button === 4 ? 'MouseForward' : '')
+      if (code !== 'MouseBack') return { id: null, matchedId: null, bound: false }
+      const hasCtrl = Boolean(event.ctrlKey)
+      const hasOther = Boolean(event.altKey || event.shiftKey || event.metaKey)
+      const match = requiredMod === 'ctrl' ? (hasCtrl && !hasOther) : (!hasCtrl && !hasOther)
+      if (!match) return { id: null, matchedId: null, bound: false }
+      return { id: 'history-back', matchedId: 'history-back', bound: true }
+    }
+    const dispatcher = createMouseNavDispatcher({
+      resolveEvent: resolve,
+      onCommand: id => commands.push(id),
+      isRecording: () => recording,
+      recordFromAppCommand: binding => { recorded.push(binding); return true },
+      now: () => clock,
+    })
+
+    // 1. Windows DOM-first: bare MouseBack bound, user holds Ctrl + clicks MouseBack.
+    // DOM ignores chord mismatch, claims cross-channel pair, and absorbs trailing IPC echo.
+    const down1 = makeMouseEvent(3, { ctrlKey: true })
+    const up1 = makeMouseEvent(3, { ctrlKey: true })
+    const aux1 = makeMouseEvent(3, { ctrlKey: true })
+    assert.equal(dispatcher.handleMouseDown(down1), false)
+    assert.equal(down1.defaultPrevented, false)
+    assert.equal(dispatcher.handleMouseUp(up1), false)
+    assert.equal(up1.defaultPrevented, false)
+    assert.equal(dispatcher.handleAuxClick(aux1), false)
+    clock += 10
+    assert.equal(dispatcher.handleAppCommand('back'), false)
+    assert.deepEqual(commands, [])
+
+    // 2. Windows IPC-first: bare MouseBack bound, user holds Ctrl + clicks MouseBack.
+    // Pending modified mousedown makes IPC defer to imminent DOM mouseup.
+    clock += 300
+    assert.equal(dispatcher.handleMouseDown(makeMouseEvent(3, { ctrlKey: true })), false)
+    clock += 5
+    assert.equal(dispatcher.handleAppCommand('back'), false)
+    clock += 5
+    assert.equal(dispatcher.handleMouseUp(makeMouseEvent(3, { ctrlKey: true })), false)
+    assert.deepEqual(commands, [])
+
+    // 3. Windows IPC-first with custom Ctrl+MouseBack binding:
+    // Non-matching bare IPC must not poison pendingPairs or swallow subsequent DOM Ctrl+MouseBack.
+    clock += 300
+    requiredMod = 'ctrl'
+    assert.equal(dispatcher.handleMouseDown(makeMouseEvent(3, { ctrlKey: true })), true)
+    clock += 5
+    assert.equal(dispatcher.handleAppCommand('back'), false)
+    clock += 5
+    const upCtrl = makeMouseEvent(3, { ctrlKey: true })
+    assert.equal(dispatcher.handleMouseUp(upCtrl), true)
+    assert.equal(upCtrl.defaultPrevented, true)
+    assert.deepEqual(commands, ['history-back'])
+
+    // Even without mousedown, an unmatched bare IPC must not poison pendingPairs.
+    clock += 300
+    assert.equal(dispatcher.handleAppCommand('back'), false)
+    clock += 5
+    assert.equal(dispatcher.handleMouseUp(makeMouseEvent(3, { ctrlKey: true })), true)
+    assert.deepEqual(commands, ['history-back', 'history-back'])
+
+    // 4. Windows IPC-first during shortcut recording with physical Shift+MouseBack:
+    // Pending mousedown makes IPC defer so DOM capture records Shift+MouseBack rather than bare.
+    clock += 300
+    recording = true
+    assert.equal(dispatcher.handleMouseDown(makeMouseEvent(3, { shiftKey: true })), true)
+    clock += 5
+    assert.equal(dispatcher.handleAppCommand('back'), false)
+    assert.deepEqual(recorded, [])
+    clock += 5
+    assert.equal(dispatcher.handleMouseUp(makeMouseEvent(3, { shiftKey: true })), true)
+
+    // Blur clears abandoned mousedown so a subsequent hardware keyboard Back key still records.
+    clock += 300
+    assert.equal(dispatcher.handleMouseDown(makeMouseEvent(3, { shiftKey: true })), true)
+    dispatcher.handleBlur()
+    clock += 5
+    assert.equal(dispatcher.handleAppCommand('back'), true)
+    assert.deepEqual(recorded, [{ code: 'MouseBack', mod: false, ctrl: false, alt: false, shift: false }])
+    recording = false
   })
 })

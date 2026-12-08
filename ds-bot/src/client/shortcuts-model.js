@@ -11,6 +11,12 @@ export function isMacPlatform() {
   return /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || '')
 }
 
+export const MOUSE_BACK_CODE = 'MouseBack'
+export const MOUSE_FORWARD_CODE = 'MouseForward'
+const MOUSE_CODES = new Set([MOUSE_BACK_CODE, MOUSE_FORWARD_CODE])
+export const isMouseBindingCode = code => MOUSE_CODES.has(code)
+export const isMouseBinding = binding => Boolean(binding && MOUSE_CODES.has(binding.code))
+
 export const SHORTCUT_GROUPS = [
   { id: 'navigation', label: 'Navigation' },
   { id: 'panels', label: 'Panels' },
@@ -69,6 +75,8 @@ export const SHORTCUT_DEFS = [
   },
   { id: 'prev-chat', group: 'navigation', hosts: DESKTOP_ONLY, label: 'Previous conversation', defaultBinding: b('BracketLeft', { mod: true }) },
   { id: 'next-chat', group: 'navigation', hosts: DESKTOP_ONLY, label: 'Next conversation', defaultBinding: b('BracketRight', { mod: true }) },
+  { id: 'history-back', group: 'navigation', hosts: DESKTOP_ONLY, label: 'Back in history', defaultBinding: b(MOUSE_BACK_CODE), allowInModal: ['inbox'] },
+  { id: 'history-forward', group: 'navigation', hosts: DESKTOP_ONLY, label: 'Forward in history', defaultBinding: b(MOUSE_FORWARD_CODE), allowInModal: ['inbox'] },
 
   // Panels
   { id: 'sidebar', group: 'panels', hosts: DESKTOP_ONLY, label: 'Toggle sidebar', defaultBinding: b('Backslash', { mod: true }) },
@@ -157,7 +165,7 @@ export function bindingToDshModifiers(binding) {
  */
 export function pluginShortcutDefaults(def) {
   const code = def?.defaultBinding?.code
-  if (!code) return {}
+  if (!code || isMouseBindingCode(code)) return {}
   const desktopModifiers = def?.plugin?.desktopModifiers ?? bindingToDshModifiers(def.defaultBinding)
   const webModifiers = def?.plugin?.webModifiers
   return {
@@ -215,6 +223,8 @@ const CODE_LABELS = {
   End: 'End',
   PageUp: 'PgUp',
   PageDown: 'PgDn',
+  MouseBack: 'Mouse Back',
+  MouseForward: 'Mouse Forward',
 }
 
 const KEY_TO_CODE = {
@@ -343,7 +353,7 @@ export function formatBindingCaps(binding, mac = isMacPlatform()) {
  * Formats a binding for the `aria-keyshortcuts` attribute.
  */
 export function formatBindingAria(binding, mac = isMacPlatform()) {
-  if (!binding || !binding.code) return undefined
+  if (!binding || !binding.code || isMouseBindingCode(binding.code)) return undefined
   const mods = resolveModifiers(binding, mac)
   const parts = []
   if (mods.ctrl) parts.push('Control')
@@ -419,6 +429,38 @@ export function eventToBinding(event, mac = isMacPlatform()) {
   }
 }
 
+export function mouseButtonCodeOfEvent(event) {
+  if (!event) return ''
+  if (typeof event.code === 'string' && isMouseBindingCode(event.code)) return event.code
+  if (event.button === 3) return MOUSE_BACK_CODE
+  if (event.button === 4) return MOUSE_FORWARD_CODE
+  return ''
+}
+
+/**
+ * Converts a DOM MouseEvent (buttons 3/4) or synthetic app-command descriptor into a
+ * normalized shortcut binding. Ignores non-side buttons, embedded `<webview>` targets,
+ * and unsupported Meta combos on Windows/Linux.
+ */
+export function mouseEventToBinding(event, mac = isMacPlatform()) {
+  if (!event) return null
+  if (typeof event.target?.closest === 'function' && event.target.closest('webview')) return null
+  const code = mouseButtonCodeOfEvent(event)
+  if (!code) return null
+  const metaKey = Boolean(event.metaKey ?? event.meta)
+  const ctrlKey = Boolean(event.ctrlKey ?? event.control)
+  const altKey = Boolean(event.altKey ?? event.alt)
+  const shiftKey = Boolean(event.shiftKey ?? event.shift)
+  if (!mac && metaKey) return null
+  return {
+    code,
+    mod: mac ? metaKey : ctrlKey,
+    ctrl: mac ? ctrlKey : false,
+    alt: altKey,
+    shift: shiftKey,
+  }
+}
+
 /**
  * Validates whether a recorded binding is safe to assign.
  * @returns {{ ok: true } | { ok: false, reason: 'modifier-only' | 'need-modifier' | 'reserved' }}
@@ -430,6 +472,11 @@ export function validateBinding(binding, mac = isMacPlatform()) {
   const mods = resolveModifiers(binding, mac)
   const hasPrimary = mods.meta || mods.ctrl
   const hasAnyMod = hasPrimary || mods.alt || mods.shift
+  if (isMouseBindingCode(binding.code)) {
+    // Side buttons work bare or with any modifier combination (except Meta on Windows/Linux).
+    if (!mac && mods.meta) return { ok: false, reason: 'reserved' }
+    return { ok: true }
+  }
   if (binding.code === 'Escape' && !hasAnyMod) {
     return { ok: false, reason: 'reserved' }
   }
@@ -578,11 +625,22 @@ export function saveShortcutOverrides(overrides, storage = typeof localStorage =
 
 // Recording lock: while the user is capturing a new binding in Settings, pause global dispatch.
 let recordingCount = 0
+let activeMouseRecorder = null
 export function setShortcutRecording(active) {
   recordingCount = Math.max(0, recordingCount + (active ? 1 : -1))
 }
 export function isShortcutRecording() {
   return recordingCount > 0
+}
+export function setShortcutMouseRecorder(handler) {
+  activeMouseRecorder = typeof handler === 'function' ? handler : null
+  return () => {
+    if (activeMouseRecorder === handler) activeMouseRecorder = null
+  }
+}
+export function dispatchShortcutMouseRecord(binding) {
+  if (typeof activeMouseRecorder !== 'function' || !binding) return false
+  return activeMouseRecorder(binding) === true
 }
 
 /**
@@ -666,7 +724,7 @@ export function createShortcutStore({ storage, mac = isMacPlatform() } = {}) {
       for (const def of shortcutsForHost('desktop')) {
         if (!isCommandAvailable(def, capabilities)) continue
         const binding = effectiveBinding(def.id, effective)
-        if (!binding) continue
+        if (!binding || isMouseBinding(binding)) continue
         list.push({ id: def.id, ...binding })
       }
       return list
@@ -736,6 +794,43 @@ export function matchShortcutEvent(event, {
     return def.id
   }
   return null
+}
+
+/**
+ * Resolves a mouse side-button event against effective desktop shortcuts.
+ * Returns `{ id, bound, binding }`:
+ * - `bound: true` when any available command is bound to that button+modifier chord
+ *   (callers should `preventDefault()` to avoid browser page navigation even while a modal blocks execution);
+ * - `id`: the command id ready to execute, or `null` when unbound, recording, or blocked by a modal.
+ */
+export function resolveMouseShortcutEvent(event, {
+  mac = isMacPlatform(),
+  settingsOpen = false,
+  modal = null,
+  overrides = shortcutsStore.getSnapshot(),
+  capabilities = {},
+  ignoreRecording = false,
+} = {}) {
+  const binding = mouseEventToBinding(event, mac)
+  if (!binding) return { id: null, matchedId: null, bound: false, binding: null }
+  const wantedKey = bindingKey(binding, mac)
+  const activeModal = modal ?? (settingsOpen ? 'settings' : null)
+  for (const def of shortcutsForHost('desktop')) {
+    if (!isCommandAvailable(def, capabilities)) continue
+    const current = effectiveBinding(def.id, overrides)
+    if (!current || !isMouseBinding(current)) continue
+    if (bindingKey(current, mac) !== wantedKey) continue
+    if (!ignoreRecording && isShortcutRecording()) return { id: null, matchedId: def.id, bound: true, binding }
+    if (activeModal && !(def.allowInModal && def.allowInModal.includes(activeModal))) {
+      return { id: null, matchedId: def.id, bound: true, binding }
+    }
+    return { id: def.id, matchedId: def.id, bound: true, binding }
+  }
+  return { id: null, matchedId: null, bound: false, binding }
+}
+
+export function matchMouseShortcutEvent(event, options = {}) {
+  return resolveMouseShortcutEvent(event, options).id
 }
 
 /**

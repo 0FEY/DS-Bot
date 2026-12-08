@@ -43,6 +43,21 @@ export function getLiveShortcutContext() {
   return liveShortcutContext ? liveShortcutContext() : {}
 }
 
+function hasBlockingDomModal(doc) {
+  if (!doc) return false
+  if (typeof doc.querySelectorAll === 'function') {
+    for (const modal of doc.querySelectorAll('[aria-modal="true"], [role="alertdialog"]')) {
+      if (typeof modal.closest === 'function' && modal.closest('[data-leaving]')) continue
+      if (modal.classList?.contains('bt-ib-page') || (typeof modal.closest === 'function' && modal.closest('.bt-ib-pane'))) {
+        continue
+      }
+      return true
+    }
+    return false
+  }
+  return Boolean(typeof doc.querySelector === 'function' && doc.querySelector('[aria-modal="true"]'))
+}
+
 /**
  * Resolves the topmost active modal kind following actual z-index stacking
  * (75 shortcuts > 70 palette/groupSearch > 66 releaseNotes > 61 memory > 60 settings > dialogs > inbox).
@@ -56,8 +71,8 @@ export function resolveActiveModal(uiSnap, doc = typeof document === 'undefined'
   if (uiSnap.memory) return 'memory'
   if (uiSnap.settings) return 'settings'
   if (uiSnap.newChat || uiSnap.exchange || uiSnap.groupActivity || uiSnap.voice || uiSnap.signIn) return 'dialog'
+  if (hasBlockingDomModal(doc)) return 'dialog'
   if (uiSnap.inbox) return 'inbox'
-  if (doc && typeof doc.querySelector === 'function' && doc.querySelector('[aria-modal="true"]')) return 'dialog'
   return null
 }
 
@@ -69,6 +84,9 @@ export function resolveActiveModal(uiSnap, doc = typeof document === 'undefined'
 export function matchGlobalShortcut(event, options = {}) {
   return matchShortcutEvent(event, options)
 }
+
+const LOCALIZED_CAPS = new Set(['Mouse Back', 'Mouse Forward'])
+const displayCap = cap => (LOCALIZED_CAPS.has(cap) ? t(cap) : cap)
 
 function labelForDef(def, classic = false) {
   const key = classic && def.classicLabel ? def.classicLabel : def.label
@@ -115,7 +133,7 @@ export function ShortcutsDialog({
         rows.push({
           id: def.id,
           label: labelForDef(def, classic),
-          keys: formatBindingCaps(binding, mac),
+          keys: formatBindingCaps(binding, mac).map(displayCap),
         })
       }
       if (group.id === 'navigation') {
@@ -134,7 +152,7 @@ export function ShortcutsDialog({
             rows.push({
               id: def.id,
               label: labelForDef(def, classic),
-              keys: formatBindingCaps(binding, mac),
+              keys: formatBindingCaps(binding, mac).map(displayCap),
             })
           }
         }

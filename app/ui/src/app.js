@@ -36,8 +36,8 @@ import { createChunkLoader, createRetryableLazy } from './retryable-lazy.js'
 import { ShortcutsDialog, isMacPlatform, matchGlobalShortcut, resolveActiveModal, setLiveShortcutContext } from './shortcuts.js'
 import { closeActiveSurface, isSurfaceCloseKeyEvent, isSurfaceReloadKeyEvent, reloadActiveSurface } from './surface-shortcuts.js'
 import { SidebarFooterActions, SidebarMainPanel, SidebarSlotRows, useSidebarPanel } from './sidebar-slots.js'
-import { SHORTCUT_BY_ID, isCommandAvailable, isShortcutRecording, shortcutsStore, visibleClassicSessions, visibleSidebarTargets } from '../../../ds-bot/src/client/shortcuts-model.js'
-import { attachMouseNavigation, isSessionNavigationBlocked } from '../../../ds-bot/src/client/session-history.js'
+import { SHORTCUT_BY_ID, isCommandAvailable, isShortcutRecording, resolveMouseShortcutEvent, shortcutsStore, visibleClassicSessions, visibleSidebarTargets } from '../../../ds-bot/src/client/shortcuts-model.js'
+import { attachMouseNavigation } from '../../../ds-bot/src/client/session-history.js'
 import { RIGHT_PANE_TAB_SLOT, ShellOverlayHost, slots, useSlotEntries } from './slots.js'
 export { ShellOverlayHost }
 import { createTeam } from './team.js'
@@ -761,6 +761,13 @@ export function App({ initialTeam } = {}) {
       }
       return
     }
+    if (hit === 'history-back' || hit === 'history-forward') {
+      if (actions.navigateHistory?.(hit === 'history-back' ? 'back' : 'forward')) {
+        closeSidebarPanel()
+        closeDrawer()
+      }
+      return
+    }
     if (hit === 'prev-chat' || hit === 'next-chat' || hit.startsWith('switch-bot-')) {
       const delta = hit === 'prev-chat' ? -1 : hit === 'next-chat' ? 1 : 0
       const slot = hit.startsWith('switch-bot-') ? Number(hit.slice('switch-bot-'.length)) - 1 : -1
@@ -932,18 +939,18 @@ export function App({ initialTeam } = {}) {
   useEffect(() => attachMouseNavigation({
     target: typeof window === 'undefined' ? null : window,
     bridge: globalThis.dsBotApp,
-    isBlocked: () => isSessionNavigationBlocked({
-      ui: team.snapshots?.ui?.(),
-      doc: typeof document === 'undefined' ? null : document,
-      isRecording: isShortcutRecording,
-    }),
-    onNavigate: (direction) => {
-      if (actions.navigateHistory?.(direction)) {
-        closeSidebarPanel()
-        closeDrawer()
-      }
+    resolveEvent: (event) => {
+      const uiSnap = team.snapshots?.ui?.() ?? {}
+      const rosterSnap = team.snapshots?.roster?.() ?? {}
+      const mode = team.snapshots?.surface?.()?.mode ?? 'bot'
+      return resolveMouseShortcutEvent(event, {
+        settingsOpen: Boolean(uiSnap.settings),
+        modal: activeModalOf(uiSnap),
+        capabilities: capabilitiesOf(rosterSnap, mode),
+      })
     },
-  }), [team, actions, closeSidebarPanel, closeDrawer])
+    onCommand: (id) => { runShortcutRef.current(id) },
+  }), [team, activeModalOf, capabilitiesOf])
   const prefs = hooks.useRoster(value => value.prefs)
   const bots = hooks.useRoster(value => value.bots)
   // The open chat's own background, over the team's.
