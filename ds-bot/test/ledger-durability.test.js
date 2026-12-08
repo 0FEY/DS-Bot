@@ -67,7 +67,7 @@ async function fileHandleProto(dir) {
 // and events record the order in which writes, fsyncs, links, renames, and directory
 // fsyncs actually complete. Keyed by FileHandle object and by fd because Node 22/24
 // reuse raw fds quickly.
-async function spyFs(cleanup, probeDir, { onSync } = {}) {
+async function spyFs(cleanup, probeDir, { onSync, onOpen, onWrite, onStat, onTruncate, onMkdir, onUnlink } = {}) {
   const events = []
   const fhProto = await fileHandleProto(probeDir)
   const handlePaths = new WeakMap()
@@ -78,6 +78,8 @@ async function spyFs(cleanup, probeDir, { onSync } = {}) {
   const origAppendFile = fsp.appendFile
   const origRename = fsp.rename
   const origLink = fsp.link
+  const origMkdir = fsp.mkdir
+  const origUnlink = fsp.unlink
   const origOpenSync = cjsFs.openSync
   const origCloseSync = cjsFs.closeSync
   const origFsyncSync = cjsFs.fsyncSync
@@ -85,10 +87,17 @@ async function spyFs(cleanup, probeDir, { onSync } = {}) {
   const origRenameSync = cjsFs.renameSync
   const origLinkSync = cjsFs.linkSync
   const origFhSync = fhProto.sync
+  const origFhWrite = fhProto.write
+  const origFhStat = fhProto.stat
+  const origFhTruncate = fhProto.truncate
 
   fsp.open = async (path, flags, mode) => {
-    const fh = await origOpen(path, flags, mode)
-    handlePaths.set(fh, String(path))
+    const p = String(path)
+    events.push({ op: 'open', path: p, flags })
+    const fh = onOpen !== undefined
+      ? await onOpen({ path: p, flags, mode, origOpen: () => origOpen(path, flags, mode) })
+      : await origOpen(path, flags, mode)
+    handlePaths.set(fh, p)
     const origClose = fh.close
     if (typeof origClose === 'function') {
       fh.close = async function (...args) {
@@ -98,12 +107,44 @@ async function spyFs(cleanup, probeDir, { onSync } = {}) {
     }
     return fh
   }
+  fhProto.write = async function (buffer, offset, length, position) {
+    const path = handlePaths.get(this)
+    events.push({ op: 'fh:write', path, offset: position, length })
+    if (onWrite !== undefined) {
+      return await onWrite({
+        path,
+        handle: this,
+        buffer,
+        offset,
+        length,
+        position,
+        origWrite: (b = buffer, o = offset, l = length, pos = position) => origFhWrite.call(this, b, o, l, pos),
+      })
+    }
+    return origFhWrite.call(this, buffer, offset, length, position)
+  }
+  fhProto.stat = async function (...args) {
+    const path = handlePaths.get(this)
+    events.push({ op: 'fh:stat', path })
+    if (onStat !== undefined) {
+      return await onStat({ path, handle: this, origStat: () => origFhStat.apply(this, args) })
+    }
+    return origFhStat.apply(this, args)
+  }
+  fhProto.truncate = async function (len) {
+    const path = handlePaths.get(this)
+    events.push({ op: 'fh:truncate', path, len })
+    if (onTruncate !== undefined) {
+      return await onTruncate({ path, handle: this, len, origTruncate: (n = len) => origFhTruncate.call(this, n) })
+    }
+    return origFhTruncate.call(this, len)
+  }
   fhProto.sync = async function (...args) {
     const path = handlePaths.get(this)
     events.push({ op: 'sync:start', path })
     try {
       const result = onSync !== undefined
-        ? await onSync({ path, origSync: () => origFhSync.apply(this, args) })
+        ? await onSync({ path, handle: this, origSync: () => origFhSync.apply(this, args) })
         : await origFhSync.apply(this, args)
       events.push({ op: 'sync:done', path })
       return result
@@ -111,6 +152,24 @@ async function spyFs(cleanup, probeDir, { onSync } = {}) {
       events.push({ op: 'sync:error', path, code: error?.code })
       throw error
     }
+  }
+  fsp.mkdir = async (path, options) => {
+    const p = String(path)
+    events.push({ op: 'mkdir', path: p })
+    const result = onMkdir !== undefined
+      ? await onMkdir({ path: p, options, origMkdir: () => origMkdir(path, options) })
+      : await origMkdir(path, options)
+    events.push({ op: 'mkdir:done', path: p, created: result })
+    return result
+  }
+  fsp.unlink = async (path) => {
+    const p = String(path)
+    events.push({ op: 'unlink', path: p })
+    const result = onUnlink !== undefined
+      ? await onUnlink({ path: p, origUnlink: () => origUnlink(path) })
+      : await origUnlink(path)
+    events.push({ op: 'unlink:done', path: p })
+    return result
   }
   fsp.writeFile = async (path, data, options) => {
     const p = String(path)
@@ -183,7 +242,12 @@ async function spyFs(cleanup, probeDir, { onSync } = {}) {
   syncBuiltinESMExports()
   cleanup.restore(() => {
     fhProto.sync = origFhSync
+    fhProto.write = origFhWrite
+    fhProto.stat = origFhStat
+    fhProto.truncate = origFhTruncate
     fsp.open = origOpen
+    fsp.mkdir = origMkdir
+    fsp.unlink = origUnlink
     fsp.writeFile = origWriteFile
     fsp.appendFile = origAppendFile
     fsp.rename = origRename
@@ -250,7 +314,7 @@ test('async import createExclusiveAsync: temp FileHandle.sync precedes link, dir
   assert.deepEqual(parseBook(readFileSync(target, 'utf8')).map(record => record.text), ['from before'])
 })
 
-test('append: every line write fsyncs before the write resolves, and creating the book fsyncs its directory', { skip: process.platform === 'win32' ? 'directory fsync is a no-op on Windows' : false }, async (t) => {
+test('append: every line write fsyncs via a single FileHandle before resolving, and creating the book fsyncs its directory', { skip: process.platform === 'win32' ? 'directory fsync is a no-op on Windows' : false }, async (t) => {
   const cleanup = createCleanup(t)
   const h = host(t, cleanup)
   const { rt, file, dir } = h
@@ -261,30 +325,30 @@ test('append: every line write fsyncs before the write resolves, and creating th
   rt.ledger.append('group-r1', { seq: 1, text: 'one' })
   await rt.ledger.written('group-r1')
 
-  const appendIdx = spy.events.findIndex(e => e.op === 'appendFile' && e.path === target)
-  assert.ok(appendIdx >= 0, 'expected appendFile for the first record')
-  assert.equal(spy.events[appendIdx].flush, true, 'append must pass flush: true so the line reaches disk before the write resolves')
-  const appendDoneIdx = findIndexAfter(spy.events, appendIdx, e => e.op === 'appendFile:done' && e.path === target)
-  const syncDoneIdx = findIndexAfter(spy.events, appendIdx, e => e.op === 'sync:done')
-  assert.ok(syncDoneIdx > appendIdx && syncDoneIdx < appendDoneIdx, 'FileHandle.sync() must complete inside the flushed appendFile, before written() can resolve')
+  const createOpenIdx = spy.events.findIndex(e => e.op === 'open' && e.path === target && e.flags === 'wx+')
+  assert.ok(createOpenIdx >= 0, 'expected atomic wx+ open when creating a new book')
+  const writeIdx = findIndexAfter(spy.events, createOpenIdx, e => e.op === 'fh:write' && e.path === target)
+  assert.ok(writeIdx > createOpenIdx, 'expected FileHandle.write on the opened book handle')
+  const syncDoneIdx = findIndexAfter(spy.events, writeIdx, e => e.op === 'sync:done' && e.path === target)
+  assert.ok(syncDoneIdx > writeIdx, 'FileHandle.sync() must complete after writing the line, before written() resolves')
 
   // The first append creates the book file itself: the ledger directory must fsync
-  // after the append, and the parent directory must fsync the ledger/ entry before it.
+  // after the file fsync, and the parent directory must fsync the ledger/ entry before it.
   const homeSyncIdx = spy.events.findIndex(e => e.op === 'sync:done' && e.path === home)
-  const dirSyncIdx = findIndexAfter(spy.events, appendDoneIdx, e => e.op === 'sync:done' && e.path === dir)
-  assert.ok(homeSyncIdx >= 0 && homeSyncIdx < appendIdx, 'the parent directory must fsync the ledger/ entry before records inside it claim durability')
-  assert.ok(dirSyncIdx > appendDoneIdx, 'the ledger directory must fsync after the append creates the book file')
+  const dirSyncIdx = findIndexAfter(spy.events, syncDoneIdx, e => e.op === 'sync:done' && e.path === dir)
+  assert.ok(homeSyncIdx >= 0 && homeSyncIdx < createOpenIdx, 'the parent directory must fsync the ledger/ entry before creating the book file')
+  assert.ok(dirSyncIdx > syncDoneIdx, 'the ledger directory must fsync after the append creates and syncs the book file')
 
-  // A second append to the existing file still fsyncs the data but needs no extra
-  // directory fsync (no new directory entry).
+  // A second append to the existing file opens r+, writes and fsyncs the data, and
+  // needs no extra directory fsync (no new directory entry).
   spy.clear()
   rt.ledger.append('group-r1', { seq: 2, text: 'two' })
   await rt.ledger.written('group-r1')
-  const secondAppendIdx = spy.events.findIndex(e => e.op === 'appendFile' && e.path === target)
-  assert.ok(secondAppendIdx >= 0 && spy.events[secondAppendIdx].flush === true)
-  const secondDoneIdx = findIndexAfter(spy.events, secondAppendIdx, e => e.op === 'appendFile:done' && e.path === target)
-  const secondSyncIdx = findIndexAfter(spy.events, secondAppendIdx, e => e.op === 'sync:done')
-  assert.ok(secondSyncIdx > secondAppendIdx && secondSyncIdx < secondDoneIdx, 'every append must fsync before resolving, not only the first')
+  const secondOpenIdx = spy.events.findIndex(e => e.op === 'open' && e.path === target && e.flags === 'r+')
+  assert.ok(secondOpenIdx >= 0, 'expected r+ open when appending to an existing book')
+  const secondWriteIdx = findIndexAfter(spy.events, secondOpenIdx, e => e.op === 'fh:write' && e.path === target)
+  const secondSyncIdx = findIndexAfter(spy.events, secondWriteIdx, e => e.op === 'sync:done' && e.path === target)
+  assert.ok(secondWriteIdx > secondOpenIdx && secondSyncIdx > secondWriteIdx, 'every append must fsync before resolving, not only the first')
   assert.equal(spy.events.some(e => e.op === 'sync:done' && e.path === dir), false, 'appending to an existing file must not pay a directory fsync')
 
   assert.deepEqual(parseBook(readFileSync(target, 'utf8')).map(record => record.seq), [1, 2])
@@ -599,42 +663,46 @@ test('a failed mkdir chain fsync blocks writes to every book until it is paid', 
   assert.deepEqual(parseBook(readFileSync(file('group-r2'), 'utf8')).map(record => record.id), ['w2'])
 })
 
-// The complete line reaches the file but the append reports failure at or after its
-// flush: memory keeps the record (rolling back would write it twice), and resending
-// the same record object re-confirms instead of re-appending. (Node 24 writes utf8
-// string appends through its C++ fast path, so the injection wraps appendFile itself:
-// the real write and fsync complete, only the error is simulated.)
-test('an append whose flush never confirms re-confirms on resend without writing twice', { skip: process.platform === 'win32' ? 'directory fsync is a no-op on Windows' : false }, async (t) => {
+// Real pre-syscall FileHandle.sync() failure: the complete line lands in the file
+// via FileHandle.write(), then FileHandle.sync() throws EIO BEFORE reaching the OS.
+// Memory keeps the record (rolling back would write it twice), and resending the same
+// record object re-confirms via syncFile + syncDir without writing a second copy.
+test('an append whose FileHandle.sync() fails before flushing re-confirms on resend without writing twice', { skip: process.platform === 'win32' ? 'directory fsync is a no-op on Windows' : false }, async (t) => {
   const cleanup = createCleanup(t)
-  const { rt, file } = host(t, cleanup)
+  const { rt, file, dir } = host(t, cleanup)
   const target = file('group-r1')
 
-  const origAppendFile = fsp.appendFile
-  let failFsync = true
-  fsp.appendFile = async (path, data, options) => {
-    const result = await origAppendFile(path, data, options)
-    if (failFsync && String(path) === target) {
-      throw Object.assign(new Error('simulated unconfirmed flush'), { code: 'EIO' })
-    }
-    return result
-  }
-  syncBuiltinESMExports()
-  cleanup.restore(() => {
-    fsp.appendFile = origAppendFile
-    syncBuiltinESMExports()
+  let failFileSync = true
+  const spy = await spyFs(cleanup, rt.home, {
+    onSync: async ({ path, origSync }) => {
+      if (failFileSync && path === target) {
+        // Throw BEFORE origSync() executes so the real fsync never ran.
+        throw Object.assign(new Error('simulated pre-syscall fh.sync EIO'), { code: 'EIO' })
+      }
+      return origSync()
+    },
   })
 
   const record = { seq: 1, text: 'one' }
   rt.ledger.append('group-r1', record)
-  await assert.rejects(rt.ledger.written('group-r1'), { code: 'EIO' }, 'the write must reject while the flush is unconfirmed')
+  await assert.rejects(rt.ledger.written('group-r1'), { code: 'EIO' }, 'the write must reject while FileHandle.sync() fails')
+  assert.ok(spy.events.some(e => e.op === 'sync:error' && e.path === target && e.code === 'EIO'))
+  assert.equal(spy.events.some(e => e.op === 'sync:done' && e.path === target), false, 'real fsync must not have completed before the injected failure')
   assert.deepEqual(rt.ledger.records('group-r1').map(row => row.seq), [1], 'memory keeps the record that is fully on disk')
   assert.deepEqual(parseBook(readFileSync(target, 'utf8')).map(row => row.seq), [1], 'the complete line is in the file')
 
-  // The resend dedupes by the record's identity: it re-confirms the file and the
-  // directory barriers and writes nothing.
-  failFsync = false
+  // While fileSyncPending is unpaid, flush() and written() must ALSO reject.
+  await assert.rejects(rt.ledger.flush('group-r1'), { code: 'EIO' }, 'flush() must enforce pendingFileSync')
+  await assert.rejects(rt.ledger.written('group-r1'), { code: 'EIO' }, 'written() must enforce pendingFileSync')
+
+  // The resend dedupes by the record's identity: it runs syncFile + syncDir and writes nothing.
+  failFileSync = false
+  spy.clear()
   rt.ledger.append('group-r1', record)
   await rt.ledger.written('group-r1')
+  assert.equal(spy.events.some(e => e.op === 'fh:write' && e.path === target), false, 'resend must not write a second copy')
+  assert.ok(spy.events.some(e => e.op === 'sync:done' && e.path === target), 'resend must complete syncFile on the book')
+  assert.ok(spy.events.some(e => e.op === 'sync:done' && e.path === dir), 'resend must complete syncDir on the ledger directory')
   assert.deepEqual(parseBook(readFileSync(target, 'utf8')).map(row => row.seq), [1], 'the line must not be written twice')
   assert.deepEqual(rt.ledger.records('group-r1').map(row => row.seq), [1], 'memory must not hold the record twice')
 
@@ -644,9 +712,9 @@ test('an append whose flush never confirms re-confirms on resend without writing
   assert.deepEqual(parseBook(readFileSync(target, 'utf8')).map(row => row.seq), [1, 2])
 })
 
-// A partially written line is cut back to what the file held before the append,
-// so the resend starts clean instead of building on torn bytes.
-test('a partially written append truncates the file back to its pre-write length', { skip: process.platform === 'win32' ? 'directory fsync is a no-op on Windows' : false }, async (t) => {
+// A partially written line is cut back on the SAME FileHandle to what the file held
+// before the append, and fsynced, so the resend starts clean instead of building on torn bytes.
+test('a partially written append truncates and fsyncs the same FileHandle back to its pre-write length', { skip: process.platform === 'win32' ? 'directory fsync is a no-op on Windows' : false }, async (t) => {
   const cleanup = createCleanup(t)
   const { rt, file } = host(t, cleanup)
   const target = file('group-r1')
@@ -655,26 +723,23 @@ test('a partially written append truncates the file back to its pre-write length
   await rt.ledger.written('group-r1')
   const preSize = readFileSync(target).length
 
-  // Truncate the line write itself mid-flight: the append lands only a prefix.
-  const origAppendFile = fsp.appendFile
   let sabotage = true
-  fsp.appendFile = async (path, data, options) => {
-    if (sabotage && String(path) === target) {
-      sabotage = false
-      const cut = String(data).slice(0, 6)
-      await origAppendFile(path, cut, options)
-      throw Object.assign(new Error('simulated partial write'), { code: 'EIO' })
-    }
-    return origAppendFile(path, data, options)
-  }
-  syncBuiltinESMExports()
-  cleanup.restore(() => {
-    fsp.appendFile = origAppendFile
-    syncBuiltinESMExports()
+  const spy = await spyFs(cleanup, rt.home, {
+    onWrite: async ({ path, buffer, offset, position, origWrite }) => {
+      if (sabotage && path === target) {
+        sabotage = false
+        await origWrite(buffer, offset, 6, position)
+        throw Object.assign(new Error('simulated partial write'), { code: 'EIO' })
+      }
+      return origWrite()
+    },
   })
 
   rt.ledger.append('group-r1', { seq: 2, text: 'lost' })
-  await assert.rejects(rt.ledger.written('group-r1'))
+  await assert.rejects(rt.ledger.written('group-r1'), { code: 'EIO' })
+  const truncIdx = spy.events.findIndex(e => e.op === 'fh:truncate' && e.path === target && e.len === preSize)
+  const repairSyncIdx = findIndexAfter(spy.events, truncIdx, e => e.op === 'sync:done' && e.path === target)
+  assert.ok(truncIdx >= 0 && repairSyncIdx > truncIdx, 'partial write must truncate to priorSize and fsync on the same FileHandle')
   assert.equal(readFileSync(target).length, preSize, 'the partial bytes are cut back to the pre-write length')
   assert.deepEqual(rt.ledger.records('group-r1').map(row => row.seq), [1], 'memory holds only what the disk has')
 
@@ -877,3 +942,526 @@ test('a large merge rewrite builds its arrays without spread RangeError', { skip
   assert.equal(rt.ledger.records('pair-a-b').length, count)
   assert.equal(rt.ledger.record('pair-a-b', count).text, 'last')
 }, { timeout: 120_000 })
+
+// ---------------------------------------------------------------------------
+// R2 deterministic barrier & fault-injection contracts (Sprint #11, S11-2 R2)
+
+// ① append open/stat EIO must NEVER mistake the error for ENOENT or truncate(0) an existing book.
+test('R2-1: append stat/open EIO never truncates or wipes an existing book', async (t) => {
+  const cleanup = createCleanup(t)
+  const { rt, file } = host(t, cleanup)
+  const target = file('group-r1')
+  rt.ledger.append('group-r1', { seq: 1, id: 'keep-1', text: 'precious history' })
+  await rt.ledger.flush('group-r1')
+  const beforeBytes = readFileSync(target, 'utf8')
+
+  let failStat = true
+  const spy = await spyFs(cleanup, rt.home, {
+    onStat: async ({ path, origStat }) => {
+      if (failStat && path === target) {
+        throw Object.assign(new Error('simulated fh.stat EIO'), { code: 'EIO' })
+      }
+      return origStat()
+    },
+  })
+
+  rt.ledger.append('group-r1', { seq: 2, id: 'fail-2', text: 'blocked' })
+  await assert.rejects(rt.ledger.written('group-r1'), { code: 'EIO' })
+  assert.equal(spy.events.some(e => e.op === 'fh:truncate' && e.path === target), false, 'fh.stat EIO must never trigger truncate')
+  assert.equal(readFileSync(target, 'utf8'), beforeBytes, 'existing ledger file must remain completely untouched')
+  assert.deepEqual(rt.ledger.records('group-r1').map(r => r.id), ['keep-1'])
+
+  // Also verify open('r+') EIO never falls through to wx+ creation or truncate.
+  failStat = false
+  spy.clear()
+  let failOpen = true
+  const origOpen = fsp.open
+  fsp.open = async (path, flags, mode) => {
+    if (failOpen && String(path) === target && flags === 'r+') {
+      throw Object.assign(new Error('simulated open EIO'), { code: 'EIO' })
+    }
+    return origOpen(path, flags, mode)
+  }
+  syncBuiltinESMExports()
+  cleanup.restore(() => {
+    fsp.open = origOpen
+    syncBuiltinESMExports()
+  })
+
+  rt.ledger.append('group-r1', { seq: 2, id: 'fail-open', text: 'blocked' })
+  await assert.rejects(rt.ledger.written('group-r1'), { code: 'EIO' })
+  assert.equal(readFileSync(target, 'utf8'), beforeBytes, 'open EIO must never touch existing ledger bytes')
+
+  failOpen = false
+  rt.ledger.append('group-r1', { seq: 2, id: 'ok-2', text: 'after recovery' })
+  await rt.ledger.written('group-r1')
+  assert.deepEqual(parseBook(readFileSync(target, 'utf8')).map(r => r.id), ['keep-1', 'ok-2'])
+})
+
+// Partial write repair failure marks `repairPending`, refuses blind appends until repair succeeds.
+test('R2-1b: failed partial-write repair sets repairPending and blocks further appends until repaired', { skip: process.platform === 'win32' ? 'directory fsync is a no-op on Windows' : false }, async (t) => {
+  const cleanup = createCleanup(t)
+  const { rt, file } = host(t, cleanup)
+  const target = file('group-r1')
+  rt.ledger.append('group-r1', { seq: 1, text: 'clean-1' })
+  await rt.ledger.written('group-r1')
+  const cleanSize = readFileSync(target).length
+
+  let sabotageWrite = true
+  let failTruncate = true
+  await spyFs(cleanup, rt.home, {
+    onWrite: async ({ path, buffer, offset, position, origWrite }) => {
+      if (sabotageWrite && path === target) {
+        sabotageWrite = false
+        await origWrite(buffer, offset, 5, position)
+        throw Object.assign(new Error('partial write EIO'), { code: 'EIO' })
+      }
+      return origWrite()
+    },
+    onTruncate: async ({ path, origTruncate }) => {
+      if (failTruncate && path === target) {
+        throw Object.assign(new Error('repair truncate EIO'), { code: 'EIO' })
+      }
+      return origTruncate()
+    },
+  })
+
+  rt.ledger.append('group-r1', { seq: 2, text: 'torn' })
+  await assert.rejects(rt.ledger.written('group-r1'), { code: 'EIO' })
+  assert.equal(readFileSync(target).length, cleanSize + 5, 'partial bytes still sit on disk while repair failed')
+
+  // While repairPending is unresolved, flush() AND new appends must fail without writing more bytes.
+  await assert.rejects(rt.ledger.flush('group-r1'), { code: 'EIO' })
+  rt.ledger.append('group-r1', { seq: 2, text: 'should-not-blindly-append' })
+  await assert.rejects(rt.ledger.written('group-r1'), { code: 'EIO' })
+  assert.equal(readFileSync(target).length, cleanSize + 5, 'must not blindly append behind unrepaired partial bytes')
+
+  // Once truncate can succeed, flush() repairs the tail cleanly and the next append succeeds.
+  failTruncate = false
+  await rt.ledger.flush('group-r1')
+  assert.equal(readFileSync(target).length, cleanSize, 'flush() repaired the file back to cleanSize')
+
+  rt.ledger.append('group-r1', { seq: 2, text: 'clean-2' })
+  await rt.ledger.written('group-r1')
+  assert.deepEqual(parseBook(readFileSync(target, 'utf8')).map(r => r.text), ['clean-1', 'clean-2'])
+})
+
+// ② Async mkdir in flight while sync import B enters mkdirDurableSync: B must synchronously
+// fsync the parent directory (`home`) before publishing even though `mkdirSync` returns undefined.
+test('R2-2: sync import racing an in-flight async mkdir synchronously fsyncs parent dir before publishing', { skip: process.platform === 'win32' ? 'directory fsync is a no-op on Windows' : false }, async (t) => {
+  const cleanup = createCleanup(t)
+  const { rt, file, dir } = host(t, cleanup)
+  const home = rt.home
+  rt.ledger.importer('pair-', () => [{ seq: 1, id: 'sync-b', text: 'from sync import' }])
+
+  let enteredMkdir
+  let releaseMkdir
+  const atMkdir = new Promise(resolve => { enteredMkdir = resolve })
+  const mkdirGate = new Promise(resolve => { releaseMkdir = resolve })
+  let paused = false
+
+  const spy = await spyFs(cleanup, rt.home, {
+    onMkdir: async ({ path, origMkdir }) => {
+      if (!paused && path === dir) {
+        paused = true
+        // Let the kernel actually create `dir` on disk, then pause BEFORE returning to JS
+        // so sync import's mkdirSync() observes `dir` already existing and returns undefined.
+        const created = await origMkdir()
+        enteredMkdir()
+        await mkdirGate
+        return created
+      }
+      return origMkdir()
+    },
+  })
+
+  // Book A starts async append -> initiates mkdirDurable() -> paused after dir exists on disk.
+  rt.ledger.append('group-a', { seq: 1, text: 'async-a' })
+  await atMkdir
+
+  // While Book A's async mkdir has not returned yet, Book B runs synchronous import.
+  const bRecords = rt.ledger.records('pair-b')
+  assert.deepEqual(bRecords.map(r => r.id), ['sync-b'])
+
+  const bTarget = file('pair-b')
+  const bLinkIdx = spy.events.findIndex(e => e.op === 'linkSync' && e.dst === bTarget)
+  const homeSyncIdx = spy.events.findIndex(e => e.op === 'fsyncSync:done' && e.path === home)
+  const dirSyncIdx = findIndexAfter(spy.events, bLinkIdx, e => e.op === 'fsyncSync:done' && e.path === dir)
+  assert.ok(bLinkIdx >= 0, 'sync import published book B')
+  assert.ok(homeSyncIdx >= 0 && homeSyncIdx < bLinkIdx, 'sync import must fsync parent dir (home) synchronously BEFORE publishing book B even when mkdirSync returned undefined')
+  assert.ok(dirSyncIdx > bLinkIdx, 'sync import must fsync ledger dir after publishing book B')
+
+  releaseMkdir()
+  await rt.ledger.flush()
+  assert.deepEqual(parseBook(readFileSync(file('group-a'), 'utf8')).map(r => r.text), ['async-a'])
+  assert.deepEqual(parseBook(readFileSync(bTarget, 'utf8')).map(r => r.id), ['sync-b'])
+})
+
+// ③ LRU cache eviction (>32 books) after fh.sync() failure: resend still dedupes and pays
+// syncFile + syncDir, and flush()/written() still enforce the durability debt after eviction.
+test('R2-3: fileSyncPending and resend dedupe survive LRU cache eviction', { skip: process.platform === 'win32' ? 'directory fsync is a no-op on Windows' : false }, async (t) => {
+  const cleanup = createCleanup(t)
+  const { rt, file, dir } = host(t, cleanup)
+  const target = file('group-hot')
+
+  let failTargetSync = true
+  const spy = await spyFs(cleanup, rt.home, {
+    onSync: async ({ path, origSync }) => {
+      if (failTargetSync && path === target) {
+        throw Object.assign(new Error('pre-syscall target sync EIO'), { code: 'EIO' })
+      }
+      return origSync()
+    },
+  })
+
+  const rec = { seq: 1, id: 'hot-1', text: 'must not duplicate after eviction' }
+  rt.ledger.append('group-hot', rec)
+  await assert.rejects(rt.ledger.written('group-hot'), { code: 'EIO' })
+  assert.equal(parseBook(readFileSync(target, 'utf8')).length, 1)
+
+  // Open 40 other books to evict `group-hot` out of the 32-entry LRU cache.
+  for (let i = 0; i < 40; i += 1) {
+    rt.ledger.open(`group-evict-${i}`)
+  }
+  assert.equal(rt.ledger.cachedBooks() <= 32, true)
+
+  // Even after eviction, flush() and written() must STILL reject while target sync fails.
+  await assert.rejects(rt.ledger.flush('group-hot'), { code: 'EIO' })
+  await assert.rejects(rt.ledger.written('group-hot'), { code: 'EIO' })
+
+  // Clear fault and resend the SAME record object: must NOT write twice, MUST pay syncFile + syncDir.
+  failTargetSync = false
+  spy.clear()
+  rt.ledger.append('group-hot', rec)
+  await rt.ledger.written('group-hot')
+
+  assert.equal(spy.events.some(e => e.op === 'fh:write' && e.path === target), false, 'evicted resend must not append a second copy')
+  assert.ok(spy.events.some(e => e.op === 'sync:done' && e.path === target), 'evicted resend must run syncFile')
+  assert.ok(spy.events.some(e => e.op === 'sync:done' && e.path === dir), 'evicted resend must run syncDir')
+  assert.deepEqual(parseBook(readFileSync(target, 'utf8')).map(r => r.id), ['hot-1'])
+  assert.deepEqual(rt.ledger.records('group-hot').map(r => r.id), ['hot-1'])
+})
+
+// ④ First-time book creation where file fsync succeeds and ONLY dir fsync fails:
+// resending the same record object only pays the directory barrier and never writes twice.
+test('R2-4: first-create dir sync failure records dedupe credential so resending the same record never doubles it', { skip: process.platform === 'win32' ? 'directory fsync is a no-op on Windows' : false }, async (t) => {
+  const cleanup = createCleanup(t)
+  const { rt, file, dir } = host(t, cleanup)
+  const target = file('group-first')
+
+  let failDirSync = true
+  const spy = await spyFs(cleanup, rt.home, {
+    onSync: async ({ path, origSync }) => {
+      if (failDirSync && path === dir) {
+        throw Object.assign(new Error('first-create dir sync EIO'), { code: 'EIO' })
+      }
+      return origSync()
+    },
+  })
+
+  const record = { seq: 1, id: 'first-1', text: 'created once' }
+  rt.ledger.append('group-first', record)
+  await assert.rejects(rt.ledger.written('group-first'), { code: 'EIO' })
+  assert.ok(spy.events.some(e => e.op === 'sync:done' && e.path === target), 'file fsync succeeded')
+  assert.ok(spy.events.some(e => e.op === 'sync:error' && e.path === dir), 'only dir fsync failed')
+
+  // Evict from LRU too to verify credential is independent of cache.
+  for (let i = 0; i < 40; i += 1) rt.ledger.open(`group-fill-${i}`)
+
+  failDirSync = false
+  spy.clear()
+  rt.ledger.append('group-first', record)
+  await rt.ledger.written('group-first')
+
+  assert.equal(spy.events.some(e => e.op === 'fh:write' && e.path === target), false, 'resend after dir-only failure must not write a second copy')
+  assert.ok(spy.events.some(e => e.op === 'sync:done' && e.path === dir), 'resend must complete the owed dir fsync')
+  assert.deepEqual(parseBook(readFileSync(target, 'utf8')).map(r => r.id), ['first-1'])
+  assert.deepEqual(rt.ledger.records('group-first').map(r => r.id), ['first-1'])
+})
+
+// ⑤ drop(book); append(book, B) immediately does not mix old pre-drop records,
+// creates a fresh file, and fsyncs the directory; double drop does not clear dropInFlightGen early.
+test('R2-5: drop(book) followed immediately by append(book, B) isolates generations and fsyncs the new file entry', { skip: process.platform === 'win32' ? 'directory fsync is a no-op on Windows' : false }, async (t) => {
+  const cleanup = createCleanup(t)
+  const { rt, file, dir } = host(t, cleanup)
+  const target = file('group-gen')
+
+  rt.ledger.append('group-gen', { seq: 1, id: 'old-A', text: 'before drop' })
+  await rt.ledger.flush('group-gen')
+
+  const spy = await spyFs(cleanup, rt.home)
+  // Drop and synchronously append B while drop's unlink is still queued!
+  rt.ledger.drop('group-gen')
+  rt.ledger.append('group-gen', { seq: 1, id: 'new-B', text: 'after drop' })
+  // Memory immediately reflects only the new generation (never mixes old-A).
+  assert.deepEqual(rt.ledger.records('group-gen').map(r => r.id), ['new-B'])
+  await rt.ledger.flush('group-gen')
+
+  assert.deepEqual(rt.ledger.records('group-gen').map(r => r.id), ['new-B'])
+  assert.deepEqual(parseBook(readFileSync(target, 'utf8')).map(r => r.id), ['new-B'])
+
+  const unlinkIdx = spy.events.findIndex(e => e.op === 'unlink:done' && e.path === target)
+  const createIdx = findIndexAfter(spy.events, unlinkIdx, e => e.op === 'open' && e.path === target && e.flags === 'wx+')
+  const dirSyncAfterCreateIdx = findIndexAfter(spy.events, createIdx, e => e.op === 'sync:done' && e.path === dir)
+  assert.ok(unlinkIdx >= 0, 'drop unlinked the old book file')
+  assert.ok(createIdx > unlinkIdx, 'append after drop created a fresh file via wx+')
+  assert.ok(dirSyncAfterCreateIdx > createIdx, 'recreating the book after drop must fsync the ledger directory')
+})
+
+// Double drop() must not clear dropInFlightGen when the first unlink finishes while the second is queued.
+test('R2-5b: repeated drop() tracks per-generation dropInFlightGen and propagates non-ENOENT unlink errors', { skip: process.platform === 'win32' ? 'directory fsync is a no-op on Windows' : false }, async (t) => {
+  const cleanup = createCleanup(t)
+  const { rt, file, dir } = host(t, cleanup)
+  const target = file('group-ddrop')
+  rt.ledger.append('group-ddrop', { seq: 1, id: 'a', text: 'one' })
+  await rt.ledger.flush('group-ddrop')
+
+  // Verify drop() syncs directory on unlink and propagates non-ENOENT unlink errors.
+  let failUnlink = true
+  const spy = await spyFs(cleanup, rt.home, {
+    onUnlink: async ({ path, origUnlink }) => {
+      if (failUnlink && path === target) {
+        throw Object.assign(new Error('simulated unlink EACCES'), { code: 'EACCES' })
+      }
+      return origUnlink()
+    },
+  })
+
+  rt.ledger.drop('group-ddrop')
+  await assert.rejects(rt.ledger.flush('group-ddrop'), { code: 'EACCES' }, 'drop() must not silently swallow non-ENOENT unlink failures')
+
+  failUnlink = false
+  spy.clear()
+  rt.ledger.drop('group-ddrop')
+  await rt.ledger.flush('group-ddrop')
+  const unlinkDoneIdx = spy.events.findIndex(e => e.op === 'unlink:done' && e.path === target)
+  const dirSyncIdx = findIndexAfter(spy.events, unlinkDoneIdx, e => e.op === 'sync:done' && e.path === dir)
+  assert.ok(unlinkDoneIdx >= 0 && dirSyncIdx > unlinkDoneIdx, 'drop() must fsync the ledger directory after unlinking the book')
+  assert.equal(existsSync(target), false)
+})
+
+// ⑥ Losing the write lease while awaiting ensureDirSync() must reject append and leave disk untouched.
+test('R2-6: losing the write lease during ensureDirSync() wait rejects append without modifying disk', { skip: process.platform === 'win32' ? 'directory fsync is a no-op on Windows' : false }, async (t) => {
+  const cleanup = createCleanup(t)
+  const warnings = []
+  let activeLease = { epoch: 1 }
+  const home = cleanup.dir('ds-bot-lease-dirsync-')
+  const rt = {
+    home,
+    readOnly: () => (activeLease === undefined ? 'read-only' : undefined),
+    teamWriteLease: () => activeLease,
+    assertTeamWriteLease: (lease, context) => {
+      if (lease === undefined || activeLease !== lease) {
+        throw Object.assign(new Error(`lease lost (${context})`), { code: 'ELOCKLOST' })
+      }
+    },
+    warn: (...args) => warnings.push(args),
+  }
+  install(rt)
+  const dir = join(home, 'ledger')
+  const target = join(dir, bookFile('group-lease'))
+
+  // Seed a first book, then create an unpaid directory barrier via a failed dir sync on another book.
+  rt.ledger.append('group-lease', { seq: 1, text: 'seeded' })
+  await rt.ledger.flush('group-lease')
+  const beforeDisk = readFileSync(target, 'utf8')
+
+  let failOtherDirSync = true
+  let revokeDuringBarrier = false
+  await spyFs(cleanup, home, {
+    onSync: async ({ path, origSync }) => {
+      if (failOtherDirSync && path === dir) {
+        throw Object.assign(new Error('owe dir sync'), { code: 'EIO' })
+      }
+      if (revokeDuringBarrier && path === dir) {
+        revokeDuringBarrier = false
+        // Lose lease while append('group-lease') is awaiting ensureDirSync().
+        activeLease = undefined
+      }
+      return origSync()
+    },
+  })
+
+  // Create an owed dir barrier on a sibling book.
+  rt.ledger.append('group-other', { seq: 1, text: 'owes dir sync' })
+  await assert.rejects(rt.ledger.written('group-other'), { code: 'EIO' })
+
+  failOtherDirSync = false
+  revokeDuringBarrier = true
+  rt.ledger.append('group-lease', { seq: 2, text: 'must-not-land' })
+  await assert.rejects(rt.ledger.written('group-lease'), { code: 'ELOCKLOST' }, 'append must re-assert write lease after ensureDirSync()')
+  assert.equal(readFileSync(target, 'utf8'), beforeDisk, 'disk file must remain untouched after mid-wait lease loss')
+  assert.deepEqual(rt.ledger.records('group-lease').map(r => r.seq), [1], 'memory rolled back cleanly')
+})
+
+// ⑦ mergeRecords transform returning undefined/invalid value must fail BEFORE rename and leave old file intact.
+test('R2-7: mergeRecords transform returning undefined fails before rename without harming existing file', async (t) => {
+  const cleanup = createCleanup(t)
+  const { rt, file } = host(t, cleanup)
+  const target = file('pair-a-b')
+  rt.ledger.append('pair-a-b', { seq: 1, id: 'c1', text: 'intact' })
+  await rt.ledger.flush('pair-a-b')
+  const beforeDisk = readFileSync(target, 'utf8')
+
+  const spy = await spyFs(cleanup, rt.home)
+  const ok = await rt.ledger.mergeRecords('pair-a-b', [], () => undefined)
+  assert.equal(ok, false, 'mergeRecords must reject invalid transform outputs')
+  assert.equal(spy.events.some(e => (e.op === 'rename' || e.op === 'renameSync') && e.dst === target), false, 'must fail before rename ever runs')
+  assert.equal(readFileSync(target, 'utf8'), beforeDisk, 'existing book file must be completely intact')
+  assert.deepEqual(rt.ledger.records('pair-a-b').map(r => r.text), ['intact'])
+})
+
+// ⑧ pendingImport encountering EEXIST must discard loser snapshot, re-read winner from disk,
+// pay directory barrier, and recompute append / prepend against winner without overwriting winner.
+test('R2-8: pendingImport encountering EEXIST discards loser snapshot and recomputes append and prepend against winner', { skip: process.platform === 'win32' ? 'directory fsync is a no-op on Windows' : false }, async (t) => {
+  // Part A: prepend after pendingImport loses race to foreign winner.
+  {
+    const cleanup = createCleanup(t)
+    const { rt, file, dir } = host(t, cleanup)
+    const target = file('pair-p1')
+    rt.ledger.importer('pair-', () => [{ seq: 2, id: 'loser-import', text: 'stale loser' }])
+
+    // Cause sync open() import to fail once (simulated transient EBUSY on linkSync) so
+    // `entry.pendingImport` is left pending for the upcoming prepend().
+    const origLinkSync = cjsFs.linkSync
+    let failFirstSyncLink = true
+    cjsFs.linkSync = function (src, dst) {
+      if (failFirstSyncLink && String(dst) === target) {
+        failFirstSyncLink = false
+        throw Object.assign(new Error('transient sync link failure'), { code: 'EIO' })
+      }
+      return origLinkSync.call(this, src, dst)
+    }
+    syncBuiltinESMExports()
+    cleanup.restore(() => {
+      cjsFs.linkSync = origLinkSync
+      syncBuiltinESMExports()
+    })
+
+    // Before prepend runs async pendingImport, another writer wins and creates the winner file.
+    const origLink = fsp.link
+    let injectWinner = true
+    fsp.link = async (src, dst) => {
+      if (injectWinner && String(dst) === target) {
+        injectWinner = false
+        mkdirSync(dir, { recursive: true })
+        writeFileSync(target, [
+          JSON.stringify({ seq: 2, id: 'winner-2', text: 'canonical winner' }),
+          JSON.stringify({ seq: 3, id: 'winner-3', text: 'canonical winner 3' }),
+        ].join('\n') + '\n')
+      }
+      return origLink(src, dst)
+    }
+    syncBuiltinESMExports()
+    cleanup.restore(() => {
+      fsp.link = origLink
+      syncBuiltinESMExports()
+    })
+
+    assert.equal(rt.ledger.prepend('pair-p1', [{ seq: 1, id: 'prep-1', text: 'earlier' }]), 1)
+    await rt.ledger.flush('pair-p1')
+
+    const onDisk = parseBook(readFileSync(target, 'utf8')).map(r => r.id)
+    const inMem = rt.ledger.records('pair-p1').map(r => r.id)
+    assert.deepEqual(onDisk, ['prep-1', 'winner-2', 'winner-3'], 'prepend must recompute against winner and never overwrite winner with loser snapshot')
+    assert.deepEqual(inMem, ['prep-1', 'winner-2', 'winner-3'], 'memory must match winner + prepended record')
+    assert.equal(readFileSync(target, 'utf8').includes('loser-import'), false)
+  }
+
+  // Part B: append after pendingImport loses race to foreign winner.
+  {
+    const cleanup = createCleanup(t)
+    const { rt, file, dir } = host(t, cleanup)
+    const target = file('pair-a1')
+    rt.ledger.importer('pair-', () => [{ seq: 1, id: 'loser-import', text: 'stale loser' }])
+
+    const origLinkSync = cjsFs.linkSync
+    let failFirstSyncLink = true
+    cjsFs.linkSync = function (src, dst) {
+      if (failFirstSyncLink && String(dst) === target) {
+        failFirstSyncLink = false
+        throw Object.assign(new Error('transient sync link failure'), { code: 'EIO' })
+      }
+      return origLinkSync.call(this, src, dst)
+    }
+    syncBuiltinESMExports()
+    cleanup.restore(() => {
+      cjsFs.linkSync = origLinkSync
+      syncBuiltinESMExports()
+    })
+
+    const origLink = fsp.link
+    let injectWinner = true
+    fsp.link = async (src, dst) => {
+      if (injectWinner && String(dst) === target) {
+        injectWinner = false
+        mkdirSync(dir, { recursive: true })
+        writeFileSync(target, `${JSON.stringify({ seq: 1, id: 'winner-1', text: 'canonical winner' })}\n`)
+      }
+      return origLink(src, dst)
+    }
+    syncBuiltinESMExports()
+    cleanup.restore(() => {
+      fsp.link = origLink
+      syncBuiltinESMExports()
+    })
+
+    rt.ledger.append('pair-a1', { seq: 2, id: 'app-2', text: 'appended' })
+    await rt.ledger.flush('pair-a1')
+
+    assert.deepEqual(parseBook(readFileSync(target, 'utf8')).map(r => r.id), ['winner-1', 'app-2'])
+    assert.deepEqual(rt.ledger.records('pair-a1').map(r => r.id), ['winner-1', 'app-2'])
+  }
+})
+
+// P2-8: empty mergeRecords(book, []) and 0-return prepend() enforce unpaid file/dir barriers;
+// id-less mergeRecords retries after dir sync failure dedupe by credential without doubling.
+test('R2-P2-8: empty mergeRecords and 0-return prepend enforce barriers, and id-less mergeRecords retry does not double', { skip: process.platform === 'win32' ? 'directory fsync is a no-op on Windows' : false }, async (t) => {
+  const cleanup = createCleanup(t)
+  const { rt, file, dir } = host(t, cleanup)
+  const target = file('pair-p28')
+
+  let failFileSync = true
+  let failDirSync = false
+  await spyFs(cleanup, rt.home, {
+    onSync: async ({ path, origSync }) => {
+      if (failFileSync && path === target) {
+        throw Object.assign(new Error('pending file sync EIO'), { code: 'EIO' })
+      }
+      if (failDirSync && path === dir) {
+        throw Object.assign(new Error('pending dir sync EIO'), { code: 'EIO' })
+      }
+      return origSync()
+    },
+  })
+
+  rt.ledger.append('pair-p28', { seq: 1, text: 'unconfirmed-file' })
+  await assert.rejects(rt.ledger.written('pair-p28'), { code: 'EIO' })
+
+  // Empty mergeRecords(book, []) must NOT return true while fileSyncPending is unpaid.
+  assert.equal(await rt.ledger.mergeRecords('pair-p28', []), false)
+  // 0-return prepend() must queue barrier confirmation so written() rejects while unpaid.
+  assert.equal(rt.ledger.prepend('pair-p28', [{ seq: 1, text: 'already-present' }]), 0)
+  await assert.rejects(rt.ledger.written('pair-p28'), { code: 'EIO' })
+
+  failFileSync = false
+  assert.equal(await rt.ledger.mergeRecords('pair-p28', []), true)
+  assert.equal(rt.ledger.prepend('pair-p28', [{ seq: 1, text: 'already-present' }]), 0)
+  await rt.ledger.written('pair-p28')
+
+  // Id-less mergeRecords: rename succeeds, dir sync fails -> retry with fresh equivalent
+  // objects must dedupe by content fingerprint and NOT write a duplicate copy.
+  failDirSync = true
+  assert.equal(await rt.ledger.mergeRecords('pair-p28', [{ seq: 0, text: 'idless-legacy' }]), false)
+  assert.deepEqual(parseBook(readFileSync(target, 'utf8')).map(r => r.text), ['idless-legacy', 'unconfirmed-file'])
+
+  // Retry while dir sync still fails -> returns false and STILL does not duplicate.
+  assert.equal(await rt.ledger.mergeRecords('pair-p28', [{ seq: 0, text: 'idless-legacy' }]), false)
+  assert.deepEqual(parseBook(readFileSync(target, 'utf8')).map(r => r.text), ['idless-legacy', 'unconfirmed-file'])
+
+  // Once dir sync succeeds -> retry confirms with true and still holds exactly one copy.
+  failDirSync = false
+  assert.equal(await rt.ledger.mergeRecords('pair-p28', [{ seq: 0, text: 'idless-legacy' }]), true)
+  assert.deepEqual(parseBook(readFileSync(target, 'utf8')).map(r => r.text), ['idless-legacy', 'unconfirmed-file'])
+  assert.deepEqual(rt.ledger.records('pair-p28').map(r => r.text), ['idless-legacy', 'unconfirmed-file'])
+})

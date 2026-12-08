@@ -158,28 +158,46 @@ const SYNC_WAIT = new Int32Array(new SharedArrayBuffer(4))
 
 /**
  * Moves `temp` over `path`, trying again for a moment while Windows reports `path` busy.
- * `check` runs before each new try and throws to stop, as when the lock that allows the
- * write was lost in the meantime. When `sync: true`, `check()`, `renameSync()`, and
- * `onReplaced()` run back-to-back on the JS thread with zero microtask or libuv threadpool
- * yield between them so no same-process lock loss/reclaim or state mutation can interleave
- * before rename(2) or between rename(2) and the in-memory commit.
+ * `check` runs before every attempt (including the first) and throws to stop, as when the
+ * lock that allows the write was lost in the meantime. `onReplaced` runs immediately
+ * after rename succeeds and is never retried as Windows contention.
+ *
+ * When `sync: true`, `check()`, `renameSync()`, and `onReplaced()` run back-to-back on
+ * the JS thread with zero microtask or libuv threadpool yield between them so no
+ * same-process lock loss/reclaim or state mutation can interleave before rename(2) or
+ * between rename(2) and the in-memory commit. On filesystems that support neither
+ * hardlinks nor `RENAME_NOREPLACE`, callers relying on this fallback for exclusive
+ * creation pair a single-host write lease + `.import.lock` with a zero-yield `check()`
+ * that re-validates both the lease and strict target absence (`ENOENT`) immediately
+ * before `renameSync()`.
  */
 export async function replaceFile(temp, path, check = () => {}, { sync = false, onReplaced } = {}) {
   for (let attempt = 1; ; attempt += 1) {
-    try {
-      if (sync) {
-        check()
-        const result = renameSync(temp, path)
-        onReplaced?.()
-        return result
+    check()
+    if (sync) {
+      let result
+      try {
+        result = renameSync(temp, path)
+      } catch (error) {
+        if (process.platform !== 'win32' || attempt >= TRIES || !BUSY.has(error?.code)) throw error
+        // Real filesystem contention must clear even while tests freeze application timers.
+        await delay(WAIT_MS * attempt)
+        continue
       }
-      return await rename(temp, path)
+      onReplaced?.()
+      return result
+    }
+    let result
+    try {
+      result = await rename(temp, path)
     } catch (error) {
       if (process.platform !== 'win32' || attempt >= TRIES || !BUSY.has(error?.code)) throw error
       // Real filesystem contention must clear even while tests freeze application timers.
       await delay(WAIT_MS * attempt)
-      check()
+      continue
     }
+    onReplaced?.()
+    return result
   }
 }
 

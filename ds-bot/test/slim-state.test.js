@@ -1040,13 +1040,13 @@ test('ledger.mergeRecords prevents duplicate disk writes, duplicate delivered ev
     const atAppend = new Promise(resolve => { entered = resolve })
     const gate = new Promise(resolve => { unblock = resolve })
     let paused = false
-    const restore = patchFsp('appendFile', original => async (path, ...args) => {
-      if (path === file('pair-a-b') && !paused) {
+    const restore = patchFsp('open', original => async (path, flags, ...args) => {
+      if (path === file('pair-a-b') && (flags === 'r+' || flags === 'wx+') && !paused) {
         paused = true
         entered()
         await gate
       }
-      return original(path, ...args)
+      return original(path, flags, ...args)
     })
     try {
       rt.ledger.append('pair-a-b', { id: 'm0', text: 'first' })
