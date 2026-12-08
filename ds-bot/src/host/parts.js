@@ -4745,6 +4745,7 @@ export function install(rt) {
             room.cleanFloor[bot.id] = Math.max(room.cleanFloor[bot.id] ?? 0, anchorSeq)
           }
         }
+        if (bot.blocked?.roomId === room.id && bot.blocked.sessionId === agent.id) delete bot.blocked
       } else if (!foregroundRecovery) {
         pushThreadPart(bot, agent.id, freshId, segment)
         // Read the thread again: a part the user opened meanwhile turned this one into a
@@ -4803,6 +4804,7 @@ export function install(rt) {
             snap(room, 'cleanFloor')
           }
         }
+        if (bot.blocked?.roomId === room.id && bot.blocked.sessionId === agent.id) snap(bot, 'blocked')
       } else if (!foregroundRecovery) {
         // Re-resolve live thread here: an earlier await may have moved foreground
         // to a background task or shifted task indexes since `moveOn` started.
@@ -6001,6 +6003,7 @@ export function install(rt) {
     // non-blocking here as the LOCAL_AGENT_BUSY turnFailure already yields (#2555).
     const failError = end?.data?.reason?.error ?? end?.data?.reason?.failure
     const failCode = failError === undefined || failError === null ? undefined : normalizeFailureCode(failError)
+    if (failCode === 'UNSUPPORTED_REASONING_EFFORT') return
     if ((failCode !== undefined && (BLOCKING_CODES.has(failCode) || PAUSED_CODES.has(failCode) || failCode === 'LOCAL_AGENT_SESSION_LOST' || failCode === OVERFLOW || failCode === REQUEST_TOO_LARGE || failCode === TOOL_HISTORY_INVALID || failCode === INPUT_CONTENT_BLOCKED)) || isOrphanToolUseError(failError)) return
     const id = agent.id
     if (!rt.isBotSession(id) || switches.has(id) || rt.live.get(id)?.lastSwitched || rt.isHandingOff?.(id)) return
@@ -7094,6 +7097,7 @@ export function install(rt) {
   // anchoring `room.seen[botId]` to `room.seq` so rotated or never-spoken members do not
   // re-ingest pre-reset group messages while keeping `room.log`, notice, todos, and memory intact.
   const groupNewPartLocks = new Map()
+  const isGroupNewPartActive = (roomId, botId) => groupNewPartLocks.has(`${roomId}:${botId}`)
   const waitForGroupNewPart = async (roomId, botId) => {
     const lockKey = `${roomId}:${botId}`
     while (groupNewPartLocks.has(lockKey)) {
@@ -7344,6 +7348,8 @@ export function install(rt) {
               const prevFailuresObj = bot.failures
               const hadSidFailure = prevFailuresObj != null && Object.hasOwn(prevFailuresObj, targetSid)
               const prevSidFailure = prevFailuresObj?.[targetSid]
+              const hadBlocked = Object.hasOwn(bot, 'blocked')
+              const prevBlocked = bot.blocked
               const hadSwitching = Object.hasOwn(state.switching, targetSid)
               const prevSwitching = state.switching[targetSid]
               return () => {
@@ -7392,6 +7398,8 @@ export function install(rt) {
                     else delete prevFailuresObj[targetSid]
                   }
                 }
+                if (hadBlocked) bot.blocked = prevBlocked
+                else delete bot.blocked
                 if (hadSwitching) state.switching[targetSid] = prevSwitching
                 else delete state.switching[targetSid]
               }
@@ -7412,6 +7420,9 @@ export function install(rt) {
               if (bot.failures?.[targetSid] !== undefined) {
                 delete bot.failures[targetSid]
                 if (Object.keys(bot.failures).length === 0) delete bot.failures
+              }
+              if (bot.blocked?.roomId === room.id && bot.blocked.sessionId === targetSid) {
+                delete bot.blocked
               }
               state.switching[targetSid] = {
                 botId: bot.id,
@@ -7623,7 +7634,7 @@ export function install(rt) {
     }
   }
 
-  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, hasHeldPartDelivery, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverGroupNewPart, waitForGroupNewPart, recoverMissingSession, redriveInbox, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearToolHistoryRecovery })
+  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, hasHeldPartDelivery, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverGroupNewPart, isGroupNewPartActive, waitForGroupNewPart, recoverMissingSession, restoreStepInput: restore, redriveInbox, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearToolHistoryRecovery })
 }
 
 export function partsRoutes(rt) {

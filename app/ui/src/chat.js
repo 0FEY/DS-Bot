@@ -24,6 +24,7 @@ import { queueRowText } from './queue-dock.js'
 import { createClassicSessionData } from './classic-session-data.js'
 import { ClassicPromptTrace, ClassicSessionBar, ClassicStatsFooter, useClassicTab } from './classic-session-ui.js'
 import { consumeActiveWorkspaceDrag, matchesWorkspaceDragDrop, peekActiveWorkspaceDrag } from './workspace-drag.js'
+import { readContainerSelection } from './text-selection.js'
 
 const EMPTY_OBJ = {}
 const EMPTY_LIST = Object.freeze([])
@@ -85,13 +86,6 @@ function revokeEntryUrls(entry) {
 const SELECTION_SESSION_STATE = Object.freeze({ removed: false, subagent: null })
 const useSelectionSession = selector => selector(SELECTION_SESSION_STATE)
 const selectionHostT = key => (key === 'quote.add' ? t('Quote') : t(key))
-
-function selectionElementOf(node) {
-  if (!node) return null
-  if (node.nodeType === 1) return node
-  if (node.parentElement) return node.parentElement
-  return node.parentNode?.nodeType === 1 ? node.parentNode : null
-}
 
 function isMacPlatform() {
   return typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
@@ -167,36 +161,13 @@ export const TextSelectionOverlay = memo(function TextSelectionOverlay({ session
     dismiss()
   }, [sessionId, dismiss])
 
-  const readContainerSelection = useCallback(() => {
-    const container = containerRef.current
-    const sel = window.getSelection?.()
-    if (!container || !sel || sel.isCollapsed || sel.rangeCount === 0) return null
-    const rawText = sel.toString()
-    const text = rawText.trim()
-    if (text === '') return null
-    const range = sel.getRangeAt(0)
-    const anchorEl = selectionElementOf(range.startContainer)
-    const focusEl = selectionElementOf(range.endContainer)
-    if (!anchorEl || !focusEl || !container.contains(anchorEl) || !container.contains(focusEl)) return null
-    if (anchorEl.closest?.('input, textarea, [contenteditable="true"]') || focusEl.closest?.('input, textarea, [contenteditable="true"]')) return null
-    const rect = range.getBoundingClientRect()
-    if (!rect || (rect.width === 0 && rect.height === 0)) return null
-    const quotable = Boolean(anchorEl.closest?.('[data-text-interaction-source]') && focusEl.closest?.('[data-text-interaction-source]'))
-    return {
-      text,
-      rawText,
-      quotable,
-      rect: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: rect.width, height: rect.height },
-    }
-  }, [containerRef])
-
   useEffect(() => {
     if (typeof document === 'undefined' || typeof window === 'undefined') return undefined
     const isInHost = (node) => Boolean(hostRef.current && node && hostRef.current.contains(node))
     const capture = (event) => {
       if (event?.type === 'mouseup' && (event.button === 2 || (event.button === 0 && event.ctrlKey && isMacPlatform()))) return
       if (isInHost(event?.target) || isInHost(document.activeElement) || interactingRef.current) return
-      const found = readContainerSelection()
+      const found = readContainerSelection(containerRef.current, window.getSelection?.())
       if (!found) {
         dismiss()
         return
@@ -231,7 +202,7 @@ export const TextSelectionOverlay = memo(function TextSelectionOverlay({ session
       document.removeEventListener('keyup', capture)
       document.removeEventListener('contextmenu', onContextMenu)
     }
-  }, [containerRef, dismiss, readContainerSelection])
+  }, [containerRef, dismiss])
 
   useEffect(() => {
     if (!hasSelection || typeof document === 'undefined' || typeof window === 'undefined') {
@@ -704,10 +675,10 @@ export function Chat({ sessionId, team, registry, classic = false, sessionContro
 
   const onContinueFailure = useMemo(() => {
     if (readOnly || isRoom) return null
-    if (botId && typeof actions.resume === 'function') return () => actions.resume(botId)
+    if (botId && typeof actions.resume === 'function') return () => actions.resume(botId, { sessionId: activeSessionId })
     if (isAgent) return () => send(t('Continue'))
     return null
-  }, [readOnly, isRoom, botId, isAgent, actions, send])
+  }, [readOnly, isRoom, botId, isAgent, activeSessionId, actions, send])
 
   const activeChatId = hooks.useRoster(r => chatOfSession(r, composerSessionId)?.id ?? null)
   const activeChatKey = activeChatId ?? composerSessionId

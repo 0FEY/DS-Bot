@@ -463,7 +463,7 @@ export function install(rt) {
   rt.hasRoomActivityJobs = (id, turn) => roomActivityJobIds(id, turn).length > 0
   rt.canStopRoomActivity = (id, turn) => {
     const liveTurn = live.get(id)?.turn
-    return liveTurn === turn || (liveTurn === undefined
+    return liveTurn === turn || rt.canStopEffortReplay?.(id, turn) === true || (liveTurn === undefined
       && (rt.activeRoomSubagentTurn(id, { turn }) === turn || rt.hasRoomActivityJobs(id, turn)))
   }
 
@@ -715,7 +715,8 @@ export function install(rt) {
       ? await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId) : undefined
     verify()
     const parentRunning = live.get(sessionId)?.turn === turn
-    if (parentRunning && !agent?.cancel) return false
+    const stoppedReplay = rt.cancelEffortReplay?.(sessionId, { turn })
+    if (parentRunning && !stoppedReplay && !agent?.cancel) return false
     const children = [...(subagentsByParent.get(sessionId)?.values() ?? [])]
       .filter(child => child.parentTurn === turn)
       .map(child => child.childId)
@@ -725,13 +726,14 @@ export function install(rt) {
     const closedSecrets = roomId && botId
       ? rt.cancelStoppedGroupSecretRequests?.(roomId, botId, { includeDirect: true, sessionId, turn }) === true
       : false
-    if (parentRunning) agent.cancel({ kind: 'user' }, { keepInbox: true })
+    if (parentRunning && !stoppedReplay) agent.cancel({ kind: 'user' }, { keepInbox: true })
     const [stoppedJobs, stoppedChildren] = await Promise.all([
       jobIds.size > 0 && stopSessionJobs(sessionId, 'stopped in group', { jobIds, agent }),
       children.length > 0 && stopSubagents(sessionId, { childIds: children }),
+      stoppedReplay,
     ])
     if (closedSecrets) await rt.save?.()
-    const stopped = Boolean(parentRunning || stoppedJobs || stoppedChildren || cancelledApprovals || closedSecrets)
+    const stopped = Boolean(parentRunning || stoppedReplay || stoppedJobs || stoppedChildren || cancelledApprovals || closedSecrets)
     if (!stopped) throw Object.assign(new Error('This group activity is no longer active'), { code: 'bot/stale' })
     return true
   }
@@ -853,6 +855,11 @@ export function install(rt) {
   // delivery still waiting for the member's Session. An earlier turn there keeps going.
   async function stopRoomTurn(sessionId, exchangeId) {
     rememberStopped(stoppedRoomTurns, exchangeId)
+    const stoppedReplay = exchangeId !== undefined && rt.cancelEffortReplay?.(sessionId, { exchangeId })
+    if (stoppedReplay) {
+      await stoppedReplay
+      return
+    }
     await stopSubagents(sessionId)
     const groupOwner = rt.groupOwners.get(sessionId)
     if (groupOwner !== undefined) {
@@ -938,12 +945,14 @@ export function install(rt) {
     const scope = typeof sessionId === 'string' && sessionId !== ''
       ? (owned.includes(sessionId) ? [sessionId] : [])
       : owned
-    const running = scope.filter(id => live.get(id)?.turn !== undefined)
+    const running = scope.filter(id => live.get(id)?.turn !== undefined && live.get(id).turn !== rt.effortReplayTurn?.(id))
+    const stoppedReplays = scope.map(id => rt.cancelEffortReplay?.(id)).filter(Boolean)
     for (const sid of running) {
       const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sid).catch(() => undefined)
       agent?.cancel?.({ kind: 'user' })
     }
-    return running.length > 0
+    await Promise.all(stoppedReplays)
+    return running.length > 0 || stoppedReplays.length > 0
   }
 
   // The phone's Stop for a Bot's own-chat turn: end the running turn and any subagents.
@@ -951,14 +960,17 @@ export function install(rt) {
     await rt.load()
     const sessionId = rt.chatOf(botId)
     if (sessionId === undefined) return false
-    const turnRunning = live.get(sessionId)?.turn !== undefined
+    const turn = live.get(sessionId)?.turn
+    const turnRunning = turn !== undefined && turn !== rt.effortReplayTurn?.(sessionId)
+    const stoppedReplay = rt.cancelEffortReplay?.(sessionId)
     const subRunning = hasSubagents?.(sessionId) === true
-    if (!turnRunning && !subRunning) return false
+    if (!turnRunning && !subRunning) return (await stoppedReplay) === true
     await stopSubagents(sessionId)
     if (turnRunning) {
       const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
       agent?.cancel?.({ kind: 'user' })
     }
+    await stoppedReplay
     return true
   }
 
@@ -1127,6 +1139,38 @@ export function install(rt) {
   }
 
   const tellSender = (id, source, text, long, options) => answerSender(rt, id, source, text, long, options)
+
+  rt.settleEffortReplay = (id, turn, sources, error) => {
+    const failure = error === undefined ? undefined : turnFailure(error)
+    const settled = new Set()
+    for (const source of sources) {
+      if (source?.kind !== SOURCE_KIND) continue
+      const key = source.coordWorkId ?? source.exchangeId
+      if (key === undefined || settled.has(key)) continue
+      settled.add(key)
+      if (source.role === 'room') {
+        const waiter = roomWaiters.get(source.exchangeId)
+        if (waiter?.sessionId === id) {
+          roomWaiters.delete(source.exchangeId)
+          if (failure === undefined) waiter.resolve(null)
+          else waiter.fail(failure)
+          continue
+        }
+        if (waiter === undefined) {
+          rt.finishLateRoomExchange?.(source.exchangeId)
+          if (rt.settleUnadmittedRoomCall?.(id, source, failure)) continue
+        }
+      }
+      if (source.coordWorkId !== undefined) {
+        rt.settleUnadmittedDelivery?.(id, turn, source, failure)
+      } else if (expectsReply(source) && !answersUser(source) && rt.closedWorkOf?.(source.exchangeId) === undefined) {
+        rt.forgetDelivery?.(source.exchangeId)
+        const name = rt.botOf(rt.selfOf(id))?.name ?? 'The other Bot'
+        if (failure === undefined) tellSender(id, source, `${name} was stopped before it could answer your message.`, undefined, { aborted: true })
+        else tellSender(id, source, `${name} could not answer your message: its model call failed (${failureLine(failure)}).`, undefined, { failure })
+      }
+    }
+  }
 
   // Runs before a deleted Bot leaves the team: stops its sessions/subagents, settles
   // open works owned by this Bot in SQLite + legacy maps, and aborts outgoing works.
@@ -1402,20 +1446,27 @@ export function install(rt) {
   const blockBot = (id, session, failure) => {
     const bot = rt.botOf(rt.selfOf(id))
     if (bot === undefined || !BLOCKING_CODES.has(failure.code)) return false
+    const roomId = (rt.groupOwners.get(id) ?? rt.pastOwners?.get(id))?.roomId
+    if (roomId !== undefined) {
+      const room = rt.roomOf(roomId)
+      if (room?.sessions?.[bot.id] !== id || !room.members.includes(bot.id) || rt.deletingRooms?.has(roomId)) return false
+    }
     const provider = session?.requestHeader?.()?.config?.provider ?? splitRef(bot.appliedModel)?.provider
     bot.blocked = {
       code: failure.code,
       ...(failure.status === undefined ? {} : { status: failure.status }),
       ...(failure.requestId === undefined ? {} : { requestId: failure.requestId }),
       ...(provider ? { provider } : {}),
+      sessionId: id,
+      ...(roomId === undefined ? {} : { roomId }),
       at: Date.now(),
     }
     void rt.save().catch(() => {})
     return true
   }
-  const unblockBot = (botId) => {
-    const bot = rt.botOf(botId)
-    if (bot?.blocked === undefined) return
+  const unblockBot = (bot, sessionId, roomId) => {
+    const blocked = bot?.blocked
+    if (blocked == null || blocked.roomId !== roomId || (roomId !== undefined && blocked.sessionId !== sessionId)) return
     delete bot.blocked
     void rt.save().catch(() => {})
   }
@@ -1679,8 +1730,23 @@ export function install(rt) {
   // The repair card's Retry. A greeting that failed goes out again; otherwise the Bot
   // answers the user's last message, which is not sent again. A greeting on its way, or
   // a turn under way in the Bot's chat, answers already: a turn on top answers twice.
-  async function resumeBot(bot) {
+  async function resumeBot(bot, { sessionId, roomId } = {}) {
     const currentId = rt.chatOf(bot.id)
+    const blocked = bot.blocked
+    const targetId = sessionId ?? (roomId === undefined || roomId === blocked?.roomId ? blocked?.sessionId : undefined)
+    const targetRoom = roomId ?? rt.groupOwners.get(targetId)?.roomId
+      ?? (sessionId === undefined ? blocked?.roomId : undefined)
+    if (targetRoom !== undefined) {
+      const room = rt.roomOf(targetRoom)
+      const memberSession = targetId ?? room?.sessions?.[bot.id]
+      if (room?.sessions?.[bot.id] !== memberSession || memberSession === undefined || !room.members.includes(bot.id)) {
+        if (targetId === undefined || blocked?.sessionId === targetId) unblockBot(bot, blocked?.sessionId, targetRoom)
+        return
+      }
+      await rt.retryRoomMember(room, bot, memberSession)
+      return
+    }
+    if (sessionId !== undefined && sessionId !== currentId) return
     // A runaway pause keeps a compact note of what kept failing: the Continue below must
     // carry it to the model or it repeats the same calls and pauses again in a ping-pong
     // (#3003). Read it before the guard clears, then reset the counters for the retry.
@@ -1690,7 +1756,7 @@ export function install(rt) {
     rt.clearToolHistoryRecovery?.(currentId)
     if (await rt.releaseKickoff(bot)) return
     if (rt.greetingOut?.(bot.id) || live.get(currentId)?.turn !== undefined) return
-    const code = bot.blocked?.code ?? bot.failures?.[currentId]?.code
+    const code = (blocked?.roomId === undefined ? blocked?.code : undefined) ?? bot.failures?.[currentId]?.code
     const text = PAUSED_CODES.has(code)
       ? (pauseNote === undefined || code !== 'TURN_PAUSED_LOOP'
           ? 'Your last turn was automatically paused to prevent a runaway loop, and the user clicked Continue. Re-evaluate your approach before repeating the same tool calls, then carry on.'
@@ -2495,7 +2561,7 @@ export function install(rt) {
           rt.clearAutoSwitchChain?.(id)
           rt.clearToolHistoryRecovery?.(id, { turn, respectHandoffTurn: true })
           forgetFailure(id)
-          unblockBot(rt.selfOf(id))
+          unblockBot(rt.botOf(rt.selfOf(id)), id, (groupOwner ?? rt.pastOwners?.get(id))?.roomId)
           // Reasoning markup a gateway inlined comes off before the pass test:
           // `<think>…</think>[PASS]` is still a pass, never an unblock signal.
           const rawReply = stripReasoning(texts.join('\n\n').trim())
