@@ -658,13 +658,14 @@ export function install(rt) {
     }
   }
 
-  const payPendingRepair = async (book) => {
+  const payPendingRepair = async (book, lease) => {
     const pending = pendingRepair.get(book)
     if (pending === undefined) return
     if ((dropGen.get(book) ?? 0) !== pending.gen) {
       pendingRepair.delete(book)
       return
     }
+    assertWriteLease(lease, `ledger:${book}`)
     let fh
     try {
       fh = await openFile(pathOf(book), 'r+')
@@ -678,6 +679,7 @@ export function install(rt) {
     try {
       const st = await fh.stat()
       if (st.size > pending.targetSize) {
+        assertWriteLease(lease, `ledger:${book}`)
         await fh.truncate(pending.targetSize)
       }
       await fh.sync()
@@ -715,14 +717,14 @@ export function install(rt) {
     if (pendingFileSync.get(book) === pending) pendingFileSync.delete(book)
   }
 
-  const confirmBookDurability = async (book) => {
+  const confirmBookDurability = async (book, lease) => {
     const gen = dropGen.get(book) ?? 0
     const dropFail = pendingDropFailure.get(book)
     if (dropFail !== undefined) {
       if (dropFail.gen !== gen) pendingDropFailure.delete(book)
       else throw dropFail.error
     }
-    await payPendingRepair(book)
+    await payPendingRepair(book, lease)
     await payPendingFileSync(book)
     if (mkdirDebt.size > 0 || dirSyncOwed()) await ensureDirSync()
     const dirPending = pendingDirSync.get(book)
@@ -731,28 +733,32 @@ export function install(rt) {
     }
   }
 
-  const confirmAllDurability = async () => {
-    for (const [book, dropFail] of pendingDropFailure.entries()) {
-      if (dropFail.gen !== (dropGen.get(book) ?? 0)) {
-        pendingDropFailure.delete(book)
-        continue
+  // Serializes durability confirmation (especially disk-mutating `payPendingRepair`
+  // truncation) onto the per-book write queue so `flush()`, `written()`, and empty
+  // `mergeRecords()` can never race `fh.truncate()` against a concurrent write.
+  // Does not overwrite `lastWrite` so `written()` keeps observing the real last write.
+  const enqueueBookDurability = (book, explicitLease, check) => {
+    const prev = writing.get(book)
+    if (prev === undefined && !hasBookDurabilityDebt(book)) return Promise.resolve()
+    const lease = explicitLease !== undefined ? explicitLease : (leaseAware() ? rt.teamWriteLease() : undefined)
+    const barrierRun = (prev ?? Promise.resolve()).then(async () => {
+      if (check !== undefined && !check()) return
+      await confirmBookDurability(book, lease)
+    })
+    const barrierCurrent = barrierRun.catch(() => {}).finally(() => {
+      if (writing.get(book) === barrierCurrent) {
+        writing.delete(book)
+        evict()
       }
-      throw dropFail.error
-    }
-    for (const book of Array.from(pendingRepair.keys())) await payPendingRepair(book)
-    for (const book of Array.from(pendingFileSync.keys())) await payPendingFileSync(book)
-    if (mkdirDebt.size > 0 || dirSyncOwed()) await ensureDirSync()
-    for (const [book, dirPending] of pendingDirSync.entries()) {
-      if (dirPending.gen !== (dropGen.get(book) ?? 0) || dirSyncedGen >= dirPending.publishGen) {
-        pendingDirSync.delete(book)
-      }
-    }
+    })
+    writing.set(book, barrierCurrent)
+    return barrierRun
   }
 
   const queueConfirmBarrier = (book, lease) => {
     const confirmRun = (writing.get(book) ?? Promise.resolve()).then(async () => {
       assertWriteLease(lease, `ledger:${book}`)
-      await confirmBookDurability(book)
+      await confirmBookDurability(book, lease)
     })
     const confirmCurrent = confirmRun.catch((error) => {
       rt.warn('ds-bot: durability barrier for %s was not confirmed: %s', book, error?.message ?? error)
@@ -1408,6 +1414,9 @@ export function install(rt) {
   }
 
   // Appends a record: in memory at once, on disk in order.
+  // Retry contract: if an append rejects after its bytes were written (e.g. fsync or
+  // dir-sync failed), pass the exact same `record` object reference to retry without
+  // duplicating the line (`pendingRecords` deduplicates by object identity).
   function append(book, record) {
     const entry = open(book)
     const canWrite = writes()
@@ -1435,7 +1444,7 @@ export function install(rt) {
         assertWriteLease(lease, `ledger:${book}`)
         await mkdirDurable()
         assertWriteLease(lease, `ledger:${book}`)
-        await confirmBookDurability(book)
+        await confirmBookDurability(book, lease)
         clearPendingRecord(book, gen, record)
       })
       const confirmCurrent = confirmRun.catch((error) => {
@@ -1516,7 +1525,7 @@ export function install(rt) {
       assertWriteLease(lease, `ledger:${book}`)
       // Pay any outstanding repair, file fsync, or directory barrier before opening
       // the book for a new append, then re-verify the write lease before mutating disk.
-      await confirmBookDurability(book)
+      await confirmBookDurability(book, lease)
       assertWriteLease(lease, `ledger:${book}`)
       if ((dropGen.get(book) ?? 0) !== gen) return
 
@@ -1694,15 +1703,22 @@ export function install(rt) {
   }
 
   // Everything appended so far is on disk — and crash-durable: before flush confirms
-  // anything, every owed repair, file fsync, drop error, and directory barrier is paid.
+  // anything, every owed repair, file fsync, drop error, and directory barrier is paid
+  // in sequence on the book's write queue so repair truncation never races new writes.
   const flush = async (book) => {
     if (book !== undefined) {
-      await writing.get(book)
-      await confirmBookDurability(book)
+      await enqueueBookDurability(book)
       return
     }
-    await Promise.all(writing.values())
-    await confirmAllDurability()
+    const tracked = new Set([
+      ...writing.keys(),
+      ...pendingRepair.keys(),
+      ...pendingFileSync.keys(),
+      ...pendingDirSync.keys(),
+      ...pendingDropFailure.keys(),
+    ])
+    await Promise.all(Array.from(tracked, b => enqueueBookDurability(b)))
+    if (mkdirDebt.size > 0 || dirSyncOwed()) await ensureDirSync()
   }
 
   // Prepends earlier records before what the book already holds, once, oldest first.
@@ -1798,7 +1814,7 @@ export function install(rt) {
             entry.pendingImportSet = undefined
             if (recomputed.length === 0) {
               landed = true
-              await confirmBookDurability(book)
+              await confirmBookDurability(book, lease)
               return
             }
           } else {
@@ -1899,11 +1915,8 @@ export function install(rt) {
     const gen = dropGen.get(book) ?? 0
     if (list.length === 0 && transform === undefined) {
       if (!hasBookDurabilityDebt(book) && !writing.has(book)) return true
-      const pending = writing.get(book)
-      if (pending !== undefined) await pending
-      if (!leaseOk() || (dropGen.get(book) ?? 0) !== gen) return false
       try {
-        await confirmBookDurability(book)
+        await enqueueBookDurability(book, lease, () => leaseOk() && (dropGen.get(book) ?? 0) === gen)
       } catch {
         return false
       }
@@ -1946,7 +1959,7 @@ export function install(rt) {
         }
         const confirmWithoutWriting = async () => {
           try {
-            await confirmBookDurability(book)
+            await confirmBookDurability(book, lease)
           } catch {
             return false
           }
@@ -2215,9 +2228,9 @@ export function install(rt) {
     written: (book) => {
       const tail = lastWrite.get(book)
       if (tail === undefined) {
-        return confirmBookDurability(book)
+        return enqueueBookDurability(book)
       }
-      return tail.then(() => confirmBookDurability(book))
+      return tail.then(() => enqueueBookDurability(book))
     },
     drop,
     records: book => open(book).records,

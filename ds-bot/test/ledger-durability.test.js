@@ -1465,3 +1465,93 @@ test('R2-P2-8: empty mergeRecords and 0-return prepend enforce barriers, and id-
   assert.deepEqual(parseBook(readFileSync(target, 'utf8')).map(r => r.text), ['idless-legacy', 'unconfirmed-file'])
   assert.deepEqual(rt.ledger.records('pair-p28').map(r => r.text), ['idless-legacy', 'unconfirmed-file'])
 })
+
+// R3-P1-1: flush(book), flush(), written(book), and empty mergeRecords(book, []) must
+// serialize payPendingRepair onto the book's write queue so a delayed fh.truncate() can
+// never race ahead of or land after a concurrent append() and chop off confirmed bytes.
+test('R3-P1-1: flush/written/empty-merge serialize pendingRepair truncation with concurrent append', async (t) => {
+  const cases = [
+    { name: 'flush(book)', trigger: (rt, book) => rt.ledger.flush(book) },
+    { name: 'flush()', trigger: (rt) => rt.ledger.flush() },
+    { name: 'written(book)', trigger: (rt, book) => rt.ledger.written(book) },
+    { name: 'mergeRecords(book, [])', trigger: (rt, book) => rt.ledger.mergeRecords(book, []) },
+  ]
+
+  for (const scenario of cases) {
+    const cleanup = createCleanup(t)
+    const { rt, file } = host(t, cleanup)
+    const book = `group-repair-race-${scenario.name.replace(/[^a-z0-9]/gi, '')}`
+    const target = file(book)
+
+    rt.ledger.append(book, { seq: 1, id: 'r1', text: 'first' })
+    await rt.ledger.flush(book)
+
+    let failWriteOnce = true
+    let failTruncateOnce = true
+    let gateNextTruncate = false
+    let enteredTruncate
+    let releaseTruncate
+    const atTruncate = new Promise(resolve => { enteredTruncate = resolve })
+    const truncateGate = new Promise(resolve => { releaseTruncate = resolve })
+    let appendWriteWhileTruncating = false
+    let truncating = false
+
+    await spyFs(cleanup, rt.home, {
+      onWrite: async ({ path, buffer, offset, position, origWrite }) => {
+        if (path === target && truncating) appendWriteWhileTruncating = true
+        if (failWriteOnce && path === target) {
+          failWriteOnce = false
+          // Write a torn partial prefix, then fail so ledger tries to repair-truncate.
+          await origWrite(buffer, offset, 5, position)
+          throw Object.assign(new Error('partial write EIO'), { code: 'EIO' })
+        }
+        return origWrite()
+      },
+      onTruncate: async ({ path, origTruncate }) => {
+        if (failTruncateOnce && path === target) {
+          failTruncateOnce = false
+          throw Object.assign(new Error('initial repair truncate EIO'), { code: 'EIO' })
+        }
+        if (gateNextTruncate && path === target) {
+          gateNextTruncate = false
+          truncating = true
+          enteredTruncate()
+          await truncateGate
+          const res = await origTruncate()
+          truncating = false
+          return res
+        }
+        return origTruncate()
+      },
+    })
+
+    // Step 1: partial write + failed inline truncate leaves `pendingRepair` registered.
+    rt.ledger.append(book, { seq: 2, id: 'r2-failed', text: 'torn' })
+    await assert.rejects(rt.ledger.written(book), { code: 'EIO' })
+
+    // Step 2: start durability confirmation and pause right inside `fh.truncate()`.
+    gateNextTruncate = true
+    const confirmPromise = scenario.trigger(rt, book)
+    await atTruncate
+
+    // Step 3: while `fh.truncate()` is paused in flight, queue a new append `r3`.
+    // Because repair is serialized on the book's write queue, `r3` must NOT write
+    // until repair truncation has finished and committed.
+    rt.ledger.append(book, { seq: 2, id: 'r3', text: 'must-survive' })
+    const writtenR3 = rt.ledger.written(book)
+    await delay(25)
+    assert.equal(appendWriteWhileTruncating, false, `${scenario.name}: concurrent append must not write while repair truncate is in flight`)
+
+    // Step 4: release the repair truncate; both confirmation and r3 must finish cleanly
+    // with r1 + r3 intact on disk and in memory.
+    releaseTruncate()
+    const confirmResult = await confirmPromise
+    if (scenario.name === 'mergeRecords(book, [])') assert.equal(confirmResult, true)
+    await writtenR3
+
+    const diskIds = parseBook(readFileSync(target, 'utf8')).map(r => r.id)
+    const memIds = rt.ledger.records(book).map(r => r.id)
+    assert.deepEqual(diskIds, ['r1', 'r3'], `${scenario.name}: r3 must survive on disk`)
+    assert.deepEqual(memIds, ['r1', 'r3'], `${scenario.name}: memory must match disk`)
+  }
+})
