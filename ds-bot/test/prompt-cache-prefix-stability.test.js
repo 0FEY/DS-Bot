@@ -719,18 +719,25 @@ test('createSystemPromptPinner keeps node-0 byte-identical across mid-session pl
   assert.equal(postCompact.sections.find(s => s.name === 'mcp:github'), undefined)
 })
 
-// Teaches the retention evidence that `provider` dropped an unchanged prefix after
-// `expiredGapMs`, the way a real Session log shows it.
+// Teaches the retention evidence that `provider` drops an unchanged prefix after
+// `expiredGapMs`, the way real Session logs show it.
 function seedExpiredRoute(provider, expiredGapMs, model = 'm') {
   const t0 = 1_600_000_000_000
   const source = { provider, model }
-  const events = [
-    { seq: 0, type: 'assistant/message', time: t0, data: { message: { source }, usage: { inputTokens: 100_000 } } },
-    { seq: 1, type: 'user/message', time: t0 + expiredGapMs, data: {} },
-    { seq: 2, type: 'assistant/message', time: t0 + expiredGapMs + 5_000, data: { message: { source }, usage: { inputTokens: 100_500 } } },
-  ]
-  const session = { seq: events.length, eventAt: seq => events[seq] }
-  isSessionPrefixWarm(session, { now: t0 + expiredGapMs + 5_000 + 60 * 60_000 })
+  const events = []
+  let time = t0
+  let input = 100_000
+  events.push({ type: 'assistant/message', time, data: { message: { source }, usage: { inputTokens: input } } })
+  // Two clean expiries at this gap: the evidence a route needs before it counts as cold.
+  for (let round = 0; round < 2; round += 1) {
+    time += expiredGapMs
+    events.push({ type: 'user/message', time, data: {} }, { type: 'step/start', time, data: {} })
+    time += 5_000
+    input += 500
+    events.push({ type: 'assistant/message', time, data: { message: { source }, usage: { inputTokens: input } } })
+  }
+  const session = { id: `seed-${provider}`, seq: events.length, eventAt: seq => events[seq] && { seq, ...events[seq] } }
+  isSessionPrefixWarm(session, { now: time + 60 * 60_000 })
 }
 
 test('cache-aware pruning gate blocks warm mid-prefix thrashing and allows cold-cache or high-ROI tail pruning', () => {
@@ -801,22 +808,25 @@ test('cache-aware pruning gate blocks warm mid-prefix thrashing and allows cold-
   assert.equal(impact.invalidatedSuffix, 21_000)
 })
 
-test('isSessionPrefixWarm keeps long-retention routes warm and turns cold only on evidence of an expired unchanged prefix', () => {
+test('isSessionPrefixWarm keeps long-retention routes warm and turns cold only on repeated evidence of an expired unchanged prefix', () => {
   const MIN = 60_000
   const t0 = 1_650_000_000_000
-  // Builds a Session log from [type, minutesAfterT0, extra] rows; assistant rows carry usage.
-  const sessionOf = (provider, rows, model = 'm') => {
+  // Builds a Session log from [type, minutesAfterT0, data] rows; assistant rows carry
+  // their route on the message source like DSH does.
+  const sessionOf = (provider, rows, { id = provider, model = 'm' } = {}) => {
     const source = { provider, model }
-    const events = rows.map(([type, minutes, extra = {}], seq) => ({
+    const events = rows.map(([type, minutes, data = {}], seq) => ({
       seq,
       type,
       time: t0 + Math.round(minutes * MIN),
-      data: type === 'assistant/message' ? { message: { source }, ...extra } : extra,
-      ...(extra.surfaceOp ? { surfaceOp: extra.surfaceOp } : {}),
+      data: type === 'assistant/message' && data.message === undefined ? { message: { source }, ...data } : data,
+      ...(data.surfaceOp ? { surfaceOp: data.surfaceOp } : {}),
     }))
-    return { seq: events.length, eventAt: seq => events[seq] }
+    return { id, seq: events.length, eventAt: seq => events[seq] }
   }
   const answer = (minutes, inputTokens, cacheReadTokens = 0) => ['assistant/message', minutes, { usage: { inputTokens, cacheReadTokens } }]
+  // A wakeup the way DSH logs it: the input, the turn, then the step whose request follows.
+  const wake = minutes => [['user/message', minutes], ['turn/start', minutes], ['step/start', minutes]]
   const at = (session, minutes) => isSessionPrefixWarm(session, { now: t0 + Math.round(minutes * MIN) })
 
   // No evidence yet (e.g. a DeepSeek route with an hours-long cache): past the 5-minute
@@ -826,74 +836,161 @@ test('isSessionPrefixWarm keeps long-retention routes warm and turns cold only o
   assert.equal(at(unknown, 30), true)
   assert.equal(at(unknown, 180), true)
 
-  // A route seen keeping a prefix for 90 minutes and dropping it after 200 minutes
-  // stays warm up to the observed expiry and turns cold past it.
-  const longTtl = sessionOf('retention-long', [
-    answer(0, 100_000),
-    ['user/message', 90],
-    answer(90.1, 1_000, 99_500),
-    ['user/message', 290.1],
-    answer(290.2, 100_600),
-  ])
-  assert.equal(at(longTtl, 290.2 + 80), true)
-  assert.equal(at(longTtl, 290.2 + 150), true)
-  assert.equal(at(longTtl, 290.2 + 210), false)
-
-  // A short-TTL route seen dropping an unchanged prefix after 6 minutes: warm below the
-  // floor and below the observed expiry, cold at or past it.
+  // A short-TTL route: one expiry is not enough; two expiries at or below the gap are.
   const shortTtl = sessionOf('retention-short', [
     answer(0, 100_000),
-    ['turn/start', 6],
-    ['user/message', 6],
+    ...wake(6),
     answer(6.1, 100_400),
   ])
-  assert.equal(at(shortTtl, 6.1 + 4), true)
-  assert.equal(at(shortTtl, 6.1 + 5.5), true)
-  assert.equal(at(shortTtl, 6.1 + 7), false)
+  assert.equal(at(shortTtl, 6.1 + 7), true, 'a single expiry may be a replica miss')
+  const shortTtl2 = sessionOf('retention-short', [
+    answer(0, 100_000),
+    ...wake(6),
+    answer(6.1, 100_400),
+    ...wake(14.1),
+    answer(14.2, 100_800),
+  ])
+  assert.equal(at(shortTtl2, 14.2 + 4), true, 'below the floor a prefix is always warm')
+  assert.equal(at(shortTtl2, 14.2 + 5.5), true)
+  assert.equal(at(shortTtl2, 14.2 + 7), true, 'only the 6-minute expiry is at or below 7 minutes')
+  assert.equal(at(shortTtl2, 14.2 + 9), false)
   // Evidence belongs to its route only.
-  const otherRoute = sessionOf('retention-short-other', [answer(0, 100_000)])
-  assert.equal(at(otherRoute, 20), true)
+  assert.equal(at(sessionOf('retention-short-other', [answer(0, 100_000)]), 20), true)
 
-  // Later survival past an earlier expiry marks that expiry as noise (e.g. a replica miss).
+  // Kept for 90 minutes, dropped after 200 and 210: warm up to the expiries, cold past them.
+  const longTtl = sessionOf('retention-long', [
+    answer(0, 100_000),
+    ...wake(90),
+    answer(90.1, 1_000, 99_500),
+    ...wake(290.1),
+    answer(290.2, 100_600),
+    ...wake(500.2),
+    answer(500.3, 101_000),
+  ])
+  assert.equal(at(longTtl, 500.3 + 80), true)
+  assert.equal(at(longTtl, 500.3 + 150), true)
+  assert.equal(at(longTtl, 500.3 + 215), false)
+
+  // Earlier expiries contradicted by a later, longer survival are noise.
   const noisy = sessionOf('retention-noisy', [
     answer(0, 100_000),
-    ['user/message', 10],
+    ...wake(10),
     answer(10.1, 100_400),
-    ['user/message', 130.1],
-    answer(130.2, 900, 100_000),
+    ...wake(22.1),
+    answer(22.2, 100_800),
+    ...wake(142.2),
+    answer(142.3, 900, 100_700),
   ])
-  assert.equal(at(noisy, 130.2 + 60), true)
+  assert.equal(at(noisy, 142.3 + 60), true)
+  // A survival contradicted by later, shorter expiries is outdated (the route changed).
+  const changedPolicy = sessionOf('retention-policy', [
+    answer(0, 100_000),
+    ...wake(120),
+    answer(120.1, 900, 99_800),
+    ...wake(130.1),
+    answer(130.2, 100_400),
+    ...wake(142.2),
+    answer(142.3, 100_800),
+  ])
+  assert.equal(at(changedPolicy, 142.3 + 60), false)
 
-  // A miss after the history or request header changed says nothing about retention.
+  // The gap ends at the step start: events written while the request streams (inbox
+  // splices, job notices) must not stretch a 3-minute hit into a 9-minute survival.
+  const streaming = sessionOf('retention-streaming', [
+    answer(0, 100_000),
+    ...wake(6),
+    answer(6.1, 100_400),
+    ...wake(13.1),
+    answer(13.2, 100_800),
+    ['step/start', 16.2],
+    ['agent/inbox/spliced', 22.2],
+    answer(22.3, 1_000, 100_500),
+  ])
+  assert.equal(at(streaming, 22.3 + 8), false, 'a short hit must not count as a long survival')
+
+  // A retried request or a changed prefix says nothing about retention.
+  const retried = sessionOf('retention-retried', [
+    answer(0, 100_000),
+    ...wake(8),
+    ['llm/retry', 8.05],
+    ['llm/retry-started', 8.1],
+    answer(8.2, 100_400),
+    ...wake(18.2),
+    ['assistant/attempt', 18.25],
+    answer(18.3, 100_800),
+  ])
+  assert.equal(at(retried, 18.3 + 20), true)
   const compacted = sessionOf('retention-compacted', [
     answer(0, 100_000),
     ['compaction/summary', 8],
-    ['user/message', 8],
+    ...wake(8),
     answer(8.1, 30_000),
+    ['compaction/prune', 16.1, { surfaceOp: { op: 'replace' } }],
+    ...wake(16.1),
+    answer(16.2, 30_400),
   ])
-  assert.equal(at(compacted, 8.1 + 20), true)
-  const header = (minutes, reason, tools) => ['request/header', minutes, { reason, header: { config: { model: 'm' }, tools } }]
+  assert.equal(at(compacted, 16.2 + 20), true)
+
+  // Request headers: a resumed header with new tools, or a new series after tool
+  // updates, may re-render the prefix; an identical resumed header does not.
+  const header = (minutes, reason, tools, extra = {}) => ['request/header', minutes, { reason, header: { config: { model: 'm' }, tools }, ...extra }]
   const retooled = sessionOf('retention-retooled', [
     header(0, 'initial', ['a']),
     answer(0.1, 100_000),
-    header(9, 'resume', ['a', 'b']),
+    ...wake(9),
+    header(9, 'resume', ['a', 'b'], { startsSeries: true }),
     answer(9.1, 100_400),
+    ['developer/message', 9.2, { message: { content: [{ type: 'tool-addition', toolName: 'c' }] } }],
+    answer(9.3, 100_600, 100_400),
+    ...wake(19.3),
+    header(19.3, 'resume', ['a', 'b'], { startsSeries: true }),
+    answer(19.4, 100_900),
   ])
-  assert.equal(at(retooled, 9.1 + 20), true)
+  assert.equal(at(retooled, 19.4 + 20), true)
   const sameHeader = sessionOf('retention-same-header', [
     header(0, 'initial', ['a']),
     answer(0.1, 100_000),
-    header(9, 'resume', ['a']),
+    ...wake(9),
+    header(9, 'resume', ['a'], { startsSeries: true }),
     answer(9.1, 100_400),
+    ...wake(19.1),
+    header(19.1, 'resume', ['a'], { startsSeries: true }),
+    answer(19.2, 100_800),
   ])
-  assert.equal(at(sameHeader, 9.1 + 20), false)
+  assert.equal(at(sameHeader, 19.2 + 20), false)
 
-  // The log is read once: a later answer extends the same Session's evidence.
-  const growing = [
-    ['assistant/message', 0, { usage: { inputTokens: 100_000 } }],
-  ]
+  // A fork's first answer runs under its own cache key: never paired with the parent's.
+  const forked = sessionOf('retention-forked', [
+    answer(0, 100_000),
+    ['session/end-seed', 0.5, { inherited: true }],
+    ...wake(9),
+    answer(9.1, 100_400),
+    ['session/end-seed', 9.5, { inherited: true }],
+    ...wake(19.1),
+    answer(19.2, 100_800),
+  ])
+  assert.equal(at(forked, 19.2 + 20), true)
+
+  // A reloaded Session (new object, same id) re-reads its log without double counting.
+  const reloadRows = [answer(0, 100_000), ...wake(7), answer(7.1, 100_400)]
+  assert.equal(at(sessionOf('retention-reload', reloadRows, { id: 'reload' }), 7.1 + 20), true)
+  assert.equal(at(sessionOf('retention-reload', reloadRows, { id: 'reload' }), 7.1 + 20), true, 'the same expiry must count once')
+
+  // An answer without a route yields no evidence and stays warm past the floor.
+  const routeless = sessionOf('retention-routeless', [
+    ['assistant/message', 0, { message: {}, usage: { inputTokens: 100_000 } }],
+    ...wake(7),
+    ['assistant/message', 7.1, { message: {}, usage: { inputTokens: 100_400 } }],
+    ...wake(15.1),
+    ['assistant/message', 15.2, { message: {}, usage: { inputTokens: 100_800 } }],
+  ])
+  assert.equal(at(routeless, 15.2 + 20), true)
+
+  // The log is read once: later answers extend the same Session's evidence.
+  const growing = [answer(0, 100_000)]
   const source = { provider: 'retention-growing', model: 'm' }
   const live = {
+    id: 'growing',
     get seq() { return growing.length },
     eventAt: seq => {
       const [type, minutes, data = {}] = growing[seq] ?? []
@@ -902,8 +999,8 @@ test('isSessionPrefixWarm keeps long-retention routes warm and turns cold only o
     },
   }
   assert.equal(at(live, 20), true)
-  growing.push(['user/message', 20], ['assistant/message', 20.1, { usage: { inputTokens: 100_300 } }])
-  assert.equal(at(live, 20.1 + 25), false)
+  growing.push(...wake(20), answer(20.1, 100_300), ...wake(45.1), answer(45.2, 100_600))
+  assert.equal(at(live, 45.2 + 30), false)
 })
 
 test('calibratedRetainTokens keeps the retained tail proportional to the window and scales via usage deltas without overhead distortion', () => {

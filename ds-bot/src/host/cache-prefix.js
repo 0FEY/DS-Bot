@@ -5,8 +5,9 @@ const prefixReusableCompactions = new WeakSet()
 // A prefix used within the last 5 minutes counts as warm on every route. Past
 // that, routes differ by orders of magnitude (some gateways drop a prefix after
 // 5 minutes, DeepSeek keeps it for hours), so a session only counts as cold once
-// its route was seen to drop an unchanged prefix after a gap that long. Treating
-// a warm prefix as cold would make cold-wakeup cleanup bust a cache that still hits.
+// its route's recent evidence shows prefixes expiring after a gap that long.
+// Treating a warm prefix as cold would make cold-wakeup cleanup bust a cache that
+// still hits; treating a cold one as warm only skips that cleanup.
 export const DEFAULT_WARM_CACHE_WINDOW_MS = 5 * 60_000
 export const DEFAULT_WARM_CACHE_MIN_PROMPT_TOKENS = 8_000
 export const DEFAULT_PRUNE_MIN_SAVINGS_RATIO = 0.75
@@ -24,9 +25,10 @@ const MIN_CALIBRATION_HEURISTIC_DELTA = 4_000
 // history or header change in between shows the prefix expired.
 const RETENTION_SURVIVED_RATIO = 0.5
 const RETENTION_EXPIRED_RATIO = 0.1
+const RETENTION_MIN_EXPIRIES = 2
 const RETENTION_FIRST_SCAN_LIMIT = 2_000
 const RETENTION_ROUTES_MAX = 256
-const RETENTION_EXPIRED_SAMPLES_MAX = 32
+const RETENTION_SAMPLES_MAX = 32
 
 export function markPrefixReusableCompaction(options) {
   if (options !== null && typeof options === 'object') prefixReusableCompactions.add(options)
@@ -63,13 +65,14 @@ function promptUsageOf(event) {
   return { inputTokens, cacheReadTokens, cacheWriteTokens, promptTokens, outputTokens }
 }
 
-// The provider and model that answered an assistant/message (DSH records them on
-// the message source). Prefix retention is a property of this route.
+// The provider and model that answered an assistant/message (DSH records both on
+// the message source). Prefix retention is a property of this route; an answer
+// without one has no route and yields no evidence.
 function routeOf(event) {
   const source = event?.data?.message?.source
   const provider = typeof source?.provider === 'string' ? source.provider : ''
   const model = typeof source?.model === 'string' ? source.model : ''
-  return `${provider}\n${model}`
+  return provider === '' || model === '' ? undefined : `${provider}\n${model}`
 }
 
 // Reads the latest assistant/message with provider usage metadata from a Session.
@@ -92,30 +95,49 @@ export function lastSessionUsage(session) {
   return undefined
 }
 
-// Per route: the longest gap after which a prefix was still read from cache, and
-// the gaps (each at least the warm floor) after which an unchanged prefix came back
-// uncached. Expiries at or below the longest survival are noise (a replica miss)
-// and are dropped, so the evidence converges on the route's real retention.
+// Per route, the most recent long-gap samples (gap at least the warm floor):
+// whether the prefix was still read from cache after that gap. Retention is
+// monotone (alive after a long gap means alive after a shorter one, dead after a
+// short gap means dead after a longer one), so an expiry with a later survival at
+// an equal or longer gap is noise (e.g. a replica miss), and a survival with a
+// later expiry at an equal or shorter gap is outdated (the route's policy changed).
 const retentionByRoute = new Map()
 const retentionScans = new WeakMap()
 
-function recordRetention(route, gapMs, survived) {
-  let entry = retentionByRoute.get(route)
-  if (entry === undefined) {
+function recordRetention(route, sample) {
+  let samples = retentionByRoute.get(route)
+  if (samples === undefined) {
     if (retentionByRoute.size >= RETENTION_ROUTES_MAX) retentionByRoute.delete(retentionByRoute.keys().next().value)
-    entry = { survivedMs: 0, expiredMs: [] }
-    retentionByRoute.set(route, entry)
+    samples = []
+    retentionByRoute.set(route, samples)
   }
-  if (survived) {
-    if (gapMs <= entry.survivedMs) return
-    entry.survivedMs = gapMs
-    entry.expiredMs = entry.expiredMs.filter(gap => gap > gapMs)
-    return
+  // A reloaded Session re-reads the same log: count each answer once.
+  if (samples.some(existing => existing.key === sample.key)) return
+  samples.push(sample)
+  samples.sort((a, b) => a.at - b.at)
+  if (samples.length > RETENTION_SAMPLES_MAX) samples.splice(0, samples.length - RETENTION_SAMPLES_MAX)
+}
+
+// True when the route's recent evidence says a prefix is gone after `elapsed`:
+// at least two uncontradicted expiries at or below it, outnumbering uncontradicted
+// survivals at or above it.
+function routeDropsPrefixAfter(route, elapsed) {
+  const samples = retentionByRoute.get(route)
+  if (samples === undefined) return false
+  let dead = 0
+  let alive = 0
+  for (const sample of samples) {
+    if (sample.survived) {
+      if (sample.gap < elapsed) continue
+      if (samples.some(other => !other.survived && other.at > sample.at && other.gap <= sample.gap)) continue
+      alive += 1
+    } else {
+      if (sample.gap > elapsed) continue
+      if (samples.some(other => other.survived && other.at > sample.at && other.gap >= sample.gap)) continue
+      dead += 1
+    }
   }
-  if (gapMs <= entry.survivedMs || entry.expiredMs.includes(gapMs)) return
-  entry.expiredMs.push(gapMs)
-  entry.expiredMs.sort((a, b) => a - b)
-  if (entry.expiredMs.length > RETENTION_EXPIRED_SAMPLES_MAX) entry.expiredMs.length = RETENTION_EXPIRED_SAMPLES_MAX
+  return dead >= RETENTION_MIN_EXPIRIES && dead > alive
 }
 
 // Request headers are compared by content: a header that differs from the previous
@@ -130,23 +152,51 @@ function headerKeyOf(event) {
   }
 }
 
-// Reads retention evidence from a Session's log once per event: for each pair of
-// consecutive same-route assistant/messages, the gap runs from the earlier answer
-// to the last input written before the later request.
+const startsHeaderSeries = event => event.data?.reason === 'initial' || event.data?.reason === 'series' || event.data?.startsSeries === true
+
+const hasToolUpdate = event => event.type === 'developer/message'
+  && Array.isArray(event.data?.message?.content)
+  && event.data.message.content.some(block => block?.type === 'tool-addition' || block?.type === 'tool-removal')
+
+// Header state a scan starts from when its window cuts into an existing log: the
+// latest request/header before the window, and whether its declaration series may
+// already carry tool updates (a new series then re-renders the tools).
+function headerBefore(session, from, floor) {
+  let seriesUpdates = false
+  for (let seq = from - 1; seq >= floor; seq -= 1) {
+    let event
+    try {
+      event = session.eventAt(seq)
+    } catch {
+      event = undefined
+    }
+    if (hasToolUpdate(event)) seriesUpdates = true
+    if (event?.type !== 'request/header') continue
+    return { header: headerKeyOf(event), seriesUpdates: seriesUpdates || !startsHeaderSeries(event) }
+  }
+  return { header: undefined, seriesUpdates: true }
+}
+
+// Reads retention evidence from a Session's log once per event. For each pair of
+// consecutive same-route answers the gap runs from the earlier answer to the
+// `step/start` of the step whose request produced the later one (events written
+// while that request streams, such as inbox splices or job notices, do not count).
+// A pair is skipped when that step retried its request or the Session forked
+// between them; it can only show an expiry when nothing between them could have
+// changed the prompt prefix.
 function ingestRetention(session, { warmWindowMs, minPromptTokens }) {
   if (typeof session?.eventAt !== 'function' || !Number.isInteger(session.seq)) return
   const baseSeq = Number.isInteger(session.baseSeq) && session.baseSeq >= 0 ? session.baseSeq : 0
   let state = retentionScans.get(session)
   if (state === undefined || state.next < baseSeq || state.next > session.seq) {
-    state = {
-      next: Math.max(baseSeq, session.seq - RETENTION_FIRST_SCAN_LIMIT),
-      prev: undefined,
-      inputTime: undefined,
-      changed: false,
-      header: undefined,
-    }
+    const next = Math.max(baseSeq, session.seq - RETENTION_FIRST_SCAN_LIMIT)
+    const { header, seriesUpdates } = next > baseSeq
+      ? headerBefore(session, next, Math.max(baseSeq, next - RETENTION_FIRST_SCAN_LIMIT))
+      : { header: undefined, seriesUpdates: false }
+    state = { next, prev: undefined, stepStart: undefined, retried: false, changed: false, header, seriesUpdates }
     retentionScans.set(session, state)
   }
+  const sessionKey = typeof session.id === 'string' ? session.id : ''
   for (let seq = state.next; seq < session.seq; seq += 1) {
     let event
     try {
@@ -155,51 +205,80 @@ function ingestRetention(session, { warmWindowMs, minPromptTokens }) {
       event = undefined
     }
     if (event === undefined || event === null) continue
-    if (event.type === 'assistant/message') {
-      const usage = promptUsageOf(event)
-      const route = routeOf(event)
-      const prev = state.prev
-      if (
-        usage !== undefined
-        && prev !== undefined
-        && prev.route === route
-        && prev.promptTokens >= minPromptTokens
-        && Number.isFinite(state.inputTime)
-      ) {
-        const gap = state.inputTime - prev.time
-        if (gap >= 0) {
-          if (usage.cacheReadTokens >= prev.promptTokens * RETENTION_SURVIVED_RATIO) {
-            recordRetention(route, gap, true)
-          } else if (!state.changed && gap >= warmWindowMs && usage.cacheReadTokens < prev.promptTokens * RETENTION_EXPIRED_RATIO) {
-            recordRetention(route, gap, false)
+    switch (event.type) {
+      case 'assistant/message': {
+        const usage = promptUsageOf(event)
+        const route = routeOf(event)
+        const prev = state.prev
+        if (
+          usage !== undefined
+          && route !== undefined
+          && prev?.route === route
+          && prev.promptTokens >= minPromptTokens
+          && Number.isFinite(state.stepStart)
+          && !state.retried
+        ) {
+          const gap = state.stepStart - prev.time
+          if (gap >= warmWindowMs) {
+            const at = Number.isFinite(event.time) ? event.time : state.stepStart
+            const key = `${sessionKey}\n${seq}\n${at}`
+            if (usage.cacheReadTokens >= prev.promptTokens * RETENTION_SURVIVED_RATIO) {
+              recordRetention(route, { key, at, gap, survived: true })
+            } else if (!state.changed && usage.cacheReadTokens < prev.promptTokens * RETENTION_EXPIRED_RATIO) {
+              recordRetention(route, { key, at, gap, survived: false })
+            }
           }
         }
+        state.prev = usage !== undefined && route !== undefined && Number.isFinite(event.time)
+          ? { route, time: event.time, promptTokens: usage.promptTokens }
+          : undefined
+        state.stepStart = undefined
+        state.retried = false
+        state.changed = false
+        break
       }
-      state.prev = usage !== undefined && Number.isFinite(event.time)
-        ? { route, time: event.time, promptTokens: usage.promptTokens }
-        : undefined
-      state.inputTime = undefined
-      state.changed = false
-      continue
+      case 'step/start':
+        state.stepStart = Number.isFinite(event.time) ? event.time : undefined
+        state.retried = false
+        break
+      case 'assistant/attempt':
+      case 'llm/retry':
+      case 'llm/retry-started':
+        state.retried = true
+        break
+      case 'session/end-seed':
+        // A fork's first request runs under its own cache key: never pair across it.
+        if (event.data?.inherited === true) state.prev = undefined
+        break
+      case 'request/header': {
+        const key = headerKeyOf(event)
+        const comparable = key !== undefined && state.header !== undefined
+        if (comparable ? key !== state.header : event.data?.reason !== 'initial') state.changed = true
+        if (startsHeaderSeries(event)) {
+          // A new declaration series renders every active tool up front instead of
+          // the earlier series' baseline plus updates.
+          if (state.seriesUpdates) state.changed = true
+          state.seriesUpdates = false
+        }
+        if (key !== undefined) state.header = key
+        break
+      }
+      default:
+        if (hasToolUpdate(event)) {
+          state.seriesUpdates = true
+          state.changed = true
+        } else if (isHistoryMutationEvent(event) || event.type === 'request/context' || event.type === 'model/selection') {
+          state.changed = true
+        }
     }
-    if (event.type === 'assistant/attempt' || event.type === 'llm/retry-started') continue
-    if (event.type === 'request/header') {
-      const key = headerKeyOf(event)
-      const comparable = key !== undefined && state.header !== undefined
-      if (comparable ? key !== state.header : event.data?.reason !== 'initial') state.changed = true
-      if (key !== undefined) state.header = key
-    } else if (isHistoryMutationEvent(event) || event.type === 'request/context' || event.type === 'model/selection') {
-      state.changed = true
-    }
-    if (Number.isFinite(event.time)) state.inputTime = Math.max(state.inputTime ?? event.time, event.time)
   }
   state.next = session.seq
 }
 
 // True when the session's last provider response had a substantial prompt prefix
 // that is likely still resident in the provider's KV cache: always within the warm
-// floor, and past it until the route has been seen to drop a prefix after a gap at
-// least this long (and never to keep one that long).
+// floor, and past it unless the route's recent evidence says prefixes are gone
+// after a gap this long (see routeDropsPrefixAfter).
 export function isSessionPrefixWarm(session, {
   now = Date.now(),
   warmWindowMs = DEFAULT_WARM_CACHE_WINDOW_MS,
@@ -211,10 +290,9 @@ export function isSessionPrefixWarm(session, {
   const elapsed = now - latest.time
   if (elapsed < 0) return false
   if (elapsed < warmWindowMs) return true
+  if (latest.route === undefined) return true
   ingestRetention(session, { warmWindowMs, minPromptTokens })
-  const entry = retentionByRoute.get(latest.route)
-  if (entry === undefined || entry.expiredMs.length === 0 || elapsed <= entry.survivedMs) return true
-  return elapsed < entry.expiredMs[0]
+  return !routeDropsPrefixAfter(latest.route, elapsed)
 }
 
 // Read-only dry-run measuring both reclaimed tokens and the cached suffix that
