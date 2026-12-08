@@ -1594,8 +1594,20 @@ export function install(rt) {
       }
       const hasUntil = Object.hasOwn(meta, 'until')
       const keptUntil = !hasUntil && old.meta.until !== undefined ? { until: old.meta.until } : {}
-      const nextMeta = { id: entryId(old), ...keptUntil, ...meta, ...(old.meta.pinned === undefined ? {} : { pinned: old.meta.pinned }) }
+      // A replace changes the fact, not where the entry came from: the day it was saved,
+      // the session it came from and the actor that wrote it stay on the line, and the
+      // change itself is recorded as `updated`. Written over, the old values survived only
+      // in journal.jsonl, so a batch of updates lost the provenance of every entry it
+      // touched (#3389). A change a person makes in the panel still records the panel as
+      // its source: that is where this text came from.
+      const keptFrom = {}
+      if (old.meta.added !== undefined) keptFrom.added = old.meta.added
+      if (actor?.id !== 'user') {
+        for (const key of ['source', 'by']) if (old.meta[key] !== undefined) keptFrom[key] = old.meta[key]
+      }
+      const nextMeta = { id: entryId(old), ...keptUntil, ...meta, ...keptFrom, ...(old.meta.pinned === undefined ? {} : { pinned: old.meta.pinned }) }
       if (hasUntil && (meta.until === undefined || meta.until === null || meta.until === '')) delete nextMeta.until
+      if (squash(text) !== squash(old.text)) nextMeta.updated = today()
       const line = formatEntry(text, nextMeta)
       const lines = [...old.file.lines]
       const before = lines[old.line]

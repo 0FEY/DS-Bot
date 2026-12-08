@@ -4027,3 +4027,30 @@ test('a topic write also heals a MEMORY.md that is already over its size', async
   assert.match(read('bots', 'b2', 'earlier.md'), /Fact 1 /)
   assert.match(read('bots', 'b2', 'travel.md'), /Flies from Hangzhou/)
 })
+
+test('a replace keeps the source, the actor and the day the entry was saved', async (t) => {
+  // A replace rewrites the line, and it rewrote every field with it: the entry's source,
+  // the actor and the day it was saved became the current conversation's, so a batch of
+  // updates lost the provenance of every entry it touched, and only journal.jsonl still
+  // had it. The text changes now, and the change itself is recorded as `updated`.
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-'))
+  const dir = join(home, 'memory', 'bots', 'b2')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(
+    join(dir, 'MEMORY.md'),
+    '# Memory\n\n- User prefers short replies [id: 1a2b; source: part 2 #1234; by: Coder; added: 2026-01-02]\n\n## Index\n',
+  )
+  const { tool, read, stop } = start({ home })
+  t.after(() => stop())
+  assert.match(
+    await tool('bot_remember', { text: 'User prefers detailed replies', replace: 'short replies' }, 'b2'),
+    /is now "User prefers detailed replies"/,
+  )
+  const line = read('bots', 'b2', 'MEMORY.md').split('\n').find(item => item.startsWith('- '))
+  assert.match(line, /^- User prefers detailed replies \[/)
+  assert.match(line, /id: 1a2b/)
+  assert.match(line, /source: part 2 #1234/)
+  assert.match(line, /by: Coder/)
+  assert.match(line, /added: 2026-01-02/)
+  assert.match(line, /updated: \d{4}-\d{2}-\d{2}/)
+})
