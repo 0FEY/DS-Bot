@@ -1376,6 +1376,8 @@ export interface HostRuntime {
   retitleRoom: any
   /** @owner src/host/models.js */
   retryModel: any
+  /** @owner src/host/groups.js */
+  retryRoomMember: any
   /** @owner src/host/threads.js */
   returnAddress: any
   /** @owner src/host/groups.js */

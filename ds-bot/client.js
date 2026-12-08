@@ -32919,7 +32919,7 @@ var latestTurnOf = (list, part) => {
 };
 function lastTurnFailed(bot, latestTurn) {
   if (bot === void 0) return false;
-  if (bot.blocked !== void 0) return true;
+  if (bot.blocked != null && bot.blocked.roomId === void 0) return true;
   const failure = bot.failures?.[currentPart(bot)];
   if (failure === void 0) return false;
   return !(failure.turn >= 1 && latestTurn > failure.turn);
@@ -35586,7 +35586,10 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     saveProvider: (body) => after(call2("provider-save", body)),
     removeProvider: (provider) => after(call2("provider-remove", { provider })),
     // After a failed turn: the Bot answers the user's last unanswered message, which is never sent again.
-    resume: (botId) => after(call2("resume", { botId })),
+    resume: (botId, target) => {
+      const sessionId = typeof target === "string" ? target : target?.sessionId;
+      return after(call2("resume", { botId, ...sessionId === void 0 ? {} : { sessionId }, ...target?.roomId === void 0 ? {} : { roomId: target.roomId } }));
+    },
     // Escape hatch when continuous context overflow prevents auto-switching, or manual `/new-part`.
     newPart: (botId, sessionId, options) => after(call2("new-part", {
       botId,
@@ -56611,11 +56614,28 @@ function TechnicalDetails({ facts: facts2 }) {
     (0, import_react48.createElement)("button", { type: "button", className: "bt-mini bt-fail-copy", onClick: copy2 }, copied ? (0, import_react48.createElement)(CheckIcon) : (0, import_react48.createElement)(CopyIcon), copied ? t("Copied") : t("Copy"))
   );
 }
-var FAILURE_ROSTER_FIELDS = ["byId", "models", "defaultModel", "exchangeTurns"];
+var FAILURE_ROSTER_FIELDS = ["byId", "rooms", "models", "defaultModel", "exchangeTurns"];
+function blockedForFailure(bot, code, sessionId) {
+  const blocked = bot?.blocked;
+  return blocked != null && blocked.code === code && (blocked.sessionId === void 0 || blocked.sessionId === sessionId) ? blocked : void 0;
+}
+function retryShownForFailure(bot, code, sessionId) {
+  const blocked = CREDENTIAL_CODES.has(code) && bot?.blocked?.code === code ? bot.blocked : blockedForFailure(bot, code, sessionId);
+  return retryShown(code, blocked);
+}
+function groupFailureOwner(roster, sessionId) {
+  for (const room2 of roster.rooms ?? []) {
+    const member = Object.entries(room2.memberSessions ?? {}).find(([, current2]) => current2 === sessionId);
+    if (member !== void 0) return { bot: roster.byId?.[member[0]], roomId: room2.id };
+  }
+  return void 0;
+}
 function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
   const roster = useRosterPick(useRoster, FAILURE_ROSTER_FIELDS);
   const failRow = node?.data ?? {};
-  const bot = roster.byId?.[sessionId];
+  const chatBot = roster.byId?.[sessionId];
+  const groupOwner = chatBot === void 0 ? groupFailureOwner(roster, sessionId) : void 0;
+  const bot = chatBot ?? groupOwner?.bot;
   const host = bot?.failures?.[sessionId];
   const data = host !== void 0 && host.turn === failRow.turn ? { ...failRow, ...host } : failRow;
   const later = useTurnClock((state) => Object.keys(state[sessionId] ?? {}).some((turn) => Number(turn) > data.turn));
@@ -56627,13 +56647,13 @@ function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
   const [switching, setSwitching] = (0, import_react48.useState)("idle");
   const [error, setError] = (0, import_react48.useState)("");
   const [joining, setJoining] = (0, import_react48.useState)(null);
-  const blocked = bot?.blocked?.code === data.code ? bot.blocked : void 0;
+  const blocked = blockedForFailure(bot, data.code, sessionId);
   const provider = blocked?.provider ?? host?.provider ?? providerOf(bot, roster);
   const status = data.status ?? blocked?.status;
   const text = failureText(data.code, { name: bot?.name ?? t("This Bot"), provider: providerName(roster, provider), status });
   const reason = shouldShowProviderReason(data.code, status) ? extractProviderReason(data.message, data.code, status) : "";
   const facts2 = failureFacts(data, blocked);
-  const current2 = bot !== void 0 && currentPart(bot) === sessionId && !later;
+  const current2 = bot !== void 0 && (currentPart(bot) === sessionId || groupOwner !== void 0) && !later;
   const moveToAccount = () => {
     const model = accountModel(roster);
     if (model === void 0) {
@@ -56706,12 +56726,12 @@ function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
   const repeatedCount = Number.isInteger(data.consecutive) ? data.consecutive : 1;
   const repeatedCleanPart = !fixes.includes("new-part") && repeatedCount >= 2 && isConsecutiveRecoverableCode(data.code, status) && typeof actions.newPart === "function";
   const asked = isHiddenTurn(roster, sessionId, data.turn);
-  const retrying = !asked && typeof actions.resume === "function" && retryShown(data.code, blocked);
+  const retrying = !asked && typeof actions.resume === "function" && retryShownForFailure(bot, data.code, sessionId);
   const retryFirst = retrying && (fixes.length === 0 || CREDENTIAL_CODES.has(data.code));
   const resume = () => {
     setRetry("busy");
     setError("");
-    void Promise.resolve(actions.resume(bot.id)).then(() => setRetry("sent"), (failure) => {
+    void Promise.resolve(actions.resume(bot.id, { sessionId, roomId: groupOwner?.roomId })).then(() => setRetry("sent"), (failure) => {
       setRetry("idle");
       setError(hostText(failure?.message ?? String(failure)));
     });
@@ -78634,7 +78654,7 @@ function Attention({ roster, actions, run: run2, view, setView, loaded, needsMod
       ),
       provider.key.writable && !readOnly ? (0, import_react88.createElement)(KeyEditor, { provider, apply: apply2, actions, compact: true }) : (0, import_react88.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => navigate("models") }, t("Open"))
     )),
-    // The fix card lives in the Bot's own chat, which opens behind Settings unless Settings closes first.
+    // Close Settings before opening the conversation that reported the failure.
     stuck.map((bot) => (0, import_react88.createElement)(
       "div",
       { key: `blocked:${bot.id}`, className: "bt-ov-alert" },
@@ -78647,7 +78667,7 @@ function Attention({ roster, actions, run: run2, view, setView, loaded, needsMod
       ),
       canOpen ? (0, import_react88.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => {
         actions.closeSettings?.();
-        actions.openSession(bot.id);
+        actions.openSession(bot.blocked.roomId ?? bot.id);
       } }, t("Open chat")) : null
     )),
     missing.length === 0 && needsModel ? (0, import_react88.createElement)(
@@ -89118,7 +89138,7 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
       return compact2("Continue", () => void run2(() => actions.resumeRoomPause(item.roomId)), busy);
     // The chat's own failure card holds every fix (a key, a sign-in, another model).
     case "blocked":
-      return compact2("Retry", () => void run2(() => actions.resume(item.botId)), busy);
+      return compact2("Retry", () => void run2(() => actions.resume(item.botId, { sessionId: item.sessionId, roomId: item.roomId })), busy);
     case "learning": {
       const proposal = (roster.learning?.[item.botId] ?? []).find((entry) => entry.id === item.ref);
       return proposal ? (0, import_react112.createElement)(ProposalCard, { proposal, actions, onFailure: () => {
