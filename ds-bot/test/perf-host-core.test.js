@@ -676,6 +676,59 @@ test('secrets.js deterministic barriers: own in-flight rename skips false reload
   })
   assert.equal(envAfterRollback.DSH_SECRET_KEPT_KEY, undefined)
   assert.equal(envAfterRollback.DSH_SECRET_SURVIVOR_KEY, 'survivor-value-7777')
+
+  // Case 5: External deletion (ENOENT) between own rename and continuation must NOT collide
+  // with seenStamp sentinel (null vs ''), so the next read clears deleted keys.
+  readOnlyReason = undefined
+  holdNextRename = true
+  const published5 = new Promise((resolve) => { renamePublishedResolve = resolve })
+  const write5 = rt.secretEndpoint('secret-set', { name: 'TOKEN_DEL', value: 'delete-me-5555' })
+  await published5
+  unlinkSync(secretsPath)
+  releaseRenameResolve()
+  await write5
+  const envAfterDelete = registeredShellEnv.resolve({
+    agent: { id: 'a' },
+    arguments: { command: 'echo $DSH_SECRET_TOKEN_DEL $DSH_SECRET_TOKEN_EXT' },
+  })
+  assert.equal(envAfterDelete.DSH_SECRET_TOKEN_DEL, undefined, 'deleted secrets.json must invalidate cached keys')
+  assert.equal(envAfterDelete.DSH_SECRET_TOKEN_EXT, undefined)
+  assert.equal(rt.secretsView().length, 0)
+
+  // Case 6: Pre-write lease loss (call 1) while rt.readOnly() is still undefined but
+  // rt.teamWriteAccess() is undefined must set syncPending and NOT clear it early before
+  // write access returns.
+  let writeAccess2 = { epoch: 1 }
+  rt2.teamWriteAccess = () => writeAccess2
+  rt2.assertTeamWriteLease = () => {
+    if (writeAccess2 === undefined) throw Object.assign(new Error('pre-write lease lost'), { code: 'ELOCKLOST' })
+  }
+  await rt2.secretEndpoint('secret-set', { name: 'PRE_FAIL_KEY', value: 'pre-fail-value-6666' })
+  writeAccess2 = undefined
+  // Reject synchronously at the first assertTeamWriteLease before any file write starts.
+  await assert.rejects(
+    rt2.secretEndpoint('secret-set', { name: 'ANOTHER_KEY', value: 'another-value-6666' }),
+    /pre-write lease lost/,
+  )
+  // Resolve while another host holds the lock but has not yet written secrets.json: syncPending must stay sticky.
+  assert.equal(
+    shellEnv2.resolve({ agent: { id: 'a' }, arguments: { command: 'echo $DSH_SECRET_PRE_FAIL_KEY' } }).DSH_SECRET_PRE_FAIL_KEY,
+    'pre-fail-value-6666',
+  )
+  // External host now revokes PRE_FAIL_KEY, and this host regains write access without any onStoreSync call.
+  const revTmp = `${secretsPath2}.rev6.${Date.now()}.tmp`
+  writeFileSync(revTmp, JSON.stringify({
+    version: 1,
+    secrets: [{ name: 'STAY_KEY', value: 'stay-value-6666', purpose: 'stay', scope: 'all', createdAt: 6, updatedAt: 6 }],
+  }, null, 2))
+  fs.renameSync(revTmp, secretsPath2)
+  writeAccess2 = { epoch: 2 }
+  const envAfterPreFail = shellEnv2.resolve({
+    agent: { id: 'a' },
+    arguments: { command: 'echo $DSH_SECRET_PRE_FAIL_KEY' },
+  })
+  assert.equal(envAfterPreFail.DSH_SECRET_PRE_FAIL_KEY, undefined, 'pre-write lease loss must keep syncPending sticky until write access returns')
+  assert.equal(rt2.secretsView().some(item => item.name === 'STAY_KEY'), true)
 })
 
 test('channel.js forwards AbortSignal to computerEndpoint and bounds staged images with cleanup on dispose', async (t) => {

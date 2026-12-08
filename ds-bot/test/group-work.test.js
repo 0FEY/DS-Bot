@@ -1796,7 +1796,7 @@ test('a progress line through postToRoom does not re-hint a member already woken
   // Stop the round instead of waiting for the child it opened: the anchor is already written,
   // and the line below needs no round running.
   first.cancel()
-  await loopTurn(100)
+  await waitRound(first, 'the cancelled round goes quiet')
 
   // A progress line posted after the round closed lands through postToRoom. Its exchange really
   // called Tester, so the @ in it asks for nothing and must not be explained.
