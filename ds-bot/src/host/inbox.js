@@ -10,6 +10,8 @@
 //   suggest — proposals that stop nothing.
 // Inside a group the item that has waited longest comes first.
 
+import { groupBlockSession } from './store.js'
+
 export const INBOX_GROUPS = ['decide', 'fix', 'suggest']
 const GROUP_OF = {
   approval: 'decide', question: 'decide', view: 'decide', secret: 'decide', connector: 'decide', mail: 'decide',
@@ -160,7 +162,12 @@ export function install(rt) {
     const catalogKnown = (rt.cachedCatalog?.() ?? []).length > 0
     for (const bot of Object.values(state.bots ?? {})) {
       if (bot.blocked != null) {
-        add('blocked', bot.id, bot.blocked.at, { botId: bot.id, sessionId: rt.chatOf?.(bot.id) }, {
+        const { roomId } = bot.blocked
+        const sessionId = roomId === undefined ? (rt.chatOf?.(bot.id) ?? bot.blocked.sessionId) : groupBlockSession(state.rooms, bot.id, bot.blocked)
+        if (roomId !== undefined && sessionId === undefined) continue
+        // The DM repair action has always followed its current part.
+        const target = roomId === undefined ? { sessionId } : { sessionId, roomId }
+        add('blocked', bot.id, bot.blocked.at, { botId: bot.id, ...target }, {
           text: String(bot.blocked.code ?? ''),
           ...(bot.blocked.status !== undefined ? { status: bot.blocked.status } : {}),
           ...(bot.blocked.provider ? { provider: String(bot.blocked.provider) } : {}),

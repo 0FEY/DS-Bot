@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 import { installMiniDom } from './mini-dom.mjs'
+import { mountSelectionRange, selectionEdges, selectionForEdge, selectionStyles } from './text-selection-fixtures.mjs'
 
 const nodeRequire = createRequire(import.meta.url)
 const React = nodeRequire('react')
@@ -16,6 +17,7 @@ const entryCode = `
   export { UserMessageText, splitUserMessageBlocks, copyableUserText } from './ui/src/user-text.js'
   export { Composer } from './ui/src/composer-area.js'
   export { TextSelectionOverlay } from './ui/src/chat.js'
+  export { ChatRows } from '../ds-bot/src/client/cells.js'
 `
 
 const { outputFiles } = await build({
@@ -105,7 +107,7 @@ sandbox.self = sandbox
 sandbox.module.exports = sandbox.exports
 runInNewContext(outputFiles[0].text, sandbox)
 
-const { UserMessageText, splitUserMessageBlocks, copyableUserText, Composer, TextSelectionOverlay } = sandbox.module.exports
+const { UserMessageText, splitUserMessageBlocks, copyableUserText, Composer, TextSelectionOverlay, ChatRows } = sandbox.module.exports
 
 function createFreshBundleExports() {
   const fresh = { ...sandbox, module: { exports: {} }, exports: {} }
@@ -313,6 +315,107 @@ test('Composer stages AGY-style quote/annotation chips without dumping raw > int
   }
 })
 
+const replyBody = [
+  `A long explanation ${'with more details '.repeat(16)}`.trimEnd(),
+  '',
+  '```js',
+  '  if (a > b) send(a)',
+  '```',
+  'End of the message.',
+].join('\n')
+
+for (const inGroup of [false, true]) {
+  test(`hover Reply stages and sends the same quotes as selection in ${inGroup ? 'a rolled group' : 'a private chat'}`, async () => {
+    window.localStorage.clear()
+    const sessionId = inGroup ? 'room-reply-part2' : 'writer-reply-part2'
+    const bot = { id: 'writer-reply', name: 'Writer', color: 'gray', parts: ['writer-reply', sessionId] }
+    const room = inGroup ? { id: 'room-reply', sessionId, name: 'Review room', parts: ['room-reply', sessionId] } : undefined
+    const roster = {
+      byId: inGroup ? { [bot.id]: bot } : { [sessionId]: bot },
+      bots: [bot],
+      roomsById: room ? { [sessionId]: room } : {},
+      prefs: {},
+    }
+    const items = [
+      { kind: inGroup ? 'post' : 'bot', botId: bot.id, text: replyBody, texts: [replyBody], sessionId: room?.id ?? bot.id, seq: 7 },
+      { kind: 'post', botId: bot.id, text: '', files: [{ path: 'report.txt' }], seq: 8 },
+      { kind: 'post', botId: bot.id, text: ' \n ', seq: 9 },
+    ]
+    const insertQuoteRef = { current: undefined }
+    const sent = []
+    const sentTo = []
+    function Conversation() {
+      const [quote, setQuote] = React.useState(null)
+      const token = React.useRef(0)
+      const useUi = pick => pick({ quote, reactions: {} })
+      const useRoster = pick => pick(roster)
+      const actions = {
+        speech: () => undefined,
+        canReferenceChat: () => false,
+        quote: (target, text) => {
+          sentTo.push([target, text])
+          setQuote({ sessionId: target, text, token: ++token.current })
+        },
+        clearQuote: value => setQuote(current => current?.token === value ? null : current),
+      }
+      return React.createElement(React.Fragment, null,
+        React.createElement(ChatRows, { items, sessionId, roster, actions, useUi }),
+        React.createElement(Composer, { sessionId, insertQuoteRef, actions, useUi, useRoster, onSend: async text => { sent.push(text) } }))
+    }
+
+    const makeView = () => mountDom(React.createElement(Conversation))
+    let view = makeView()
+    try {
+      const textarea = view.host.querySelector('textarea')
+      const carets = []
+      textarea.setSelectionRange = (start, end) => { carets.push([start, end]) }
+      const replyButtons = view.host.querySelectorAll('[aria-label="Reply"]')
+      assert.equal(replyButtons.length, 1, 'attachment-only and whitespace-only rows do not offer Reply')
+      const reply = replyButtons[0]
+      reply.focus()
+      await React.act(async () => clickEl(reply))
+      assert.equal(textarea.value, '', 'Reply never writes markdown into the input')
+      assert.ok(view.host.querySelector('.dsb-quote-rail'))
+      assert.equal(view.host.querySelectorAll('.dsb-quote-chip').length, 1)
+      assert.equal(document.activeElement, textarea)
+      assert.deepEqual(carets.at(-1), [0, 0])
+
+      const body = 'Keep this draft'
+      await React.act(async () => reactProps(textarea).onChange({ target: { value: body, selectionStart: 2 } }))
+      reply.focus()
+      await React.act(async () => clickEl(reply))
+      assert.equal(textarea.value, body)
+      assert.equal(document.activeElement, textarea)
+      assert.deepEqual(carets.at(-1), [body.length, body.length])
+      assert.equal(view.host.querySelectorAll('.dsb-quote-chip').length, 2, 'each click appends a removable quote')
+      assert.deepEqual(sentTo, [[sessionId, replyBody], [sessionId, replyBody]])
+
+      view.unmount()
+      view = makeView()
+      assert.equal(view.host.querySelector('textarea').value, body)
+      assert.equal(view.host.querySelectorAll('.dsb-quote-chip').length, 2, 'both quotes survive a remount')
+      await React.act(async () => clickEl(view.host.querySelector('.dsb-send')))
+      assert.equal(sent.length, 1)
+      assert.equal(view.host.querySelectorAll('.dsb-quote-chip').length, 0)
+      assert.ok(sent[0].includes('>   if (a > b) send(a)'))
+      assert.ok(sent[0].includes('> End of the message.'), 'no 200-character truncation')
+      const parsed = splitUserMessageBlocks(sent[0])
+      assert.equal(parsed.filter(block => block.kind === 'quote').length, 2)
+      assert.equal(parsed.at(-1).text, body)
+
+      await React.act(async () => {
+        insertQuoteRef.current(replyBody)
+        insertQuoteRef.current(replyBody)
+        reactProps(view.host.querySelector('textarea')).onChange({ target: { value: body, selectionStart: 2 } })
+      })
+      await React.act(async () => clickEl(view.host.querySelector('.dsb-send')))
+      assert.deepEqual(sent, [sent[0], sent[0]], 'send payload matches the selection quote path')
+    } finally {
+      view.unmount()
+    }
+  })
+}
+
 test('TextSelectionOverlay shows floating Copy/Quote/Annotate bar and preserves native right-click menu', async () => {
   copiedValues.length = 0
   const inserted = []
@@ -330,7 +433,9 @@ test('TextSelectionOverlay shows floating Copy/Quote/Annotate bar and preserves 
     toString: () => selected,
     getRangeAt: () => ({
       startContainer: bubble.firstChild,
+      startOffset: 8,
       endContainer: bubble.firstChild,
+      endOffset: bubble.firstChild.data.length,
       getBoundingClientRect: () => ({ left: 120, right: 260, top: 180, bottom: 202, width: 140, height: 22 }),
     }),
     removeAllRanges: () => { selected = '' },
@@ -397,6 +502,40 @@ test('TextSelectionOverlay shows floating Copy/Quote/Annotate bar and preserves 
     container.remove()
   }
 })
+
+for (const edge of selectionEdges) {
+  test(`last-line selection ${edge.name}`, async () => {
+    const { container, range, start, end } = mountSelectionRange(document, edge)
+    for (const [selector, property, value] of selectionStyles) {
+      for (const node of container.querySelectorAll(selector)) node.style.setProperty(property, value)
+    }
+    const previousSelection = window.getSelection
+    window.getSelection = () => selectionForEdge(edge, range)
+    const view = mountDom(React.createElement(TextSelectionOverlay, {
+      sessionId: 's1',
+      containerRef: { current: container },
+      insertQuoteRef: { current: () => true },
+      canQuote: true,
+      actions: { reportError() {} },
+      useRoster: select => select({ byId: { s1: { id: 'bot-1' } }, roomsById: {} }),
+    }))
+    try {
+      if (edge.visibility) {
+        const child = container.querySelector('[data-visibility-probe]')
+        assert.equal(window.getComputedStyle(child).visibility, edge.visibility)
+      }
+      await React.act(async () => { document.dispatchEvent(makeEvent('mouseup', { button: 0 })) })
+      const labels = Array.from(document.body.querySelectorAll('.bt-selection-action'), button => button.getAttribute('aria-label'))
+      assert.deepEqual(labels, edge.hidden ? [] : edge.copyOnly ? ['Copy'] : ['Copy', 'Quote', 'Annotate'])
+      assert.equal(range.startContainer, start, 'the selection start stays in place')
+      assert.equal(range.endContainer, end, 'the selection end stays in place')
+    } finally {
+      view.unmount()
+      window.getSelection = previousSelection
+      container.remove()
+    }
+  })
+}
 
 test('an acknowledgment while away preserves an identical replacement quote', async () => {
   window.localStorage.clear()

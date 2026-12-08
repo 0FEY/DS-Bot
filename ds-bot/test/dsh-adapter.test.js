@@ -1987,6 +1987,11 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     )
     assert.equal(agent.inbox.nextTurn.length, 0, 'both parked deliveries were admitted exactly once')
     assert.equal(rt.hasActiveWorkClaim('w-shared-2'), true, 'the second delivery now owns the Session claim')
+    const deliverySource = work => ({ coordWorkId: work.workId, coordClaimToken: work.claimToken, coordDeliveryKey: work.activeDeliveryKey })
+    rt.settleUnadmittedDelivery('sess-shared', 1, deliverySource(works[0]))
+    assert.equal(rt.hasActiveWorkClaim('w-shared-2'), true, 'a late cancellation cannot release the replacement Session claim')
+    rt.settleUnadmittedDelivery('sess-shared', 2, deliverySource(works[1]))
+    assert.equal(rt.coordDb.getWork('w-shared-2').status, 'stopped', 'the exact unadmitted work reaches its terminal outcome')
     ctx.dispose()
   })
 

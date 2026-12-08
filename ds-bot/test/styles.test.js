@@ -212,6 +212,14 @@ test('the tools toolbar keeps its own stacking context for the hover bridge', ()
   assert.match(css, /\.bt-tools::after\{[^}]*z-index:-1/)
 })
 
+test('message hover bridges stay within the active gutter and the flat gap', () => {
+  const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
+  assert.match(css, /\.bt-msg:is\(:hover,:has\(\+\.bt-utime:hover\)\):not\(\.bt-exchange \*\)>\.bt-msg-line:has\(>\.bt-tools\)::after\{[^}]*inset:0 auto 0 100%;width:82px/)
+  assert.match(css, /\.bt-astack>\.bt-msg:has\(\+\.bt-utime:hover\)>\.bt-msg-line>\.bt-tools\{opacity:1;visibility:visible\}/)
+  assert.match(css, /\.bt-tools::after\{[^}]*inset:-2px 0 auto;height:2px;z-index:-1/)
+  assert.match(css, /@media \(hover:hover\)\{[^}]*body\[data-bt-layout=flat\] \.bt-tools::after\{content:""\}/)
+})
+
 test('the flat toolbar hangs below reactions instead of covering them', () => {
   const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
   assert.match(css, /body\[data-bt-layout=flat\] \.bt-msg\{position:relative\}/)

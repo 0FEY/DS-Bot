@@ -6,7 +6,7 @@ import * as Haptics from 'expo-haptics'
 import { downloadFile } from '../team/file-download'
 import { PreviewError, fileTarget, previewFormat, readFilePreview, type FilePreview, type FileRef } from '../team/file-preview.ts'
 import { shareFile } from '../team/share-file'
-import type { Agent, Approval, Bot, Question, Room } from '../connection.ts'
+import type { Agent, Approval, Bot, Room } from '../connection.ts'
 import { createChatCache, createChatHistory, refreshChatHistory, roomHeadPart } from '../team/chat-cache.ts'
 import { connectorCanConnectOnMobile } from '../team/connectors.ts'
 import { onPrefsChange, peekPrefs, readPrefs } from '../store.ts'
@@ -31,7 +31,7 @@ import { DocumentView } from './chat/document-view'
 import { Actions, Item, PhotoViewer, PhotoViewerCtx, type ChatItem, type ImageRef } from './chat/items.tsx'
 import { bumpMarkdownImageCache } from './chat/markdown.tsx'
 import { isComputerHandoff } from '../../../ds-bot/src/shared/mark-states.js'
-import { ownWorkOf, workMarkState } from '../team/mark-state.ts'
+import { directChatBlock, ownWorkOf, workMarkState } from '../team/mark-state.ts'
 
 // Feed events refresh the chat as things happen; the poll only catches what a
 // dropped event missed, so it runs rarely.
@@ -572,7 +572,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   const tailCards = [
     ...(fileError !== null ? [{ key: 'file-error', title: t('Error'), body: <Text accessibilityRole="alert" style={[type.small, { color: p.danger }]}>{fileError}</Text> }] : []),
     ...(page !== null && loadError !== null ? [{ key: 'chat-error', title: t('Error'), body: <Text accessibilityRole="alert" style={[type.small, { color: p.danger }]}>{loadError}</Text> }] : []),
-    ...(bot?.blocked != null ? [{ key: 'blocked', title: '', raw: true, body: <BlockedCard bot={bot} p={p} /> }] : []),
+    ...(bot && directChatBlock(bot) !== undefined ? [{ key: 'blocked', title: '', raw: true, body: <BlockedCard bot={bot} p={p} /> }] : []),
     ...(computerState.show ? [{ key: 'computer-use', title: '', raw: true, body: <ComputerCards bot={bot} room={room} p={p} /> }] : []),
     ...jumpCards,
     ...pendingTailCards({
