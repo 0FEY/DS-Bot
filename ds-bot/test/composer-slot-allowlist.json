@@ -15,7 +15,9 @@
     },
     "desktopComposerRoot": {
       "component:Composer": 1,
-      "component:MemoSubagentReadOnlyBar": 1
+      "component:MemoSubagentReadOnlyBar": 1,
+      "dock:member:component:MemoMemberDock": 1,
+      "dock:queue:component:MemoDesktopQueueDock": 1
     },
     "desktopComposerWrap": {
       "component:ComposerMenu": 1,
@@ -28,7 +30,9 @@
       "usage:Nothing": 1
     },
     "dshInputDock": {
-      "queue:PluginTail": 1
+      "bot-members:MemberDock": 1,
+      "bot-tail:PluginTail": 1,
+      "queue:SessionQueueDock": 1
     }
   },
   "forbiddenLegacy": {}

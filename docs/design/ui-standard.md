@@ -288,14 +288,19 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 
 1. **对话区里的是 Deep View。** 待处理的新卡种加进 `transcript-tail.js` 的 `RequestTail`，插件和桌面端一起生效。
 2. **状态、进度、通知在灵动岛。** 一句话的短结果用岛下方的 toast。
-3. **输入框上方什么都不放。** 不放 Dock、状态条、胶囊、提示或卡片。粘贴折叠块和附件画在输入框里面。
+3. **输入框上方不加新东西。** 不加 Dock、状态条、胶囊、提示或卡片。粘贴折叠块和附件画在输入框里面。
 
-缺形式就给 Deep View 或灵动岛加一种新形式。不另造卡片组件，不新开挂载点。
+只有两个例外，它们本来就在输入框上方，也不是卡片：
+
+- **群成员状态行**（`member-status.js` 的 `MemberDock`）：聊天底部显示谁在做什么。
+- **排队消息**（`queue-dock.js`）：还没发出去的消息，贴着输入框。
+
+不增加第三个例外。缺形式就给 Deep View 或灵动岛加一种新形式。不另造卡片组件，不新开挂载点。
 
 | 交互族 | 唯一载体模块 | 导出组件 |
 |---|---|---|
 | **顶部弹窗 / 通知 / 状态胶囊** | `ui/island.js` | `DynamicIsland`、`IslandNotice`、`IslandPod`、`IslandPanel`、`IslandPager` |
-| **对话区里的一切框（请求 / 审批 / 确认 / 表单 / 排队 / 发送失败 / 完成态）** | `ui/deep-view.js`（`deep-view-blueprint.js` 接入 show_view 蓝图） | **`DeepView`**：全产品唯一卡片，只有一种外观。show_view、提问、审批、密钥、连接器、交接、应用授权、暂停、学习提案、经典计划/提问、配 Key、排队消息、发送失败都走它。卡片要么在发起它的工具调用下，要么在对话末尾；`settled` 是完成态。缺能力就扩展 `DeepView`，不另造卡片 |
+| **对话区里的一切框（请求 / 审批 / 确认 / 表单 / 发送失败 / 完成态）** | `ui/deep-view.js`（`deep-view-blueprint.js` 接入 show_view 蓝图） | **`DeepView`**：全产品唯一卡片，只有一种外观。show_view、提问、审批、密钥、连接器、交接、应用授权、暂停、学习提案、经典计划/提问、配 Key、发送失败都走它。卡片要么在发起它的工具调用下，要么在对话末尾；`settled` 是完成态。缺能力就扩展 `DeepView`，不另造卡片 |
 | **工具审批 / 应用授权** | `approval-card.js` | `ToolApprovalCard`、`AppAccessCard`（都直接走 `DeepView` 统一卡片壳与底部按钮条，风格完全一致）：默认内嵌在发起审批的工具调用下（与提问、视图、密钥卡一致），群灵动岛、成员详情、收件箱、后台任务及隐藏轮次兜底共用同一张卡 |
 | **工具折叠行** | `ui/deep-view.js` | `DeepViewRow` |
 | **连续与分档滑块** | `ui/slider.js` | `Slider`（内置弹簧轨迹、键盘、拖拽与重置） |
@@ -309,7 +314,7 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 - **设置总控台**（详见 [设置总控台](../plans/2026-11-22-settings-console.md)）：左侧 212px 分组导航 + 顶部搜索触发（`⌘K` / `Ctrl+K` 唤起 `SettingsPalette`）；默认打开 **Overview** 概览页；多子页大类在同一滚动页内以顶部锚点跳转；**Appearance** 带实时预览；页内统一采用「分区标题 `h3` + `.bt-set-card` + `.bt-set-row`」结构。
 - **连接器页**：搜索 + 自定义入口 + 已连接计数，分类胶囊与两列网格卡片；未连接图标置灰，首次连接成功时褪色转彩、图标轻弹并掠过一道淡光（打开页面时已连接行不重复播动画）。
 - **右侧面板**：详情（320px）与浏览器（默认 520px，可拖）共用右栏；顶部 52px 标签条与左栏顶行、中栏顶部胶囊共享同一水平中轴线（`y = 26px`），配 `useGlide` 滑块，依次放 Bot 详情、任务标签、浏览器页签与侧边对话页签。
-- **顶部胶囊（灵动岛）**：高 40 胶囊，承载当前会话身份、记忆更新通知、后台任务进度、会话待办清单（`TodoIslandPod`）、经典模式目标状态（`ClassicGoalIslandPod`）、群/成员工作状态（`MemberWorkIslandPod`）与待审批/追问展开（支持卡片左右切换）；严禁在输入框上方新增状态或进度 Dock（由 `ui-architecture-guard` 门禁按零存量拦截）。
+- **顶部胶囊（灵动岛）**：高 40 胶囊，承载当前会话身份、记忆更新通知、后台任务进度、会话待办清单（`TodoIslandPod`）、经典模式目标状态（`ClassicGoalIslandPod`）、Bot 之间的暂停待决定（`WorkPauseIslandPod`，展开后仍是 Deep View）与待审批/追问展开（支持卡片左右切换）；严禁在输入框上方新增状态或进度 Dock（由 `ui-architecture-guard` 门禁按零存量拦截）。
 - **侧栏**：支持折叠分组（微缩角色簇与待处理状态透出）、拖拽归组、88px 窄栏吸附与置顶图钉；无单 Bot 会话切换列表。
 - **对话与反馈**：气泡圆角 12（连续堆叠内侧圆角 4）、输入框最小高 44 圆角 22、动作行高 36、长回复阅读胶囊 `.bt-reading` 高 28；报错按位置分流为行内 `.bt-error`、全局 `.bt-toast` 与空状态 `.bt-empty`。
 
@@ -343,4 +348,4 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 | 2026-11-28 | 统一交互载体与架构门禁 | 在 `ds-bot/src/client/ui/` 沉淀 6 类产品级唯一交互载体（灵动岛、卡片、滑块、对话框、弹出菜单、基础控件），插件与桌面端全面收口并新增 `ui-architecture-guard` CI 门禁 |
 | 2026-12-05 | 卡片只剩一个：`ViewCard` | show_view 蓝图改为在与提问、审批、密钥等同一个卡片外框里画内容；`ActionCard` / `SettledCard` / 手写 `.bt-q` 外框 / 私有卡片壳全部收进 `ViewCard`，门禁按「零存量」拦截第二种卡片；工具审批与应用授权在所有入口共用 `approval-card.js` |
 | 2026-12-05 | 待办清单与经典目标收口进灵动岛 | 移除输入框上方的 `TodoDock` / `ClassicGoalDock`，改为灵动岛内 `TodoIslandPod` / `ClassicGoalIslandPod`（复用 `IslandPod` + `IslandPanel`），并在 `ui-architecture-guard` 增设 `composerStatusDocks` 零存量门禁 |
-| 2026-12-07 | 输入框上方清空，卡片改名 Deep View | `ViewCard` / `CardShell` 改名 `DeepView` / `DeepViewRow`（工具名仍是 `show_view`）；删除 `CardDock` 与 `raised` 外观，待处理卡、排队消息、发送失败统一到对话末尾；命令结果与输入报错改为顶部 toast；门禁把输入框区域的白名单收到只剩输入框本身。此条取代 2026-12-05 中「`raised` 进 Dock」的做法 |
+| 2026-12-07 | 卡片改名 Deep View，输入框上方收口 | `ViewCard` / `CardShell` 改名 `DeepView` / `DeepViewRow`（工具名仍是 `show_view`）；删除 `CardDock` 与 `raised` 外观，待处理卡、发送失败统一到对话末尾；Bot 之间的暂停进灵动岛；命令结果与输入报错改为顶部 toast；输入框上方只保留群成员状态行与排队消息两个例外，门禁白名单按此封闭。此条取代 2026-12-05 中「`raised` 进 Dock」的做法 |

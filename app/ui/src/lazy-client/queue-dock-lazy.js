@@ -1,4 +1,4 @@
-// Desktop-only lazy wrapper for queue-card.js (~13 KB): only downloads when queued rows exist.
+// Desktop-only lazy wrapper for queue-dock.js (~13 KB): only downloads when queued rows exist.
 import { createElement as h, Suspense, useRef } from 'react'
 import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
 
@@ -10,12 +10,12 @@ export const queueRowText = content => (Array.isArray(content)
   : '')
 
 const loadMod = createChunkLoader(
-  () => import('../queue-card.js'),
-  /\/queue-card(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+  () => import('../queue-dock.js'),
+  /\/queue-dock(?:-[^/?#]+)?\.js(?:$|[?#])/i,
 )
-const LazyDesktopQueueTail = createRetryableLazy(loadMod, m => m.DesktopQueueTail)
+const LazyDesktopQueueDock = createRetryableLazy(loadMod, m => m.DesktopQueueDock)
 
-export function DesktopQueueTail(props) {
+export function DesktopQueueDock(props) {
   const everActiveRef = useRef(false)
   const { sessionId, useSessionQueues, pendingQueue = EMPTY_ROWS } = props
   const hasQueued = useSessionQueues?.(map => {
@@ -24,5 +24,5 @@ export function DesktopQueueTail(props) {
   }) ?? false
   if (hasQueued || pendingQueue.length > 0) everActiveRef.current = true
   if (!everActiveRef.current) return null
-  return h(Suspense, { fallback: null }, h(LazyDesktopQueueTail, props))
+  return h(Suspense, { fallback: null }, h(LazyDesktopQueueDock, props))
 }

@@ -20,7 +20,7 @@ import {
 import { formatClassicFileMention } from './composer-menus.js'
 import { revokeUrl } from './failed-send-bar.js'
 import { ChatErrorBoundary } from './error-boundary.js'
-import { queueRowText } from './queue-card.js'
+import { queueRowText } from './queue-dock.js'
 import { createClassicSessionData } from './classic-session-data.js'
 import { ChatTail } from './chat-tail.js'
 import { ClassicPromptTrace, ClassicSessionBar, ClassicStatsFooter, useClassicTab } from './classic-session-ui.js'
@@ -737,9 +737,6 @@ export function Chat({ sessionId, team, registry, classic = false, sessionContro
     isClassic,
     readOnly,
     viewingSubagent,
-    dmWriting,
-    pendingQueue,
-    onWithdraw,
     actions,
     hooks,
   })
@@ -783,11 +780,14 @@ export function Chat({ sessionId, team, registry, classic = false, sessionContro
       activeSessionId,
       viewedSessionId,
       isRoom,
+      isClassic,
       name,
       locked,
       waitingForModel,
+      readOnly,
       viewingSubagent,
       dmWriting,
+      pendingQueue,
       composerRootRef: setComposerRootEl,
       addFilesRef,
       withdrawRef,
@@ -798,6 +798,7 @@ export function Chat({ sessionId, team, registry, classic = false, sessionContro
       runningRef,
       onSend: send,
       onStop,
+      onWithdraw,
       popSubagent,
       actions,
       hooks,

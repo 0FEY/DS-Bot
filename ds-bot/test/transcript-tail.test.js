@@ -13,15 +13,15 @@ const { outputFiles } = await build({
   plugins: [{
     name: 'cards',
     setup(bundler) {
-      const cards = /^\.\/(approval-card|btw|computer|connectors|error-boundary|handoff-card|learning-card|model-menu|queue-card|questions|secret-card|widget-cell|work-pause-card|memo)\.js$/
+      const cards = /^\.\/(approval-card|btw|computer|connectors|error-boundary|handoff-card|learning-card|model-menu|queue-dock|questions|secret-card|widget-cell|work-pause-card|memo)\.js$/
       bundler.onResolve({ filter: cards }, args => ({ path: args.path.slice(2), namespace: 'card' }))
       bundler.onLoad({ filter: /.*/, namespace: 'card' }, () => ({
         contents: `const none = () => null
           export const memo = fn => fn, wrapCellBoundary = node => node
           export const BtwTail = none, AppAccessTail = none, ComputerHandoffTail = none, ConnectorTail = none, MailTail = none
           export const HandoffTail = none, LearningTail = none, ModelChoiceTail = none, QuestionTail = none, SecretTail = none
-          export const WidgetTail = none, WorkPauseTail = none
-          export const SessionQueueTail = none, QuestionCard = none, ToolApprovalCard = 'approval-card'`,
+          export const WidgetTail = none
+          export const QuestionCard = none, ToolApprovalCard = 'approval-card'`,
         loader: 'js',
       }))
     },

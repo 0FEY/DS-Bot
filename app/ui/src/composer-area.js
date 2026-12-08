@@ -4,6 +4,7 @@ import { call } from '../../../ds-bot/src/client/api.js'
 import { ComposerPlus, ComposerVoice } from '../../../ds-bot/src/client/composer.js'
 import { chatOfSession, keepDraft, keepDraftText, readDraftQuotes, readDraftText, takeDraft } from '../../../ds-bot/src/client/draft-keep.js'
 import { lruGet, lruSet } from '../../../ds-bot/src/client/lru.js'
+import { MemberDock } from '../../../ds-bot/src/client/member-status.js'
 import { fileExtension, fileSizeText } from '../../../ds-bot/src/client/dsh-primitives.js'
 import { isImeComposing, runningEnterMode, sendsOnEnter, submitModeForKey } from '../../../ds-bot/src/client/enter-key.js'
 import { hostText, t } from '../../../ds-bot/src/client/i18n.js'
@@ -21,6 +22,8 @@ import { ClassicControls, ContextMeter } from './classic-controls.js'
 import { ClassicSessionFeedbackDialog } from './classic-feedback.js'
 import { ComposerMenu, activeComposerTrigger, applyTriggerText, buildComposerMenuItems, buildSlashCommands, resolveClassicCommand } from './composer-menus.js'
 import { ImageLightbox } from './image-lightbox.js'
+import { DesktopQueueDock } from './queue-dock.js'
+import { CardErrorBoundary } from './error-boundary.js'
 import {
   FailedSendBar,
   clearFailedSends,
@@ -70,6 +73,8 @@ const NO_OBJ_HOOK = selector => selector(EMPTY_OBJ)
 const NO_WORK_HOOK = selector => selector(EMPTY_WORK)
 const NO_SESSIONS_HOOK = selector => selector(EMPTY_SESSIONS)
 
+const MemoMemberDock = memo(MemberDock)
+const MemoDesktopQueueDock = memo(DesktopQueueDock)
 const MemoSubagentReadOnlyBar = memo(SubagentReadOnlyBar)
 
 export { clearFailedSends, pruneFailedSends }
@@ -709,7 +714,7 @@ export const Composer = memo(function Composer({
   const [commandNotice, setCommandNotice] = useState(null)
   const classicControlsRef = useRef(classicControls)
   classicControlsRef.current = classicControls
-  // Composer feedback is a toast: nothing is drawn above the input.
+  // Composer feedback is a toast, not a bar above the input.
   useEffect(() => {
     if (!error) return
     actions?.notice?.(error, { plain: true })
@@ -2554,18 +2559,22 @@ export const Composer = memo(function Composer({
         trailingControls)))
 })
 
-// Bottom area: the Composer and nothing above it. Cards and queued sends are drawn at the
-// end of the transcript (chat-tail.js). Isolated from the live streaming session
-// subscription so streaming tokens never re-render the composer.
+// Bottom area. Above the Composer there are exactly two things: the members' status capsule
+// and the user's queued sends. Request cards are drawn at the end of the transcript
+// (chat-tail.js). Isolated from the live streaming session subscription so streaming
+// tokens never re-render the composer.
 export const ComposerArea = memo(function ComposerArea({
   activeSessionId,
   viewedSessionId,
   isRoom,
+  isClassic,
   name,
   locked,
   waitingForModel,
+  readOnly,
   viewingSubagent,
   dmWriting,
+  pendingQueue,
   composerRootRef,
   addFilesRef,
   withdrawRef,
@@ -2576,6 +2585,7 @@ export const ComposerArea = memo(function ComposerArea({
   runningRef,
   onSend,
   onStop,
+  onWithdraw,
   popSubagent,
   actions,
   hooks,
@@ -2585,6 +2595,7 @@ export const ComposerArea = memo(function ComposerArea({
 }) {
   const useWork = hooks.useWork ?? NO_WORK_HOOK
   const useSessionQueues = hooks.useSessionQueues ?? NO_OBJ_HOOK
+  const useComputer = hooks.useComputer ?? NO_OBJ_HOOK
 
   const subagentContinuable = Boolean(viewingSubagent && viewingSubagent.mode === 'continuable')
   const subagentReadOnly = Boolean(viewingSubagent && !subagentContinuable)
@@ -2630,7 +2641,24 @@ export const ComposerArea = memo(function ComposerArea({
       ? t('Pick a model and {name} can start.', { name })
       : name ? t('Message {name}', { name }) : t('Message')
 
+  const dock = (dockName, element) => h(CardErrorBoundary, {
+    name: `dock:${dockName}`,
+    resetKey: composerSessionId,
+    actions,
+  }, element)
+
   return h('div', { ref: composerRootRef, className: 'dsb-composer-root' },
+    !viewingSubagent ? dock('member', h(MemoMemberDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useWork, useComputer, actions })) : null,
+    !subagentReadOnly ? dock('queue', h(MemoDesktopQueueDock, {
+      sessionId: composerSessionId,
+      running,
+      readOnly,
+      useSessionQueues,
+      pendingQueue,
+      actions,
+      classic: isClassic,
+      onWithdraw,
+    })) : null,
     subagentReadOnly
       ? h(MemoSubagentReadOnlyBar, { onBack: popSubagent })
       : h(Composer, {

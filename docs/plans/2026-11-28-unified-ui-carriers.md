@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 
-> Superseded in part on 2026-12-07. The card carriers are now `DeepView` and `DeepViewRow` in `ui/deep-view.js`, and `CardDock` is gone: nothing is drawn above the input. The current rules are in [../design/ui-standard.md](../design/ui-standard.md) section 10.
+> Superseded in part on 2026-12-07. The card carriers are now `DeepView` and `DeepViewRow` in `ui/deep-view.js`, and `CardDock` is gone: no card is drawn above the input (only the group-member status line and queued messages stay there). The current rules are in [../design/ui-standard.md](../design/ui-standard.md) section 10.
 
 ## Problem
 

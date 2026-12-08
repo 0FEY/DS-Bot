@@ -8,7 +8,7 @@ import { ActivityIndicator } from './activity-row.js'
 import { clockLabel, EarlierParts, newDividerIn, openingTurn, unseenSince } from './cells.js'
 import { GoalIsland, goalView } from './goal.js'
 import { LearningIslandPod, usePendingLearning } from './learning-card.js'
-import { ApprovalIslandPod, MemberWorkIslandPod, memberWorkModel, roomApprovals } from './member-status.js'
+import { ApprovalIslandPod, roomApprovals } from './member-status.js'
 import { Modal } from './dsh-primitives.js'
 import { OverlayBoundary } from './overlay-boundary.js'
 import { hasActiveTodos, TodoIslandPod } from './todo-island.js'
@@ -16,6 +16,7 @@ import { approvalCardKey } from './approval-match.js'
 import { EarlierUserAttachments } from './user-message.js'
 import { IslandNotice, IslandPod } from './ui/island.js'
 import { viewBottom } from './motion.js'
+import { usePausedWork, WorkPauseIslandPod } from './work-pause-card.js'
 import { t } from './i18n.js'
 
 // -------------------------------------------------------------------------
@@ -209,38 +210,7 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
     }
     return []
   }, [room, bot, workApprovalsKey, computerAsksKey, roster, shownCardsSession, shownCardsPart])
-  // The member-work pod needs only the slices of work that belong here: this room's
-  // entries and approvals, or the groups this Bot works in. Selecting them as JSON
-  // keeps unrelated group work from redrawing the header.
-  const memberWorkKey = useWork?.((work) => {
-    if (room) {
-      return JSON.stringify({
-        rooms: { [room.id]: work?.rooms?.[room.id] ?? [] },
-        approvals: (work?.approvals ?? []).filter(entry => entry.roomId === undefined || entry.roomId === room.id),
-      })
-    }
-    if (bot) {
-      const rooms = {}
-      for (const [roomId, entries] of Object.entries(work?.rooms ?? {})) {
-        const mine = (entries ?? []).filter(entry => entry.botId === bot.id)
-        if (mine.length > 0) rooms[roomId] = mine
-      }
-      return JSON.stringify({
-        bots: work?.bots?.[bot.id] === undefined ? {} : { [bot.id]: work.bots[bot.id] },
-        rooms,
-        approvals: [],
-      })
-    }
-    return ''
-  }) ?? ''
-  const memberWork = useMemo(() => (memberWorkKey ? JSON.parse(memberWorkKey) : null), [memberWorkKey])
-  const memberComputer = useMemo(() => ({ asks: computerAsksKey ? JSON.parse(computerAsksKey) : {} }), [computerAsksKey])
   const view = goal ? goalView(goal, { roster, roomWork }) : null
-  const memberModel = !away && memberWork ? memberWorkModel(sessionId, roster, memberWork, memberComputer, {
-    approvalsMerged: room !== undefined && approvals.length > 0,
-    coveredFaces: room !== undefined ? (view?.faces ?? []).map(face => face.bot?.id).filter(Boolean) : [],
-  }) : null
-  const showMemberWork = memberModel !== null
   const goalShown = room !== undefined && !away && goal !== undefined
   const subjectId = bot?.id ?? room?.id ?? sessionId
   const detailsOpen = useUi(state => Boolean(state.details) && (state.details === sessionId || (roster.byId[state.details]?.id ?? roster.roomsById[state.details]?.id ?? state.details) === subjectId))
@@ -292,6 +262,8 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
   const useReadConn = useConnection ?? noConn
   const conn = useReadConn(state => state)
   const connStatus = conn && conn.status !== 'connected' ? conn.status : null
+  const paused = usePausedWork(sessionId, useRoster, useWork)
+  const showPaused = !away && paused.length > 0
   const learning = usePendingLearning(sessionId, useRoster)
   const showLearning = !away && Boolean(PendingLearning) && learning.proposals.length > 0
   const sessionTodos = useSessions(list => list.projectionsBySession?.[sessionId]?.values?.todos ?? list.byId?.[sessionId]?.projectionValues?.todos)
@@ -302,7 +274,8 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
   useEffect(() => {
     if (openExtraPod === 'learning' && !showLearning) setOpenExtraPod(null)
     else if (openExtraPod === 'todo' && !showTodos) setOpenExtraPod(null)
-  }, [openExtraPod, showLearning, showTodos])
+    else if (openExtraPod === 'pause' && !showPaused) setOpenExtraPod(null)
+  }, [openExtraPod, showLearning, showTodos, showPaused])
   useEffect(() => {
     if (goalOpen || goalCompose || approvalOpen) setOpenExtraPod(null)
   }, [goalOpen, goalCompose, approvalOpen])
@@ -319,12 +292,13 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
   }
   const learningOpen = openExtraPod === 'learning' && showLearning
   const todoOpen = openExtraPod === 'todo' && showTodos
+  const pauseOpen = openExtraPod === 'pause' && showPaused
   const extraPods = [
     connStatus ? { id: 'connection', node: h(ConnectionIslandPod, { status: connStatus, onReconnect }), open: false } : null,
-    showMemberWork ? {
-      id: 'member-work',
-      node: h(MemberWorkIslandPod, { model: memberModel, roster, actions }),
-      open: false,
+    showPaused ? {
+      id: 'pause',
+      node: h(WorkPauseIslandPod, { paused, roster, open: pauseOpen, onToggle: () => toggleExtraPod('pause'), actions }),
+      open: pauseOpen,
     } : null,
     showLearning ? {
       id: 'learning',
@@ -348,7 +322,7 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
       open: todoOpen,
     } : null,
   ].filter(Boolean)
-  const extraOpen = learningOpen || todoOpen
+  const extraOpen = learningOpen || todoOpen || pauseOpen
   const showIsland = showGoal || showApprovals || extraPods.length > 0
   // Once the last approval is answered, reset approvalOpen so future approvals
   // appear as a compact bar rather than popping straight into a 560px panel.

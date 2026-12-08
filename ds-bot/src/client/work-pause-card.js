@@ -1,10 +1,12 @@
 import { createElement as h, useId, useRef, useState } from 'react'
 import { t } from './i18n.js'
 import { DeepView } from './ui/deep-view.js'
+import { IslandPanel, IslandPod } from './ui/island.js'
 
 // -------------------------------------------------------------------------
-// Paused Bot-to-Bot work card: shown above the composer (and inside the Bot
-// exchange dialog) when a delegation or ask_back hit a loop checkpoint.
+// Paused Bot-to-Bot work: a delegation or ask_back hit a loop checkpoint. It is a state
+// of the team, so the open Bot's island carries it; the same card also stands in the
+// Bot exchange dialog and the Inbox.
 // Nothing is dropped: Continue runs the held call verbatim; Cancel closes it.
 
 const EMPTY = []
@@ -29,7 +31,7 @@ function reasonFor(work) {
   }
 }
 
-export function WorkPauseCard({ work, roster, actions, showViewChat = false }) {
+export function WorkPauseCard({ work, roster, actions, showViewChat = false, wrap = true }) {
   const [closed, setClosed] = useState(false)
   const busyRef = useRef(false)
   const titleId = useId()
@@ -49,6 +51,7 @@ export function WorkPauseCard({ work, roster, actions, showViewChat = false }) {
   }
 
   return h(DeepView, {
+    wrap,
     className: 'bt-work-pause',
     titleId,
     hidden: closed,
@@ -65,20 +68,28 @@ export function WorkPauseCard({ work, roster, actions, showViewChat = false }) {
   })
 }
 
-// Mounted in conversation.input.dock: surfaces paused Bot-to-Bot works involving the open Bot.
-export function WorkPauseTail({ sessionId, useRoster, useWork, actions }) {
+// The paused works that involve the open Bot.
+export function usePausedWork(sessionId, useRoster, useWork) {
   const roster = useRoster(value => value)
-  const paused = useWork(state => state.paused ?? EMPTY)
-  const bot = roster.byId[sessionId]
-  if (!bot || paused.length === 0) return null
-  const own = paused.filter(item => item.from === bot.id || item.to === bot.id)
-  if (own.length === 0) return null
-  return h('div', null, own.map(item => h(WorkPauseCard, {
-    key: item.id,
-    work: item,
-    roster,
-    actions,
-    inline: false,
-    showViewChat: true,
-  })))
+  const paused = useWork?.(state => state.paused ?? EMPTY) ?? EMPTY
+  const bot = roster.byId?.[sessionId]
+  return bot ? paused.filter(item => item.from === bot.id || item.to === bot.id) : EMPTY
+}
+
+export function WorkPauseIslandPod({ paused, roster, open, onToggle, actions }) {
+  if (paused.length === 0) return null
+  const nameOf = (id, fallback) => roster.byId[id]?.name ?? fallback ?? t('a Bot')
+  const [first] = paused
+  const label = t('Paused for your decision')
+  return h(IslandPod, {
+    dotTone: 'warn',
+    label,
+    meta: `${nameOf(first.from, first.fromName)} → ${nameOf(first.to, first.toName)}`,
+    count: paused.length,
+    open,
+    onClick: onToggle,
+    barClassName: 'bt-pause-island-bar',
+    panel: h(IslandPanel, { label, className: 'bt-pause-island-panel' },
+      paused.map(item => h(WorkPauseCard, { key: item.id, work: item, roster, actions, showViewChat: true, wrap: false }))),
+  })
 }

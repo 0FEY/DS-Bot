@@ -124,6 +124,15 @@ test('blocks anything new above the composer, duplicate approved tags, extra cla
   const deadAnchorViolations = evaluateComposerSlots(allowlist, withComposerArea(baseline, deadAnchor))
   assert.ok(deadAnchorViolations.some(v => v.includes('desktopComposerRoot') && v.includes('expected exact count 1, got 0')), `got: ${deadAnchorViolations}`)
 
+  // The two things above the composer go through `dock()`; the helper may add nothing.
+  const tamperedHelper = extractComposerAreaSlots(`
+    function ComposerArea() {
+      const dock = (n, el) => h(CardErrorBoundary, { name: n }, el, h(EvilBar, {}))
+      return h('div', { className: 'dsb-composer-root' }, h(Composer, {}))
+    }
+  `)
+  assert.equal(tamperedHelper.anchors.desktopDockHelper, 0)
+
   // 4. `IntoTranscript` is no free pass: anything else sent through it is named and blocked.
   const wrapperSneak = extractComposerAreaSlots(`
     export const Composer = memo(function Composer() {
@@ -218,7 +227,7 @@ test('blocks DSH slot bypasses: direct register/inject, computed properties, dyn
   const allowlist = readAllowlist()
   const baseline = scanComposerSlots()
 
-  const input = "shadow('conversation.input.dock', { id: 'queue' }, PluginTail)"
+  const input = "shadow('conversation.input.dock', { id: 'queue' }, SessionQueueDock)"
   const benign = `${input}; shadow('conversation.composer.dock', { id: 'btw' }, Nothing)`
   assert.deepEqual(evaluateComposerSlots(allowlist, withDsh(baseline, extractDshDocks(benign))), [])
 

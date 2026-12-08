@@ -41,7 +41,7 @@ const entryCode = `
   export { BtwCardView } from '../ds-bot/src/client/btw.js'
   export { SideChatView } from '../ds-bot/src/client/side-chat.js'
   export { hasEscapeLayer } from '../ds-bot/src/client/overlay-hooks.js'
-  export { QueueTail } from '../ds-bot/src/client/queue-card.js'
+  export { QueueDock } from '../ds-bot/src/client/queue-dock.js'
 `
 
 const { outputFiles } = await build({
@@ -175,7 +175,7 @@ const {
   BtwCardView,
   SideChatView,
   hasEscapeLayer,
-  QueueTail,
+  QueueDock,
 } = mod.exports
 
 const flush = async (ms = 20) => {
@@ -304,16 +304,16 @@ test('UserRow masks credentials in Bot chat and Classic session, supports per-se
     }
   }
 
-  // QueueTail fallback preview masks secrets without corrupting edit buffer.
+  // QueueDock fallback preview masks secrets without corrupting edit buffer.
   const queuedToken = join('npm_', '1234567890abcdefABCDEF1234567890abcd')
-  const qView = mountDom(React.createElement(QueueTail, {
+  const qView = mountDom(React.createElement(QueueDock, {
     useProjection: () => ({ 'next-turn': [{ id: 'q1', source: { kind: 'user' }, content: [{ type: 'text', text: `token ${queuedToken}` }] }] }),
     useSession: sel => sel({ pendingSubmissions: [], running: false }),
     updateQueue: async () => ({ ok: true }),
     actions: { reportError() {} },
   }))
   try {
-    assert.equal(qView.host.textContent.includes(queuedToken), false, 'QueueTail preview masks secret')
+    assert.equal(qView.host.textContent.includes(queuedToken), false, 'QueueDock preview masks secret')
     assert.equal(qView.host.textContent.includes('npm_1234***'), true)
   } finally {
     qView.unmount()

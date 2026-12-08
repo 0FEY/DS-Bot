@@ -1,7 +1,8 @@
-// AST-based closed-allowlist guard: NOTHING is drawn above the composer, in the desktop app
-// (`app/ui/src/composer-area.js`, `app/ui/src/chat.js`) or the DSH plugin
-// (`ds-bot/src/client/index.js`). A card goes to the end of the transcript, in Deep View
-// (`ds-bot/src/client/transcript-tail.js`); status and progress go to the island.
+// AST-based closed-allowlist guard for what is drawn above the composer, in the desktop app
+// (`app/ui/src/composer-area.js`, `app/ui/src/chat.js`) and the DSH plugin
+// (`ds-bot/src/client/index.js`). Exactly two things stand there: the members' status
+// capsule and the user's queued sends. A card goes to the end of the transcript, in Deep
+// View (`ds-bot/src/client/transcript-tail.js`); other status and progress go to the island.
 //
 // Parses real ECMAScript AST via `acorn` (already installed in `ds-bot/dev/harness`
 // and `app/node_modules`) so regex/division ambiguity, string escapes, template
@@ -10,7 +11,8 @@
 //
 // Enforced closed surfaces (every allowed slot carries an exact/max count):
 //   1. `dshInputDock`         — `conversation.input.dock` registrations in `ds-bot/src/client/index.js`.
-//                               The one entry moves itself to the end of the transcript.
+//                               `PluginTail` draws nothing there: it moves the cards to the
+//                               end of the transcript.
 //   2. `dshComposerDock`      — `conversation.composer.dock` registrations; only shadows that draw nothing
 //   3. `desktopComposerRoot`  — direct children of `.dsb-composer-root` returned by `ComposerArea`
 //   4. `desktopComposerWrap`  — direct children of `.dsb-composer-wrap` returned by `Composer`;
@@ -18,7 +20,8 @@
 //   5. `desktopChatRoot`      — direct children of `.dsb-chat` returned by `Chat`
 //   6. `desktopClassicConv`   — direct children of `.dsb-classic-conversation` returned by `Chat`
 //
-// Plus structural binding invariants:
+// Plus structural helper/binding invariants:
+//   - `ComposerArea`'s `dock(name, element)` must only wrap `element` inside `CardErrorBoundary`
 //   - `Chat`'s `transcript` and `composer` bindings must only wrap `Transcript` / `ComposerArea`
 //     inside `ChatErrorBoundary` (cannot inject sibling bars via local array/wrapper variables)
 //   - Anchor counts are strictly checked (no dead-code dummy containers, no missing/extra anchors)
@@ -55,6 +58,7 @@ export const EXPECTED_ANCHORS = Object.freeze({
   dshComposerDock: { min: 1 },
   desktopComposerRoot: { exact: 1 },
   desktopComposerWrap: { exact: 1 },
+  desktopDockHelper: { exact: 1 },
   desktopChatRoot: { exact: 1 },
   desktopClassicConv: { exact: 1 },
   desktopChatBindings: { exact: 1 },
@@ -292,6 +296,12 @@ function describeLeafNode(node, source) {
 
   if (n.type === 'CallExpression') {
     const callee = unwrapExpr(n.callee)
+    if (callee?.type === 'Identifier' && callee.name === 'dock') {
+      const name = evalStaticString(n.arguments[0]) ?? '<dynamic>'
+      const innerLeaves = n.arguments[1] ? unwrapBranches(n.arguments[1]) : []
+      if (innerLeaves.length === 1) return `dock:${name}:${describeLeafNode(innerLeaves[0], source)}`
+      return `dock:${name}:<multi:${innerLeaves.map(l => describeLeafNode(l, source)).join('|')}>`
+    }
     if (isCreateElementCallee(callee)) {
       const typeArg = unwrapExpr(n.arguments[0])
       const tag = evalStaticString(typeArg)
@@ -534,6 +544,23 @@ function findDirectBinding(fnNode, varName) {
   return inits.length === 1 ? inits[0] : null
 }
 
+function verifyDockHelper(composerAreaFn) {
+  const init = unwrapExpr(findDirectBinding(composerAreaFn, 'dock'))
+  if (!init || (init.type !== 'ArrowFunctionExpression' && init.type !== 'FunctionExpression')) return 0
+  const secondParam = init.params[1]?.type === 'Identifier' ? init.params[1].name : null
+  if (!secondParam) return 0
+  const returns = collectOwnReturns(init)
+  if (returns.length !== 1) return 0
+  const ret = unwrapExpr(returns[0])
+  if (!ret || ret.type !== 'CallExpression' || !isCreateElementCallee(ret.callee)) return 0
+  const typeArg = unwrapExpr(ret.arguments[0])
+  if (typeArg?.type !== 'Identifier' || typeArg.name !== 'CardErrorBoundary') return 0
+  if (ret.arguments.length !== 3) return 0
+  const child = unwrapExpr(ret.arguments[2])
+  if (child?.type !== 'Identifier' || child.name !== secondParam) return 0
+  return 1
+}
+
 function verifyBoundaryWrapper(expr, boundaryComp, innerComp) {
   const n = unwrapExpr(expr)
   if (!n || n.type !== 'CallExpression' || !isCreateElementCallee(n.callee)) return false
@@ -567,9 +594,11 @@ export function extractComposerAreaSlots(source) {
   const desktopComposerWrap = {}
   let rootAnchors = 0
   let wrapAnchors = 0
+  let dockHelperAnchor = 0
 
   const composerAreaFn = findTopLevelComponentFn(ast, 'ComposerArea')
   if (composerAreaFn) {
+    dockHelperAnchor = verifyDockHelper(composerAreaFn)
     for (const retExpr of collectOwnReturns(composerAreaFn)) {
       for (const rootLeaf of unwrapBranches(retExpr)) {
         const isRootAnchor = rootLeaf.type === 'CallExpression'
@@ -618,6 +647,7 @@ export function extractComposerAreaSlots(source) {
     anchors: {
       desktopComposerRoot: rootAnchors,
       desktopComposerWrap: wrapAnchors,
+      desktopDockHelper: dockHelperAnchor,
     },
   }
 }

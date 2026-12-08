@@ -4,7 +4,8 @@
 // card (ask_user, approvals, secrets, connectors, handoffs, app access, work-pause,
 // learning proposals, classic plan/questions, the model key card) alike — pending or
 // settled. It has one look and lives in the transcript, at its tool call or at the end
-// (`../transcript-tail.js`). Nothing is drawn above the composer:
+// (`../transcript-tail.js`), never above the composer (only the member status line and the
+// queued messages stand there, and neither is a card):
 //
 //   h(DeepView, { title, buttons }, body)                        // a host card
 //   h(DeepView, { settled: true, title, badge, ... }, detail)    // its settled form

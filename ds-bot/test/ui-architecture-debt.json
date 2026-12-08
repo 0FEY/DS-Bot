@@ -31,6 +31,10 @@
       "cubic-bezier(.22,1,.36,1)": 1,
       "cubic-bezier(.34,1.56,.64,1)": 2
     },
+    "ds-bot/src/client/member-status.js": {
+      "cubic-bezier(.34,1.56,.64,1)": 1,
+      "cubic-bezier(.4,0,1,1)": 1
+    },
     "ds-bot/src/client/schedules.js": {
       "cubic-bezier(.22,1,.36,1)": 1
     },

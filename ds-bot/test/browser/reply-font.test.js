@@ -9,7 +9,7 @@ import { allThemes, themeCss } from '../../src/client/themes.js'
 import { DSH_CONVERSATION_CSS, DSH_SHELL_CSS, dshThemeCss } from '../../src/client/styles-dsh.js'
 import { CONVERSATION_CSS, SHELL_CSS } from '../../src/client/styles.js'
 import { PASTE_CSS } from '../../src/client/paste-card.js'
-import { QUEUE_CSS } from '../../src/client/queue-card.js'
+import { QUEUE_CSS } from '../../src/client/queue-dock.js'
 import { FONT_DIR } from '../../src/host/fonts.js'
 import { REPLY_FAMILY } from '../../src/shared/reply-fonts.js'
 
@@ -140,7 +140,7 @@ test('plugin CSS bridges body- and container-scoped --dsh-* tokens onto --bt-* w
         </div>
         <div class="dsh_composerStack">
           <div class="bt-paste-list" id="paste"></div>
-          <div class="bt-queue" id="queue"></div>
+          <div class="bt-queue-dock" id="queue"></div>
         </div>
       </div>
     </body></html>`)
@@ -166,8 +166,8 @@ test('plugin CSS bridges body- and container-scoped --dsh-* tokens onto --bt-* w
     assert.equal(actual.pasteMaxW, '992px', 'container --dsh-composer-card-max-width must reach .bt-paste-list')
     assert.equal(actual.pasteSide, '16px', 'container --dsh-composer-side-clearance must reach .bt-paste-list')
     assert.equal(actual.pasteGap, '6px', '.composerStack --dsh-composer-stack-gap must reach --bt-composer-gap')
-    assert.equal(actual.queueMaxW, '992px', 'container --dsh-composer-card-max-width must reach .bt-queue')
-    assert.equal(actual.queueInset, '8px', 'container --dsh-composer-dock-inset must reach .bt-queue')
+    assert.equal(actual.queueMaxW, '992px', 'container --dsh-composer-card-max-width must reach .bt-queue-dock')
+    assert.equal(actual.queueInset, '8px', 'container --dsh-composer-dock-inset must reach .bt-queue-dock')
   } finally {
     await browser.close()
   }

@@ -80,7 +80,7 @@ const entryCode = `
   export { ClassicControls, ClassicPermissionMenu, ClassicPlanChip, classicPresetLabel } from './ui/src/classic-controls.js'
   export { ClassicQuestionTail, ClassicPlanReviewTail, parseRecommendedLabel, extractPlanHeading, stripPlanHeading } from './ui/src/classic-questions.js'
   export { ClassicPlanCard, planStatusOf, registerClassicPlanView } from './ui/src/classic-plan-view.js'
-  export { DesktopQueueTail, queueRowText } from './ui/src/queue-card.js'
+  export { DesktopQueueDock, queueRowText } from './ui/src/queue-dock.js'
   export { FailedSendBar } from './ui/src/failed-send-bar.js'
   export { activeComposerTrigger, applyTriggerText, formatClassicFileMention, buildComposerMenuItems, ComposerMenu } from './ui/src/composer-menus.js'
   export { createSlotRegistry, TOOL_VIEW_SLOT } from './ui/src/slots.js'
@@ -984,7 +984,7 @@ test('ClassicPlanReviewTail approves, requests changes with feedback, uses real 
   }
 })
 
-test('DesktopQueueTail uses shared presenter defaults, supports cross-chat Withdraw, inline Edit Escape via useEscape, Enter-to-steer placeholder/guard, and pending queued rows', async () => {
+test('DesktopQueueDock uses shared presenter defaults, supports cross-chat Withdraw, inline Edit Escape via useEscape, Enter-to-steer placeholder/guard, and pending queued rows', async () => {
   storageMap.clear()
   mod.forgetKeptFiles()
   mod.clearFailedSends()
@@ -1019,7 +1019,7 @@ test('DesktopQueueTail uses shared presenter defaults, supports cross-chat Withd
   const inst = mount(mod.Chat, { sessionId: 'b1', team })
   try {
     let tree = inst.render()
-    // 2 items start collapsed by default (matching DSH plugin QueueCardPresenter).
+    // 2 items start collapsed by default (matching DSH plugin QueueDockPresenter).
     const head = all(tree, n => n.type === 'button' && n.props?.className === 'bt-queue-head')[0]
     assert.ok(head)
     assert.equal(head.props['aria-expanded'], false, '2+ queued rows default to collapsed')
@@ -1072,13 +1072,13 @@ test('DesktopQueueTail uses shared presenter defaults, supports cross-chat Withd
     await tick()
     assert.deepEqual(plain(queueCalls[2]), { sid: 'b1', itemId: 'q2', action: { kind: 'steer' } })
 
-    // Sending while running places optimistic row inside DesktopQueueTail (`Sending…`) rather than PendingUserRows!
+    // Sending while running places optimistic row inside DesktopQueueDock (`Sending…`) rather than PendingUserRows!
     ta().props.onChange({ target: { value: 'third queued in flight', selectionStart: 22 } })
     tree = inst.render()
     all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
     tree = inst.render()
     assert.equal(all(tree, n => n.props?.className === 'dsb-pending').length, 0, 'running send does not flash in transcript PendingUserRows')
-    assert.equal(all(tree, n => String(n.props?.className ?? '').includes('bt-queue-pending')).length, 1, 'running send renders as pending row inside QueueTail')
+    assert.equal(all(tree, n => String(n.props?.className ?? '').includes('bt-queue-pending')).length, 1, 'running send renders as pending row inside QueueDock')
 
     // Sending a second identical message (`queued second`) while `q2` (`queued second`) is ALREADY in `queues`
     // must keep the second `Sending…` pending row across unrelated queue updates until a brand-new row ID arrives!

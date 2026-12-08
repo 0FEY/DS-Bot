@@ -24,7 +24,6 @@ export function SideAppCard({ tool, done, isError, content, arg, sessionId, acti
   }
   return h(DeepView, {
     settled: true,
-    inline: false,
     className: 'bt-sapp-card',
     dataAttrs: { 'data-failed': failed || undefined, 'data-app': meta.app },
     icon: h('span', { className: 'bt-sapp-card-ico', 'aria-hidden': true }, h(meta.Icon)),

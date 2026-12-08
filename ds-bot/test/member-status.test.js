@@ -22,9 +22,20 @@ runInNewContext(bundle.outputFiles[0].text, {
     return platform[name]
   },
 })
-const { busyMembers, summaryText, MemberWorkIslandPod, memberWorkModel, MemberState, StopMemberWork, StopRoomWork, memberWork, roomApprovals } = module.exports
+const { busyMembers, summaryText, MemberDock, MemberState, StopMemberWork, StopRoomWork, memberWork, roomApprovals } = module.exports
 // Values from the bundle's realm compare by content only.
 const plain = value => JSON.parse(JSON.stringify(value))
+// The dock's capsule in an element tree.
+const capsuleOf = (node) => {
+  if (node === null || typeof node !== 'object') return null
+  if (node.props.className === 'bt-mw-pill') return node
+  for (const child of node.children) {
+    const found = capsuleOf(child)
+    if (found) return found
+  }
+  return null
+}
+
 test('the members line names who waits for an approval first, then who is at work', () => {
   const names = { a: 'Anvil', b: 'Flint', c: 'Prism', d: 'Quill', e: 'King', f: 'Comet' }
   const roster = { byId: Object.fromEntries(Object.entries(names).map(([id, name]) => [id, { id, name }])) }
@@ -112,19 +123,17 @@ test('a failed stop of a group\'s work is reported', async () => {
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(reported, [['connection lost', 'stop']])
 })
-// The pod's label and what a click on it asks for.
-const pod = (sessionId, work, { computer = { asks: {} }, actions, options = {} } = {}) => {
+// The capsule's label and what a click on it asks for.
+const dock = (sessionId, work) => {
   const calls = []
-  const bag = actions ?? { showDetails: id => calls.push(['details', id]), openSession: id => calls.push(['session', id]) }
-  const model = memberWorkModel(sessionId, team, work, computer, options)
-  if (!model) return null
-  const node = MemberWorkIslandPod({ model, roster: team, actions: bag })
-  if (!node) return null
-  node.props.onClick()
-  return { label: node.props.barAttrs['aria-label'], calls }
+  const actions = { showDetails: id => calls.push(['details', id]), openSession: id => calls.push(['session', id]) }
+  const capsule = capsuleOf(MemberDock({ sessionId, useRoster: pick => pick(team), useWork: pick => pick(work), actions }))
+  if (!capsule) return null
+  capsule.props.onClick()
+  return { label: capsule.props['aria-label'], calls }
 }
 
-test('one member-work pod names who waits and who works, without the round\'s speaker, and opens the details', () => {
+test('one capsule names who waits and who works, without the round\'s speaker, and opens the details', () => {
   const work = {
     // Anvil runs in its own chat too; its work here wins. Coral's work in r2 shows
     // there and on its own chat, not here (#473).
@@ -132,19 +141,19 @@ test('one member-work pod names who waits and who works, without the round\'s sp
     rooms: { r1: [{ botId: 'a', since: 1, tool: 'write' }, { botId: 'd', since: 1, speaking: true }], r2: [{ botId: 'b', since: 1, tool: 'edit' }] },
     approvals: [{ botId: 'c', roomId: 'r1' }],
   }
-  assert.deepEqual(plain(pod('r1', work)), { label: 'Prism is waiting for your approval · Anvil · Writing changes…', calls: [['details', 'r1']] })
-  assert.equal(pod('r1', { bots: {}, rooms: { r1: [{ botId: 'd', since: 1, speaking: true }] }, approvals: [] }), null)
+  assert.deepEqual(plain(dock('r1', work)), { label: 'Prism is waiting for your approval · Anvil · Writing changes…', calls: [['details', 'r1']] })
+  assert.equal(dock('r1', { bots: {}, rooms: { r1: [{ botId: 'd', since: 1, speaking: true }] }, approvals: [] }), null)
 })
 
 test('a Bot\'s own chat shows the groups it is at work in, unless its own chat runs', () => {
   const away = { bots: { a: { since: 1, roomId: 'r1', tool: 'pwsh' } }, rooms: { r1: [{ botId: 'a', since: 1, tool: 'pwsh' }], r2: [{ botId: 'a', since: 1 }] }, approvals: [] }
-  assert.deepEqual(plain(pod('a', away)), { label: 'in Ops · Running shell commands… +1', calls: [['session', 'r1']] })
-  assert.equal(pod('a', { ...away, bots: { a: { since: 1 } } }), null)
-  assert.equal(pod('b', away), null)
+  assert.deepEqual(plain(dock('a', away)), { label: 'in Ops · Running shell commands… +1', calls: [['session', 'r1']] })
+  assert.equal(dock('a', { ...away, bots: { a: { since: 1 } } }), null)
+  assert.equal(dock('b', away), null)
 })
 
-test('the member-work pod says what a member does in its call\'s own words, and that it moves to a fresh conversation', () => {
-  const label = doing => pod('r1', { bots: {}, rooms: { r1: [{ botId: 'a', since: 1, ...doing }] }, approvals: [] }).label
+test('the capsule says what a member does in its call\'s own words, and that it moves to a fresh conversation', () => {
+  const label = doing => dock('r1', { bots: {}, rooms: { r1: [{ botId: 'a', since: 1, ...doing }] }, approvals: [] }).label
   assert.equal(label({ tool: 'pwsh', note: 'Download Ghidra 12.1.4 and check its hash.' }), 'Anvil · Download Ghidra 12.1.4 and check its hash…')
   assert.equal(label({ tool: 'read', target: 'dump.py' }), 'Anvil · Opening a file · dump.py…')
   assert.equal(label({ switching: true }), 'Anvil · Moving to a fresh conversation…')
@@ -217,13 +226,17 @@ test('roomApprovals combines this group\'s tool approvals and computer app asks 
     ['computer-app', 'c1', 'Flint'],
     ['tool', 't1', 'Anvil'],
   ])
-  // Clicking the pod when an approval waits opens the header approval island directly.
+  // Clicking the dock capsule when an approval waits opens the header approval island directly.
   const calls = []
-  const node = pod('r1', { bots: {}, rooms: {}, ...work }, {
-    computer,
+  const capsule = capsuleOf(MemberDock({
+    sessionId: 'r1',
+    useRoster: pick => pick(team),
+    useWork: pick => pick({ bots: {}, rooms: {}, ...work }),
+    useComputer: pick => pick(computer),
     actions: { openApproval: id => calls.push(['approval', id]), showDetails: id => calls.push(['details', id]) },
-  })
-  assert.ok(node)
+  }))
+  assert.ok(capsule)
+  capsule.props.onClick()
   assert.deepEqual(calls, [['approval', 'r1']])
 })
 

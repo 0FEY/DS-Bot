@@ -22,6 +22,7 @@ export function ChangesCard({ changes, actions }) {
     settled: true,
     className: 'bt-changes-card',
     ariaLabel: label,
+    icon: h('span', { className: 'bt-changes-ico' }, h(DiffIcon)),
     title: h('button', {
       type: 'button',
       className: 'bt-changes',
@@ -30,11 +31,10 @@ export function ChangesCard({ changes, actions }) {
       onClick: () => actions.openChanges?.(changes),
     },
     h('span', { className: 'bt-changes-head' },
-      h('span', { className: 'bt-changes-ico', 'aria-hidden': true }, h(DiffIcon)),
       h('span', { className: 'bt-changes-label' }, label),
       added > 0 ? h('span', { className: 'bt-changes-add' }, `+${added}`) : null,
       deleted > 0 ? h('span', { className: 'bt-changes-del' }, `−${deleted}`) : null)),
-    summary: h('div', { className: 'bt-changes-files' },
+    detail: h('div', { className: 'bt-changes-files' },
       shown.map((file, index) => h('button', {
         key: `${file.index ?? index}:${file.path}`,
         type: 'button',
@@ -56,17 +56,16 @@ export function ChangesCard({ changes, actions }) {
 }
 
 export const CHANGES_CSS = `
-.bt-q.bt-changes-card{--bt-q-py:8px;--bt-q-px:10px;gap:4px}
 .bt-changes{display:flex;width:100%;min-width:0;padding:0;border:0;border-radius:6px;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
 .bt-changes:hover .bt-changes-label{color:var(--bt-accent)}
 .bt-changes:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
-.bt-changes-head{display:flex;align-items:center;gap:6px;min-width:0;width:100%}
+.bt-changes-head{display:flex;align-items:center;gap:8px;min-width:0;width:100%}
 .bt-changes-ico{display:inline-flex;color:var(--bt-ink-2)}
-.bt-changes-label{font-weight:540;white-space:nowrap}
+.bt-changes-label{white-space:nowrap}
 .bt-changes-add{color:var(--bt-green);font-variant-numeric:tabular-nums}
 .bt-changes-del{color:var(--bt-danger);font-variant-numeric:tabular-nums}
-.bt-changes-files{display:flex;flex-wrap:wrap;gap:2px 8px;min-width:0;color:var(--bt-ink-2);font-size:12px;line-height:17px}
-.bt-changes-file{font-family:var(--bt-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}
+.bt-changes-files{display:flex;flex-wrap:wrap;gap:4px 14px;min-width:0;margin-top:4px}
+.bt-changes-file{font-family:var(--bt-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:12px;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:240px}
 .bt-changes-file-btn{padding:1px 4px;margin:-1px -4px;border:0;border-radius:6px;background:none;color:inherit;text-align:left;cursor:pointer}
 .bt-changes-file-btn:hover{background:var(--bt-hover);color:var(--bt-accent)}
 .bt-changes-file-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}

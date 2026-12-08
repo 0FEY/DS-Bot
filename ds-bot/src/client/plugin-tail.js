@@ -2,7 +2,6 @@
 import { createElement as h, useCallback } from 'react'
 import { ToolApprovalCard } from './approval-card.js'
 import { approvalCallKey } from './approval-match.js'
-import { SessionQueueTail } from './queue-card.js'
 import { QuestionCard } from './questions.js'
 import { IntoTranscript, RequestTail } from './transcript-tail.js'
 
@@ -26,9 +25,7 @@ function blankPage(anchor, current) {
 const takeover = card => h('div', { className: 'bt-takeover' }, card === null ? null : h(IntoTranscript, { blankPage }, card))
 
 export function PluginTail(props) {
-  return h(IntoTranscript, { blankPage },
-    h(RequestTail, props),
-    h(SessionQueueTail, props))
+  return h(IntoTranscript, { blankPage }, h(RequestTail, props))
 }
 
 export function TranscriptQuestion(props) {

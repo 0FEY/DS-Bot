@@ -1,5 +1,5 @@
 // The ONE place for what waits on the user and is not drawn at its tool call: the end of
-// the transcript, scrolling with it. Nothing goes above the composer.
+// the transcript, scrolling with it. No card goes above the composer.
 //
 // A new request card is added to RequestTail, in Deep View; both the desktop app and the
 // DSH plugin then show it. Status and progress belong in the island, not here.
@@ -16,7 +16,6 @@ import { ModelChoiceTail } from './model-menu.js'
 import { QuestionTail } from './questions.js'
 import { SecretTail } from './secret-card.js'
 import { WidgetTail } from './widget-cell.js'
-import { WorkPauseTail } from './work-pause-card.js'
 
 const ModelChoice = memo(ModelChoiceTail)
 const Question = memo(QuestionTail)
@@ -24,7 +23,6 @@ const View = memo(WidgetTail)
 const Secret = memo(SecretTail)
 const Connector = memo(ConnectorTail)
 const Mail = memo(MailTail)
-const WorkPause = memo(WorkPauseTail)
 const Handoff = memo(HandoffTail)
 const ComputerHandoff = memo(ComputerHandoffTail)
 const AppAccess = memo(AppAccessTail)
@@ -36,7 +34,7 @@ export function TranscriptTail({ children }) {
 }
 
 // `children` are the entries only one form has (the app's approvals and Classic cards).
-export function RequestTail({ sessionId, useRoster, useCards, useHeldCards, useWork, useComputer, useBrowserHolds, useBrowserTabs, useBrowserPages, actions, children = null }) {
+export function RequestTail({ sessionId, useRoster, useCards, useHeldCards, useComputer, useBrowserHolds, useBrowserTabs, useBrowserPages, actions, children = null }) {
   const isRoom = useRoster(value => Boolean(value.roomsById?.[sessionId]))
   const turns = typeof actions.turnFacts === 'function' && typeof actions.watchTurns === 'function'
   // One card that cannot draw must not take the others with it.
@@ -50,7 +48,6 @@ export function RequestTail({ sessionId, useRoster, useCards, useHeldCards, useW
       entry('request_secret', h(Secret, card)),
       entry('request_connector', h(Connector, card)),
       entry('mail_send', h(Mail, card)),
-      entry('work-pause', h(WorkPause, { sessionId, useRoster, useWork, actions })),
       entry('browser_handoff', h(Handoff, { ...card, useBrowserHolds, useBrowserTabs, useBrowserPages })),
       entry('computer_handoff', h(ComputerHandoff, { ...card, useComputer })),
       entry('app-access', h(AppAccess, { ...card, useComputer }))),

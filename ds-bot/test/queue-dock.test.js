@@ -12,7 +12,7 @@ const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN, '..
 
 const { outputFiles } = await build({
   stdin: {
-    contents: "export * from './src/client/queue-card.js'",
+    contents: "export * from './src/client/queue-dock.js'",
     resolveDir: PLUGIN,
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
@@ -31,11 +31,11 @@ runInNewContext(outputFiles[0].text, {
   window: { matchMedia: () => ({ matches: false }) },
   require: name => (name === 'react' ? react : {}),
 })
-const { QueueTail } = module.exports
+const { QueueDock } = module.exports
 
 const row = (id, kind, text) => ({ id, source: { kind }, content: [{ type: 'text', text }] })
 
-const dock = (nextTurn, { running = false, pendingSubmissions = [] } = {}) => QueueTail({
+const dock = (nextTurn, { running = false, pendingSubmissions = [] } = {}) => QueueDock({
   useSession: selector => selector({ running, pendingSubmissions, subagent: null }),
   useProjection: () => ({ 'next-turn': nextTurn }),
   updateQueue: async () => ({ ok: true }),
@@ -91,12 +91,12 @@ test('a user send still in flight shows as sending', () => {
 })
 
 test('the session dock only draws host-projected group rows, never native rows or pending echoes', () => {
-  const SessionQueueTail = module.exports.SessionQueueTail ?? QueueTail
+  const SessionQueueDock = module.exports.SessionQueueDock ?? QueueDock
   const group = { id: 'room', sessionId: 'relay', ownParts: ['old-relay'], parts: ['member', 'old-member'] }
   const roster = { ready: true, rooms: [group], byId: {}, agentOf: {} }
   const raw = row('reminder', 'schedule', 'private reminder purpose')
   let nativeReads = 0
-  const render = (sessionId, queues, snapshot = roster, pendingSubmissions = [], subagent = null) => collect(SessionQueueTail({
+  const render = (sessionId, queues, snapshot = roster, pendingSubmissions = [], subagent = null) => collect(SessionQueueDock({
     sessionId,
     useProjection: () => { nativeReads++; return { 'next-turn': [raw] } },
     useSession: selector => selector({ running: true, pendingSubmissions, subagent }),

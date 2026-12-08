@@ -1,9 +1,9 @@
-// Desktop adapter over DS Bot's shared `QueueCardPresenter` (`ds-bot/src/client/queue-card.js`).
+// Desktop adapter over DS Bot's shared `QueueDockPresenter` (`ds-bot/src/client/queue-dock.js`).
 // Adapts live `sessionQueues` + `/api/bot` image preview + withdraw-to-composer into the
 // same presenter used by DSH Web plugin mode so defaults, labels, and Escape handling stay aligned.
 import { createElement as h, useCallback, useMemo } from 'react'
 import { call } from '../../../ds-bot/src/client/api.js'
-import { OWN_QUEUE_KINDS, QueueCardPresenter, queueRowText } from '../../../ds-bot/src/client/queue-card.js'
+import { OWN_QUEUE_KINDS, QueueDockPresenter, queueRowText } from '../../../ds-bot/src/client/queue-dock.js'
 import { UserMessageText } from './user-text.js'
 
 export { queueRowText }
@@ -17,7 +17,7 @@ function normalizeQueuePreviewText(raw, facts) {
   return text
 }
 
-export function DesktopQueueTail({
+export function DesktopQueueDock({
   sessionId,
   running = false,
   readOnly = false,
@@ -25,6 +25,7 @@ export function DesktopQueueTail({
   pendingQueue = EMPTY_ROWS,
   actions,
   onWithdraw,
+  classic = false,
 }) {
   const rawQueue = useSessionQueues?.(map => map?.[sessionId] ?? EMPTY_ROWS) ?? EMPTY_ROWS
   const queue = useMemo(
@@ -61,7 +62,7 @@ export function DesktopQueueTail({
     })
   }, [])
 
-  return h(QueueCardPresenter, {
+  return h(QueueDockPresenter, {
     queue,
     pendingQueue,
     running,
@@ -71,5 +72,7 @@ export function DesktopQueueTail({
     renderFactorySlot,
     actions,
     onWithdraw,
+    className: classic ? 'bt-queue-dock dsb-queue-dock dsb-queue-classic' : 'bt-queue-dock dsb-queue-dock',
+    actionsClassName: 'bt-queue-actions dsb-queue-actions',
   })
 }

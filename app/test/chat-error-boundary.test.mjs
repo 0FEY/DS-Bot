@@ -311,19 +311,19 @@ test('ClassicQuestionTail tolerates malformed/null options without crashing', as
   }
 })
 
-test('app.js, main.js, chat.js, and chat-tail.js wire ErrorBoundaries across Chat, Transcript, ComposerArea, and the transcript tail', () => {
+test('app.js, main.js, chat.js, and composer-area.js wire ErrorBoundaries across Chat, Transcript, ComposerArea, and docks', () => {
   const appSrc = readFileSync(new URL('../ui/src/app.js', import.meta.url), 'utf8')
   const mainSrc = readFileSync(new URL('../ui/src/main.js', import.meta.url), 'utf8')
   const chatSrc = readFileSync(new URL('../ui/src/chat.js', import.meta.url), 'utf8')
-  const tailSrc = readFileSync(new URL('../ui/src/chat-tail.js', import.meta.url), 'utf8')
+  const composerSrc = readFileSync(new URL('../ui/src/composer-area.js', import.meta.url), 'utf8')
 
   assert.match(mainSrc, /h\(ChatErrorBoundary,\s*\{\s*name:\s*'app'/, 'main.js wraps root App in ChatErrorBoundary')
   assert.match(appSrc, /h\(ChatErrorBoundary,\s*\{\s*name:\s*'chat'/, 'app.js wraps Chat in ChatErrorBoundary with resetKey')
   assert.match(appSrc, /h\(ChatErrorBoundary,\s*\{\s*name:\s*'header'/, 'app.js wraps HeaderPill/ClassicHeader in ChatErrorBoundary')
   assert.match(chatSrc, /h\(ChatErrorBoundary,\s*\{\s*name:\s*'transcript'/, 'chat.js wraps Transcript in ChatErrorBoundary')
   assert.match(chatSrc, /h\(ChatErrorBoundary,\s*\{\s*name:\s*'composer'/, 'chat.js wraps ComposerArea in ChatErrorBoundary')
-  assert.match(tailSrc, /h\(CardErrorBoundary,/, 'chat-tail.js wraps its cards in CardErrorBoundary')
-  assert.match(tailSrc, /entry\('queue',\s*h\(Queue,/, 'chat-tail.js wraps the queued sends in entry("queue", ...)')
+  assert.match(composerSrc, /h\(CardErrorBoundary,/, 'composer-area.js wraps interactive docks in CardErrorBoundary')
+  assert.match(composerSrc, /dock\('queue',\s*h\(MemoDesktopQueueDock,/, 'composer-area.js wraps MemoDesktopQueueDock in dock("queue", ...)')
 
   const cssSrc = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
   const cardErrorRule = cssSrc.match(/^\.dsb-card-error\{[^}]*\}/m)?.[0] ?? ''
@@ -392,11 +392,11 @@ test('CardErrorBoundary resets retryCount after clean recovery so a second indep
   }
 })
 
-test('ChatTail isolates a crashing queue in tail:queue without taking down the transcript end', async () => {
+test('ComposerArea isolates a crashing MemoDesktopQueueDock in dock:queue without taking down the Composer', async () => {
   installMiniDom()
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
-  const { ChatTail } = await loadBundledUi(`
-    export { ChatTail } from './app/ui/src/chat-tail.js'
+  const { ComposerArea } = await loadBundledUi(`
+    export { ComposerArea } from './app/ui/src/composer-area.js'
   `)
 
   const origErr = console.error
@@ -412,30 +412,35 @@ test('ChatTail isolates a crashing queue in tail:queue without taking down the t
       useSessionStatus: sel => sel(new Map()),
       useSessions: sel => sel({ ids: [], byId: {} }),
       useUi: sel => sel({}),
-      // Malformed file block (`attachment: null`) crashes QueueCardPresenter/QueueFile while Composer stays healthy.
+      // Malformed file block (`attachment: null`) crashes QueueDockPresenter/QueueFile while Composer stays healthy.
       useSessionQueues: sel => sel({
         's-q': [{ id: 'q1', source: { kind: 'user' }, content: [{ type: 'file', attachment: null }] }],
       }),
     }
     await React.act(async () => {
-      root.render(React.createElement(ChatTail, {
+      root.render(React.createElement(ComposerArea, {
         activeSessionId: 's-q',
-        composerSessionId: 's-q',
         botId: 'b1',
         isRoom: false,
         isClassic: false,
+        name: 'Chief',
+        locked: false,
+        waitingForModel: false,
         readOnly: false,
         viewingSubagent: false,
         dmWriting: false,
         pendingQueue: [],
-        actions: {},
+        onSend: async () => {},
+        onStop: async () => {},
+        actions: { speech: () => ({}) },
         hooks,
       }))
     })
     const queueErr = [...container.querySelectorAll('.dsb-card-error')]
-      .find(el => el.getAttribute('data-boundary') === 'tail:queue')
-    assert.ok(queueErr, 'a crashing queue must render an isolated tail:queue fallback')
-    assert.ok(container.querySelector('.bt-tail'), 'the transcript end stays mounted when the queue crashes')
+      .find(el => el.getAttribute('data-boundary') === 'dock:queue')
+    assert.ok(queueErr, 'crashing MemoDesktopQueueDock must render isolated dock:queue fallback')
+    assert.ok(container.querySelector('.dsb-composer'), 'Composer must stay mounted when queue dock crashes')
+    assert.ok(container.querySelector('textarea'), 'Composer textarea must stay interactive when queue dock crashes')
   } finally {
     await React.act(async () => { root.unmount() })
     container.remove()

@@ -82,7 +82,7 @@ import { ErrorToast, FEEDBACK_CSS } from './feedback.js'
 import { PRIVACY_CSS } from './privacy-page.js'
 import { ABOUT_CSS } from './about.js'
 import { INBOX_CSS } from './inbox.js'
-import { MEMBER_CSS } from './member-status.js'
+import { MEMBER_CSS, MemberDock } from './member-status.js'
 import { APPROVAL_CARD_CSS } from './approval-card.js'
 import { TASK_CSS } from './task-board.js'
 import { DELEGATIONS_CSS } from './group-delegations.js'
@@ -91,7 +91,7 @@ import { IM_CSS } from './im-page.js'
 import { GOAL_CSS } from './goal.js'
 import { BotMention, USER_MESSAGE_CSS, UserMessageCell, canDrawUserMessages, installUserBubble } from './user-message.js'
 import { BOT_MENTION_ID, installBotMentionRule } from './user-text-rule.js'
-import { QUEUE_CSS } from './queue-card.js'
+import { SessionQueueDock, QUEUE_CSS } from './queue-dock.js'
 import { PluginTail, TranscriptApproval, TranscriptQuestion } from './plugin-tail.js'
 import { PASTE_CSS } from './paste-card.js'
 import { DSH_PASTE_CSS, PasteGuard } from './paste-card-dsh.js'
@@ -854,7 +854,7 @@ export function apply(ctx) {
   // injects them (the session facade and the conversation service).
   const queueFace = (sessionId) => ({
     ...face(),
-    hooks: { ...face().hooks, sessionQueues },
+    hooks: { roster, sessionQueues },
     updateQueue: async (itemId, action) => (await ctx.sessions.binding(sessionId)?.session?.updateQueue(itemId, action)) ?? { ok: false },
     loadImage: (attachment) => ctx.uiConversation.imageUrl(sessionId, attachment),
   })
@@ -1304,10 +1304,15 @@ export function apply(ctx) {
       inject: () => ({ ...face(), resolveReason: reason => ctx.get('locale')?.resolveText?.(reason) }),
       select: owner => (owner.pendingInteraction?.kind === 'approval' ? owner.pendingInteraction : null),
     }, pinActions(TranscriptApproval))),
-    // The only entry above the input, and it draws nothing there: it reuses the shell's
-    // queue cell (whose own list would show the team's relayed mail, #663) and moves the
-    // queued sends and every waiting request card to the end of the transcript.
-    () => shadow('conversation.input.dock', { id: 'queue', order: 20, priority: BOT_PRIORITY, inject: queueFace }, PluginTail),
+    // Above the input there are exactly two things: the members' status capsule and the
+    // user's queued sends. Request cards draw nothing there: PluginTail only moves them
+    // to the end of the transcript.
+    () => shadow('conversation.input.dock', { id: 'bot-members', order: -120, inject: face }, MemberDock),
+    () => shadow('conversation.input.dock', { id: 'bot-tail', order: -100, inject: face }, PluginTail),
+    // The shell's own queue dock lists every queued inbox row as the user's
+    // drafts — including the team's relayed mail. Reusing its id puts ours in
+    // its cell; it lists only the sends the user authored (#663).
+    () => shadow('conversation.input.dock', { id: 'queue', order: 20, priority: BOT_PRIORITY, inject: queueFace }, SessionQueueDock),
   ]
   // The return button belongs to neither group: it renders only in Agent mode.
   ctx.effect(() => installCompiledStyles(RETURN_TOKENS + RETURN_CSS, 'return'), 'ds-bot: return styles')

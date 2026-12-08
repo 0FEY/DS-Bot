@@ -6,7 +6,11 @@ import { build } from 'esbuild'
 import { headerNavigation, installHeaderNavigation } from '../src/client/header-navigation.js'
 
 const bundle = await build({
-  entryPoints: [fileURLToPath(new URL('../src/client/header.js', import.meta.url))],
+  stdin: {
+    contents: "export * from './header.js'; export { WorkPauseIslandPod } from './work-pause-card.js'",
+    resolveDir: fileURLToPath(new URL('../src/client/', import.meta.url)),
+    loader: 'js',
+  },
   bundle: true, format: 'cjs', platform: 'node', write: false,
   external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })
@@ -24,7 +28,7 @@ runInNewContext(bundle.outputFiles[0].text, {
     return platform[name]
   },
 })
-const { HeaderPill } = module.exports
+const { HeaderPill, WorkPauseIslandPod } = module.exports
 
 const roster = { byId: { a: { id: 'a', name: 'Chief', sessionId: 'a' } }, roomsById: {}, bots: [], exchangeTurns: {}, questions: {} }
 const hook = value => select => select(value)
@@ -496,12 +500,9 @@ test('a group chat header mounts the approval bar in the top island and answers 
   assert.ok(taskCards.every(card => !JSON.stringify(card).includes('ap-front')), 'the foreground request is not duplicated in the task deck')
 })
 
-test('the header island carries member work with the capsule jumps, merged with approvals', () => {
-  const room = { id: 'r1', name: 'Ops', members: ['a', 'b'] }
-  const groupRoster = {
-    byId: { a: { id: 'a', name: 'Chief', sessionId: 'a' }, b: { id: 'b', name: 'Scout', sessionId: 'b' } },
-    roomsById: { r1: room }, bots: [], exchangeTurns: {}, questions: {},
-  }
+test('paused Bot-to-Bot work is a pod in the open Bot\'s island, and its panel answers it', async () => {
+  const team = { ...roster, byId: { a: { id: 'a', name: 'Chief', sessionId: 'a' }, b: { id: 'b', name: 'Scout', sessionId: 'b' } } }
+  const paused = [{ id: 'w1', from: 'a', to: 'b', goal: 'check it' }, { id: 'w2', from: 'b', to: 'c', goal: 'not mine' }]
   const expand = (node) => {
     if (node === null || node === undefined || typeof node !== 'object') return node
     if (Array.isArray(node)) return node.map(expand)
@@ -521,45 +522,20 @@ test('the header island carries member work with the capsule jumps, merged with 
     if (Array.isArray(node)) return node.map(textOf).join('')
     return (node.children ?? []).map(textOf).join('')
   }
-  const render = (sessionId, work, ui = {}, computer = { asks: {} }, actions = {}) => expand(HeaderPill({
-    sessionId,
-    useRoster: hook(groupRoster),
-    useSessions: hook({ byId: {} }),
-    useSessionStatus: hook(new Map()),
-    useSession: hook({}),
-    useActivity: hook({}),
-    useMemoryNews: hook({}),
-    useTurnClock: hook({}),
-    useUi: hook(ui),
-    useLive: hook({}),
-    useWork: hook(work),
-    useComputer: hook(computer),
-    actions: { beginVisit() {}, endVisit() {}, ...actions },
-  }))
-  const memberBars = tree => findAll(tree, node => node.props?.['data-member-work'] !== undefined)
+  const classed = name => node => String(node.props?.className ?? '').split(' ').includes(name)
 
-  const activityCalls = []
-  const working = { bots: {}, rooms: { r1: [{ botId: 'a', since: 10, tool: 'pwsh' }] }, approvals: [] }
-  const groupTree = render('r1', working, {}, undefined, { openGroupActivity: (...args) => activityCalls.push(args) })
-  assert.equal(memberBars(groupTree).length, 1)
-  assert.ok(textOf(memberBars(groupTree)[0]).includes('Chief · Running shell commands…'))
-  memberBars(groupTree)[0].props.onClick()
-  assert.deepEqual(activityCalls, [['r1', 'a', 10, false]])
+  const tree = expand(header({ beginVisit() {}, endVisit() {} }, { useRoster: hook(team), useWork: hook({ bots: {}, rooms: {}, approvals: [], paused: [paused[0]] }) }))
+  const bars = findAll(tree, classed('bt-pause-island-bar'))
+  assert.equal(bars.length, 1)
+  assert.ok(textOf(bars[0]).includes('Chief → Scout'))
+  assert.equal(findAll(tree, classed('bt-work-pause')).length, 0, 'the card waits inside the panel')
 
-  const sessionCalls = []
-  const botTree = render('a', { bots: { a: { since: 10, roomId: 'r1', tool: 'pwsh' } }, rooms: working.rooms, approvals: [] }, {}, undefined, { openSession: id => sessionCalls.push(id) })
-  assert.equal(memberBars(botTree).length, 1)
-  assert.ok(textOf(memberBars(botTree)[0]).includes('in Ops · Running shell commands…'))
-  memberBars(botTree)[0].props.onClick()
-  assert.deepEqual(sessionCalls, ['r1'])
-
-  const approvalOnly = render('r1', { bots: {}, rooms: {}, approvals: [{ id: 'ap1', botId: 'a', roomId: 'r1', answerable: true, at: 1 }] })
-  assert.equal(findAll(approvalOnly, node => node.props?.className === 'bt-apv-bar').length, 1)
-  assert.equal(memberBars(approvalOnly).length, 0, 'the approval pod already carries waiting members')
-
-  const both = render('r1', { bots: {}, rooms: working.rooms, approvals: [{ id: 'ap1', botId: 'b', roomId: 'r1', answerable: true, at: 1 }] })
-  assert.equal(findAll(both, node => node.props?.className === 'bt-apv-bar').length, 1)
-  assert.equal(memberBars(both).length, 1)
-  assert.equal(textOf(memberBars(both)[0]).includes('waiting for your approval'), false, 'waiting text is merged into the approval pod')
-  assert.ok(textOf(memberBars(both)[0]).includes('Chief · Running shell commands…'))
+  const calls = []
+  const actions = { resumeWork: id => calls.push(['resume', id]), cancelWork: id => calls.push(['cancel', id]), openExchange: (from, to) => calls.push(['view', from, to]) }
+  const open = expand(WorkPauseIslandPod({ paused: [paused[0]], roster: team, open: true, onToggle() {}, actions }))
+  const press = label => findAll(open, node => node.type === 'button' && textOf(node) === label)[0].props.onClick()
+  press('View chat')
+  press('Continue')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, [['view', 'a', 'b'], ['resume', 'w1']])
 })
