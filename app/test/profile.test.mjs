@@ -48,6 +48,16 @@ describe('the app profile', () => {
       .map((entry) => `${entry.id}:${entry.name}`)
     assert.deepEqual(leaked, [], 'no DSH Web front-end rows are mounted in the desktop app profile')
   })
+
+  test('caps tool-jobs wait slices below the 5-minute KV prompt-cache TTL across agent presets', () => {
+    for (const presetId of ['preset-standard', 'preset-ptc', 'preset-cordis']) {
+      const preset = entries.find((entry) => entry.id === presetId)
+      assert.ok(preset, `${presetId} is present`)
+      const toolJobs = (preset.config?.plugins ?? []).find((plugin) => plugin.id === 'tool-jobs')
+      assert.ok(toolJobs, `${presetId} mounts tool-jobs`)
+      assert.equal(toolJobs.config?.maxWaitTimeoutMs, 240_000, `${presetId} caps job_output wait timeout at 4 minutes`)
+    }
+  })
 })
 
 describe('claimBundles', () => {

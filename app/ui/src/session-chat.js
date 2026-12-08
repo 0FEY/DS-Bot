@@ -175,7 +175,7 @@ function userSummaryOf(event) {
     if (block?.type === 'image') images += 1
     else if (block?.type === 'file') files += 1
   }
-  return { text, images, files }
+  return { text, images, files, requestId: event?.data?.source?.rpcId }
 }
 
 function collectUserEvents(events) {

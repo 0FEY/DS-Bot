@@ -10,28 +10,12 @@ import {
   mediaSignal, readCappedBytes, readJson,
 } from './media.js'
 import { retryDelay } from './retry.js'
+import { closeOrTerminate, socketClass, terminateSocket } from './socket.js'
 
-// Loaded on first socket so plugin startup skips `ws` when Slack is unused.
-// The production socket has to be `ws`, not Node's built-in WebSocket: the
-// built-in only has close(), which waits for the peer's close handshake, and a
-// gateway that accepts the upgrade, never speaks and blackholes close frames
-// leaves its TCP socket open on every reconnect forever. `ws` speaks the same
-// standard interface (constructor, addEventListener, readyState, send, close)
-// and adds terminate(), which destroys the transport at once.
-let wsModule
-const loadWs = () => (wsModule ??= import('ws').then(mod => mod.default))
-// A test's own WebSocket class wins. Anything else — undefined, or Node's
-// built-in passed straight through by the host — is replaced by `ws`.
-const socketClass = (env) => env.WebSocket !== undefined && env.WebSocket !== null && env.WebSocket !== globalThis.WebSocket
-  ? Promise.resolve(env.WebSocket)
-  : loadWs()
-// Dropping a socket for good: terminate() when the implementation has it, so
-// the TCP transport dies even when the peer ignores close frames; close()
-// otherwise, which is all a standard socket (or a fake one in a test) can do.
-const teardown = (socket, code, reason) => {
-  if (typeof socket?.terminate === 'function') socket.terminate()
-  else socket?.close(code, reason)
-}
+// The production socket comes from socket.js: `ws` with terminate(), so a
+// gateway that blackholes close frames cannot leak its TCP transport on every
+// reconnect; a test's own WebSocket class still wins there.
+const teardown = terminateSocket
 
 const API = 'https://slack.com/api/'
 const TEXT_LIMIT = 4000
@@ -345,7 +329,12 @@ export default {
         if (packet.envelope_id !== undefined && next.readyState === 1) {
           try { next.send(JSON.stringify({ envelope_id: packet.envelope_id })) } catch { /* closing */ }
         }
-        if (packet.type === 'disconnect') { next.close(4000); return }
+        // Slack asks for a reconnect with a disconnect frame, not a close. A
+        // bare close() trusts the peer to finish the handshake: a server that
+        // never answers it left the socket in CLOSING until the ws close
+        // timeout (30s) while the status still said ready, so the close gets
+        // the bounded terminate() fallback like every other teardown here.
+        if (packet.type === 'disconnect') { closeOrTerminate(next, 4000, 'disconnect'); return }
         if (packet.type === 'events_api' && packet.payload?.type === 'event_callback') {
           void enqueueInbound(() => onEvent(packet.payload.event ?? {})).catch(error => env.log?.warn?.('ds-bot im: slack event failed: %s', error?.message ?? error))
         } else if (packet.type === 'interactive') {

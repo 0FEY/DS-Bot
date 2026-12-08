@@ -1009,3 +1009,26 @@ test('team-core actions stageImage and stageFile forward optional AbortSignal to
     signal: undefined,
   })
 })
+
+test('team-core sends include a request ID and retry an unconfirmed Web send with the returned ID', async () => {
+  const calls = []
+  const actions = teamActions({
+    call: async (endpoint, payload) => {
+      assert.equal(endpoint, 'send')
+      calls.push(payload)
+      if (calls.length === 1) {
+        throw Object.assign(new Error('Not stored yet'), { code: 'bot/unavailable', details: { requestId: 'host-id' } })
+      }
+      return true
+    },
+    after: p => p,
+    partFor: id => `${id}-part`,
+  })
+  assert.equal(await actions.send('bot-a', 'hello'), true)
+  assert.ok(calls[0].requestId)
+  assert.deepEqual(calls[1], { ...calls[0], requestId: 'host-id' })
+  assert.equal(await actions.send('bot-a', 'hello'), true)
+  assert.notEqual(calls[2].requestId, calls[0].requestId)
+  assert.equal(await actions.send('bot-a', 'hello', { requestId: 'explicit-id' }), true)
+  assert.equal(calls[3].requestId, 'explicit-id')
+})

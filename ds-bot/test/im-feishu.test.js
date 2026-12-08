@@ -2,7 +2,10 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { test } from 'node:test'
 import feishu, { decodeFrame, encodeFrame } from '../src/host/im/platforms/feishu.js'
-import { fakeWsServer } from './fake-ws.js'
+import { fakeWsServer, rawWsServer } from './fake-ws.js'
+import { clearProxyEnv } from './proxy-fixture.js'
+
+clearProxyEnv()
 
 // Discovery uses the app credentials in the SDK's request shape. OpenAPI
 // calls still require the tenant token, not the tenantToken() result object.
@@ -514,12 +517,14 @@ test('images arriving together after expiry share one token refresh', async (t) 
   // Slow token replies make a second refresh overtake the first download
   // deterministically; the fake only accepts its newest token.
   fake.slowTokens(50)
-  const image = (id) => fake.dataFrame('event', message({
-    chat_type: 'p2p', chat_id: 'oc_1', message_id: id, message_type: 'image',
+  // The two images belong to different chats: only then do their downloads run
+  // concurrently, and sharing one refresh is what keeps the count at two.
+  const image = (id, chat) => fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: chat, message_id: id, message_type: 'image',
     content: JSON.stringify({ image_key: `key_${id}` }),
   }), { messageId: id })
-  fake.push(ws, image('om_1'))
-  fake.push(ws, image('om_2'))
+  fake.push(ws, image('om_1', 'oc_1'))
+  fake.push(ws, image('om_2', 'oc_2'))
   await until(() => messages.length === 2)
   assert.equal(fake.tokens.length, 2, 'two expired downloads share the one refresh')
   assert.equal(messages[0].images.length, 1)
@@ -856,4 +861,382 @@ test('a CRLF card ending in a code block closes the fence again', async (t) => {
   const keptCrlf = body.slice(0, -'\n— Yes'.length)
   assert.equal((keptCrlf.match(/```/g) ?? []).length % 2, 0, 'the fence is closed again')
   assert.ok(keptCrlf.includes('git status'), 'the command the card asks about stays whole')
+})
+
+// A photo followed by a quick text used to overtake: each frame was dispatched
+// concurrently, so the text reached onMessage while the image was still
+// downloading and the chat read the two in reverse. One chat now runs its
+// events in arrival order, while other chats never wait on it.
+test('a slow image download cannot let a later same-chat message overtake it', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 5, 6])
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url).includes('/resources/img_slow')) {
+      downloadStarted = true
+      await gate
+      return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => png }
+    }
+    return base.fetch(url, init)
+  }
+  const handle = feishu.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { releaseDownload(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_slow', message_type: 'image',
+    content: JSON.stringify({ image_key: 'img_slow' }),
+  }), { messageId: 'fm_slow' }))
+  await until(() => downloadStarted)
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_fast', message_type: 'text',
+    content: JSON.stringify({ text: '帮看这张图' }),
+  }), { messageId: 'fm_fast' }))
+  // The text is pure local work: if frames still raced it would arrive now.
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(messages.length, 0, 'the text waits behind the image download of its own chat')
+  releaseDownload()
+  await until(() => messages.length === 2)
+  assert.deepEqual(messages.map(msg => msg.messageId), ['om_slow', 'om_fast'])
+  assert.equal(messages[0].images.length, 1)
+})
+
+test('a blocked download in one chat never holds back another chat', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url).includes('/resources/img_slow')) {
+      downloadStarted = true
+      await gate
+    }
+    return base.fetch(url, init)
+  }
+  const handle = feishu.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { releaseDownload(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_slow', message_type: 'image',
+    content: JSON.stringify({ image_key: 'img_slow' }),
+  }), { messageId: 'fm_slow' }))
+  await until(() => downloadStarted)
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_2', message_id: 'om_other', message_type: 'text',
+    content: JSON.stringify({ text: 'hi' }),
+  }), { messageId: 'fm_other' }))
+  const arrived = await until(() => messages.find(msg => msg.messageId === 'om_other'))
+  assert.ok(arrived, 'the other chat arrives without waiting for the blocked download')
+  assert.equal(arrived.text, 'hi')
+})
+
+test('a failing message handler does not stall the next message of the chat', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const warnings = []
+  const log = { warn: (...args) => warnings.push(args.join(' ')) }
+  const handle = feishu.connect(FIELDS, { ...env(fake), log }, {
+    onMessage: async (msg) => {
+      if (msg.messageId === 'om_bad') throw new Error('boom')
+      messages.push(msg)
+    },
+    onAction() {}, onStatus() {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_bad', message_type: 'text',
+    content: JSON.stringify({ text: 'first' }),
+  }), { messageId: 'fm_bad' }))
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_good', message_type: 'text',
+    content: JSON.stringify({ text: 'second' }),
+  }), { messageId: 'fm_good' }))
+  const arrived = await until(() => messages.find(msg => msg.messageId === 'om_good'))
+  assert.ok(arrived, 'the message after the failing one still arrives')
+  assert.equal(arrived.text, 'second')
+  assert.ok(warnings.some(warning => /boom/.test(warning)), 'the failure was logged')
+})
+
+// The ACK is protocol, not chat: it answers the frame the moment it arrives.
+// A download stalled inside the per-chat queue must never hold back the ACKs
+// of the frames that arrive behind it, or the server would retry and drop the
+// connection over a slow CDN.
+test('a frame is ACKed at once even while an earlier frame is stuck in its download', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 5, 6])
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url).includes('/resources/img_slow')) {
+      downloadStarted = true
+      await gate
+      return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => png }
+    }
+    return base.fetch(url, init)
+  }
+  const handle = feishu.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { releaseDownload(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  const acked = (frameId) => fake.frames.some(({ frame }) => frame.method === 1
+    && frame.headers.some(h => h.key === 'biz_rt')
+    && frame.headers.some(h => h.key === 'message_id' && h.value === frameId))
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_slow', message_type: 'image',
+    content: JSON.stringify({ image_key: 'img_slow' }),
+  }), { messageId: 'fm_slow' }))
+  await until(() => downloadStarted)
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_fast', message_type: 'text',
+    content: JSON.stringify({ text: 'hi' }),
+  }), { messageId: 'fm_fast' }))
+  // The second frame's chat delivery is stuck behind the download, but its ACK
+  // is already on the wire — neither frame waits in the protocol.
+  assert.equal(await until(() => acked('fm_fast'), 20), true, 'the queued frame was ACKed without waiting for the download')
+  assert.equal(await until(() => acked('fm_slow'), 1), true, 'the downloading frame was ACKed too')
+  assert.equal(messages.length, 0, 'the chat delivery itself still waits behind the download')
+  releaseDownload()
+  await until(() => messages.length === 2)
+  assert.deepEqual(messages.map(msg => msg.messageId), ['om_slow', 'om_fast'])
+})
+
+// A data frame whose payload parses to null — or does not parse at all — is not
+// an event: reading .event off it inside the socket listener threw uncaught and
+// could tear the process down. The frame is dropped with a warning, and the
+// frames behind it still dispatch.
+test('a null or malformed frame payload is dropped with a warning, not an uncaught throw', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const warnings = []
+  const log = { warn: (...args) => warnings.push(args.join(' ')) }
+  const handle = feishu.connect(FIELDS, { ...env(fake), log }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  // JSON.stringify(null) is the string 'null': valid JSON, but no event object.
+  fake.push(ws, fake.dataFrame('event', null, { messageId: 'fm_null' }))
+  const malformed = fake.dataFrame('event', { header: { event_type: 'im.message.receive_v1' } }, { messageId: 'fm_bad' })
+  malformed.payload = Buffer.from('{not json')
+  fake.push(ws, malformed)
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_alive', message_type: 'text',
+    content: JSON.stringify({ text: 'still here' }),
+  }), { messageId: 'fm_alive' }))
+  const arrived = await until(() => messages.find(msg => msg.messageId === 'om_alive'))
+  assert.ok(arrived, 'the listener survived the bad frames and still dispatches')
+  assert.equal(arrived.text, 'still here')
+  assert.ok(warnings.length >= 2, 'both bad frames were logged')
+  assert.ok(warnings.some(warning => /not an object/.test(warning)), 'the null payload was diagnosed')
+})
+
+// ---- real TCP blackhole tests ----------------------------------------------
+// The long connection is torn down with close() on every reconnect; a peer that
+// blackholes close frames strands the socket in CLOSING forever with Node's
+// built-in WebSocket and leaks its TCP transport on each reconnect. These run
+// the production socket (`ws`) against a real loopback peer: the server-side
+// `closed` flag is the proof the client actually reclaimed the transport.
+
+test('a server-requested reconnect over a blackholed close reclaims the socket and recovers', async (t) => {
+  const raw = await rawWsServer({
+    script(conn) {
+      if (conn.index === 0) {
+        conn.onFrame = () => {
+          // Answer the first client ping, ask for a reconnect, then blackhole:
+          // the close frame the reconnect sends is read but never answered.
+          conn.send(encodeFrame({
+            SeqID: 1, LogID: 1, service: 100, method: 1,
+            headers: [{ key: 'type', value: 'reconnect' }],
+            payload: Buffer.from('{}'),
+          }))
+          conn.onFrame = undefined
+        }
+      }
+      // Later connections stay silent but healthy at TCP level; ready only needs open.
+    },
+  })
+  t.after(() => raw.close())
+  const fake = await fakeFeishu()
+  t.after(() => fake.close())
+  fake.replies['/callback/ws/endpoint'] = { result: { code: 0, msg: 'success', data: { URL: raw.url, ClientConfig: { PingInterval: 90 } } } }
+  const statuses = []
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => handle.stop())
+
+  const first = await until(() => raw.connections[0])
+  assert.equal(await until(() => first.closeReceived, 120), true, 'the reconnect close() reached the blackholed peer')
+  assert.equal(await until(() => first.closed, 120), true, 'the blackholed TCP socket is reclaimed instead of leaked')
+  assert.equal(
+    await until(() => raw.connections.length >= 2 && statuses.filter(status => status.state === 'ready').length >= 2, 160),
+    true, 'the bot rediscovers the endpoint and reaches ready on a fresh socket',
+  )
+})
+
+test('stop() reclaims a blackholed long connection instead of leaking it', async (t) => {
+  const raw = await rawWsServer({
+    script() { /* a gateway that never speaks and never answers close frames */ },
+  })
+  t.after(() => raw.close())
+  const fake = await fakeFeishu()
+  t.after(() => fake.close())
+  fake.replies['/callback/ws/endpoint'] = { result: { code: 0, msg: 'success', data: { URL: raw.url, ClientConfig: { PingInterval: 90 } } } }
+  const statuses = []
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  const first = await until(() => raw.connections[0])
+  assert.equal(await until(() => statuses.some(status => status.state === 'ready'), 120), true, 'the connection reaches ready on open')
+  handle.stop()
+  t.after(() => {})
+  assert.equal(await until(() => first.closeReceived, 60), true, 'stop() sent its close frame')
+  assert.equal(await until(() => first.closed, 120), true, 'stop() reclaims the transport even though the peer never answers')
+})
+
+// stop() while the gateway endpoint lookup is still in flight: the fetch must
+// be aborted with the connection instead of hanging until the server or the OS
+// gives up on it. Two stalls — one that never answers at all, one that stalls
+// inside the body after the headers — because the abort has to reach the body
+// read too, not just the request.
+test('stop() aborts an in-flight gateway endpoint lookup, whether stalled before or after the headers', async (t) => {
+  const runCase = async (stall) => {
+    const state = { requests: 0, closed: 0 }
+    const json = (res, body) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(body))
+    }
+    const http = createServer((req, res) => {
+      // The startup token and identity lookups answer normally; only the
+      // gateway endpoint lookup stalls.
+      if (req.url === '/open-apis/auth/v3/tenant_access_token/internal') {
+        json(res, { code: 0, tenant_access_token: 'fs-tok', expire: 7200 })
+        return
+      }
+      if (req.url === '/open-apis/bot/v3/info') {
+        json(res, { code: 0, bot: { open_id: 'ou_bot', app_name: 'fakebot' } })
+        return
+      }
+      if (req.url !== '/callback/ws/endpoint') {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      state.requests += 1
+      res.on('close', () => { state.closed += 1 })
+      if (stall === 'body') {
+        // Headers and half the JSON body, then silence forever.
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.write('{"code":0,"msg":"success","data":{"URL":"ws://127.0.0.1:1"')
+        return
+      }
+      // 'head': accept the request and never answer at all.
+    })
+    await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
+    const fake = {
+      api: `http://127.0.0.1:${http.address().port}`,
+      close: () => { http.closeAllConnections?.(); http.close() },
+    }
+    const statuses = []
+    const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+    assert.equal(await until(() => state.requests >= 1, 60), true, `[${stall}] the endpoint lookup is in flight`)
+    handle.stop()
+    t.after(() => {})
+    assert.equal(await until(() => state.closed >= 1, 60), true, `[${stall}] stop() aborts the hanging lookup instead of leaving it open`)
+    assert.equal(statuses.some(status => status.state === 'error'), false, `[${stall}] the abort is a clean stop, not an error verdict`)
+    http.closeAllConnections?.()
+    http.close()
+  }
+  await runCase('head')
+  await runCase('body')
+})
+
+// The endpoint lookup's own timeout — no stop() involved: a gateway endpoint
+// service that accepts the request and stalls must not pin the connection in
+// `connecting` forever. Two stalls, because the deadline has to cover both:
+// one where the response headers never arrive, and one where the headers and
+// half the JSON body flush and the rest never follows — the shape that used
+// to slip past the head-only timeout the old lookup had. The first lookup
+// must abort inside the configured deadline and the retry must reach ready on
+// the rediscovered endpoint; in the body case the abort is also visible
+// server-side as the client dropping the half-answered response.
+test('a stalled gateway endpoint lookup times out without stop() and the retry recovers, for stalled headers and a stalled body', async (t) => {
+  const runCase = async (stall) => {
+    const state = { requests: 0, closed: 0, firstAnswerAt: 0 }
+    const json = (res, body) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(body))
+    }
+    const http = createServer((req, res) => {
+      if (req.url === '/open-apis/auth/v3/tenant_access_token/internal') {
+        json(res, { code: 0, tenant_access_token: 'fs-tok', expire: 7200 })
+        return
+      }
+      if (req.url === '/open-apis/bot/v3/info') {
+        json(res, { code: 0, bot: { open_id: 'ou_bot', app_name: 'fakebot' } })
+        return
+      }
+      if (req.url !== '/callback/ws/endpoint') {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      state.requests += 1
+      if (state.requests === 1) {
+        state.firstAnswerAt = Date.now()
+        res.on('close', () => { state.closed += 1 })
+        if (stall === 'body') {
+          // Headers and half the JSON body, then silence forever.
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.write('{"code":0,"msg":"success","data":{"URL":"ws://127.0.0.1:1"')
+        }
+        // 'head': accept the request and never answer at all.
+        return
+      }
+      json(res, { code: 0, msg: 'success', data: { URL: wss.url, ClientConfig: { PingInterval: 90, ReconnectInterval: 90 } } })
+    })
+    const wss = await fakeWsServer({ onSocket() {} })
+    await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
+    const fake = {
+      api: `http://127.0.0.1:${http.address().port}`,
+      close: () => { wss.close(); http.closeAllConnections?.(); http.close() },
+    }
+    const statuses = []
+    const handle = feishu.connect(FIELDS, {
+      fetch: globalThis.fetch,
+      WebSocket: globalThis.WebSocket,
+      config: { api: fake.api, fetchTimeoutMs: 150 },
+      runtime: { get: () => ({}), set: () => {} },
+      log: { warn: () => {} },
+    }, { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+    // Every resource of the case dies with the test whether the assertions
+    // pass or fail: a regression in this test must fail fast, never hang the
+    // file on servers nobody closed.
+    t.after(() => {
+      handle.stop()
+      http.closeAllConnections?.()
+      http.close()
+      wss.close()
+    })
+
+    assert.equal(await until(() => state.requests >= 1, 60), true, `[${stall}] the first endpoint lookup is in flight`)
+    assert.equal(
+      await until(() => state.requests >= 2 && statuses.some(status => status.state === 'ready'), 120),
+      true, `[${stall}] the stalled lookup timed out, retried and reached ready — the connection never sat in connecting until stop()`,
+    )
+    const elapsed = Date.now() - state.firstAnswerAt
+    assert.ok(elapsed < 2_000, `[${stall}] the retry recovered inside the deadline window, not after a server or OS timeout (took ${elapsed}ms)`)
+    if (stall === 'body') {
+      assert.equal(state.closed, 1, '[body] the deadline aborted the half-read body — the server saw the response dropped')
+    }
+    assert.equal(statuses.some(status => status.state === 'error'), false, `[${stall}] a stalled endpoint is a retry, never a terminal error`)
+    handle.stop()
+    http.closeAllConnections?.()
+    http.close()
+    wss.close()
+  }
+  await runCase('head')
+  await runCase('body')
 })

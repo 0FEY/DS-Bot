@@ -140,9 +140,9 @@ export async function parseSigningConfig(env) {
   return { privateJwk: normalizedPrivate, publicKeys }
 }
 
-export async function signAccessToken(privateJwk, claims) {
+export async function signAccessToken(privateJwk, claims, { typ = 'JWT' } = {}) {
   const kid = privateJwk.kid ?? await jwkThumbprint(privateJwk)
-  const header = { alg: 'EdDSA', typ: 'JWT', kid }
+  const header = { alg: 'EdDSA', typ, kid }
   const encodedHeader = toBase64Url(encoder.encode(JSON.stringify(header)))
   const encodedPayload = toBase64Url(encoder.encode(JSON.stringify(claims)))
   const signingInput = `${encodedHeader}.${encodedPayload}`
@@ -151,7 +151,7 @@ export async function signAccessToken(privateJwk, claims) {
   return `${signingInput}.${toBase64Url(new Uint8Array(sig))}`
 }
 
-export async function verifyAccessToken(token, publicKeys, { issuer, audience, nowSec = Math.floor(Date.now() / 1000), clockSkewSec = 30 } = {}) {
+export async function verifyAccessToken(token, publicKeys, { issuer, audience, expectedTyp, nowSec = Math.floor(Date.now() / 1000), clockSkewSec = 30 } = {}) {
   if (typeof token !== 'string') return { ok: false, code: 'ACCOUNT_AUTH_INVALID' }
   const parts = token.split('.')
   if (parts.length !== 3) return { ok: false, code: 'ACCOUNT_AUTH_INVALID' }
@@ -166,6 +166,9 @@ export async function verifyAccessToken(token, publicKeys, { issuer, audience, n
     return { ok: false, code: 'ACCOUNT_AUTH_INVALID' }
   }
   if (!header || header.alg !== 'EdDSA' || !payload || typeof payload !== 'object') {
+    return { ok: false, code: 'ACCOUNT_AUTH_INVALID' }
+  }
+  if (expectedTyp && header.typ !== expectedTyp) {
     return { ok: false, code: 'ACCOUNT_AUTH_INVALID' }
   }
   const candidates = typeof header.kid === 'string' && header.kid !== ''

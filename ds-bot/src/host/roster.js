@@ -1,6 +1,6 @@
 // Roster: creating, changing, and deleting Bots and group chats, the Main Bot role, and
 // the first Main Bot of a new team.
-import { isMissingSessionError, openSessions, ownChatSessions, retiredTaskSessionIds } from './threads.js'
+import { foregroundAddress, isMissingSessionError, openSessions, ownChatSessions, retiredTaskSessionIds } from './threads.js'
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { agentAvatar } from '../shared/agent-routes.js'
@@ -116,10 +116,11 @@ export function install(rt) {
           const senderName = rt.botOf?.(current.botId)?.name ?? 'The other Bot'
           const tag = current.workRef ? ` #${current.workRef}` : ''
           const summaryText = reason || `${senderName} was stopped.`
-          const res = db.stopWork(workId, {
+          const { executionSnapshots, ...res } = db.stopWork(workId, {
             reason: summaryText,
             by,
             cascadeChildren: true,
+            captureExecution: true,
             summary: summaryText,
             resultMeta: {
               role: 'reply',
@@ -136,7 +137,7 @@ export function install(rt) {
           })
           if (res.settled) {
             stoppedWorkIds.add(workId)
-            settledEvents.push(res)
+            settledEvents.push({ res, executionSnapshots })
             for (const childId of res.stoppedChildren ?? []) stoppedWorkIds.add(childId)
             for (const parentId of res.wokenParents ?? []) wokenWorkIds.add(parentId)
             for (const askerId of res.wokenAskers ?? []) wokenWorkIds.add(askerId)
@@ -145,15 +146,16 @@ export function install(rt) {
       })
     } catch (error) {
       rt.warn?.('ds-bot: stopping coordination works failed: %s', error?.message ?? error)
+      return { stoppedWorkIds: [], wokenWorkIds: [] }
     }
 
-    for (const settled of settledEvents) {
-      rt.emitWorkSettled?.({ outcome: 'stopped', ...settled })
+    for (const { res } of settledEvents) {
+      rt.emitWorkSettled?.({ outcome: 'stopped', ...res })
     }
 
-    if (stoppedWorkIds.size > 0 && typeof rt.abortWorkExecution === 'function') {
-      await Promise.allSettled([...stoppedWorkIds].map(workId =>
-        Promise.resolve(rt.abortWorkExecution(workId, { reason, by, cascadeChildren: false })).catch(() => {})))
+    if (typeof rt.abortWorkExecution === 'function') {
+      await Promise.allSettled(settledEvents.map(({ executionSnapshots }) =>
+        rt.abortWorkExecution({ executionSnapshots }, { reason, by })))
     }
     if (wokenWorkIds.size > 0) {
       void Promise.resolve(rt.kickScheduler?.()).catch(() => {})
@@ -1078,15 +1080,12 @@ export function install(rt) {
     const notes = []
     if (bot.role !== roleBefore) notes.push(`Your role is now "${bot.role || '(none)'}"`)
     if (bot.instructions !== instructionsBefore) notes.push(`Your instructions now read:\n${bot.instructions || '(none)'}`)
-    // A held greeting means the model pick is still open: the kickoff it later sends
-    // already reads the new profile, and a notice would start a turn before that.
-    // A Bot editing itself in its own chat just got the tool result in the turn
-    // that made the edit; a notice there would only buy it a second, unsolicited
-    // reply. The same edit made from a group Session reaches no own-chat turn, so
-    // the notice still goes out.
+    // A held greeting already reads the new profile when the model is picked.
+    // A Bot editing itself in its own chat sees the change in the tool result.
+    // An edit from a group Session still leaves a note in the own chat.
     const selfEditInChat = actorId === bot.id && fromSessionId === rt.chatOf(bot.id)
     if (notes.length > 0 && bot.kickoff === undefined && !selfEditInChat) {
-      void rt.deliver({ toId: bot.id, text: notes.join('\n'), role: 'update' })
+      void rt.deliver({ toId: bot.id, text: notes.join('\n'), role: 'update', wake: false, logicalAddress: foregroundAddress(bot.id) })
         .catch(error => rt.warn('ds-bot: profile update for %s not delivered: %s', bot.name, error?.message ?? error))
     }
     // A workspace-only model belongs on the new part, not on a Session that
@@ -1398,6 +1397,8 @@ export function install(rt) {
     // A member who leaves and comes back starts from a fresh look at the log.
     const noteCleanups = []
     for (const member of removed) {
+      const bot = rt.botOf(member)
+      if (bot?.blocked?.roomId === room.id) delete bot.blocked
       if (room.seen) delete room.seen[member]
       rt.forgetSessionChanges?.(room.sessions?.[member])
       for (const segment of room.segments?.[member] ?? []) rt.forgetSessionChanges?.(segment.sessionId)
@@ -1579,6 +1580,9 @@ export function install(rt) {
       // current Session id, so the raw argument can be a Session id whose `delete` and
       // ledger drop would silently miss the room.
       delete state.rooms[room.id]
+      for (const bot of Object.values(state.bots)) {
+        if (bot.blocked?.roomId === room.id) delete bot.blocked
+      }
       for (const map of sessionStateMaps()) {
         for (const sid of sids) delete map[sid]
       }
@@ -1586,6 +1590,7 @@ export function install(rt) {
     const stageDelete = (currentSids) => {
       committedSids = currentSids
       const savedRoom = Object.hasOwn(state.rooms, room.id) ? state.rooms[room.id] : undefined
+      const savedBlocks = Object.values(state.bots).filter(bot => bot.blocked?.roomId === room.id).map(bot => [bot, bot.blocked])
       const savedEntries = []
       for (const map of sessionStateMaps()) {
         for (const sid of committedSids) {
@@ -1614,6 +1619,9 @@ export function install(rt) {
       removeRoomFromState(committedSids)
       return () => {
         if (savedRoom !== undefined) state.rooms[room.id] = savedRoom
+        for (const [bot, blocked] of savedBlocks) {
+          if (bot.blocked === undefined) bot.blocked = blocked
+        }
         for (const [map, sid, value] of savedEntries) map[sid] = value
         for (const [request, status, settledAt, hadAnswerPending, answerPending] of savedRequests) {
           request.status = status

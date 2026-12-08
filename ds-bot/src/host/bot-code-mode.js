@@ -99,8 +99,12 @@ export function installBotCodeMode(rt, { ctx: scopeCtx = rt.ctx, plugin, config 
       const hidden = rt.hiddenToolsFor?.(id)
       return hidden === undefined || hidden.size === 0 ? tools : tools.filter(tool => !hidden.has(tool.name))
     }
+    const filterConnectorTools = tools => {
+      const prefixes = rt.connectorOffFor?.(rt.selfOf?.(id)) ?? []
+      return prefixes.length === 0 ? tools : tools.filter(tool => !prefixes.some(prefix => prefix && tool.name.startsWith(prefix)))
+    }
     try {
-      plugin.apply(scope.ctx, config, { filterTools })
+      plugin.apply(scope.ctx, config, { filterTools: tools => filterConnectorTools(filterTools(tools)), filterConnectorTools })
       scopes.set(id, { agent, key, scope })
     } catch (error) {
       void Promise.resolve().then(() => scope.dispose()).catch(disposeError => {

@@ -1,11 +1,26 @@
 // One Chromium profile per Bot. A Bot's own chat and every group Session it speaks in
 // share this directory, so a new conversation part keeps the login. Another Bot never
 // opens it: profiles are not copied across the team.
-import { randomUUID } from 'node:crypto'
-import { mkdir, open, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { mkdir, open, readFile, realpath, stat, unlink } from 'node:fs/promises'
 import { basename, extname, isAbsolute, join, relative as relativePath } from 'node:path'
+import { replaceFile, writeFileFlushed } from '../files.js'
 import { gateScope } from './gate.js'
 import { runIsolatedScript } from './script-runner.js'
+
+// Login cookies are the session's only state: writing them in place would leave a
+// truncated or empty file behind when the process dies mid-write, so the write goes to
+// its own temporary file first and is published by rename, as every other state file is.
+async function writeCookiesFile(cookieFile, cookies) {
+  const partial = `${cookieFile}.${process.pid}.${randomBytes(6).toString('hex')}.partial`
+  try {
+    await writeFileFlushed(partial, JSON.stringify(cookies), { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+    await replaceFile(partial, cookieFile)
+  } catch (error) {
+    await unlink(partial).catch(() => {})
+    throw error
+  }
+}
 
 const ACTION_TIMEOUT = 5_000
 // How long a click-like action waits after it resolves for the download it may have
@@ -185,14 +200,23 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
   let lastImage = ''
   let activeDownloads = null
   let closed = false
+  let closing = null
+  // A context that ended on its own (crash, external close, browser disconnect) cannot
+  // answer what its cookies are. Its file on disk is the newest state there is, so the
+  // teardown must never overwrite it — not even with the [] a dying answer can fake.
+  let contextEndedExternally = false
   const lifetime = new AbortController()
   const disconnect = () => {
     closed = true
     lifetime.abort(new Error('The browser session is closed. Retry browser_open to reconnect.'))
     activeDownloads?.notify?.()
   }
-  context.on('close', disconnect)
-  browser?.on('disconnected', disconnect)
+  const noteExternalEnd = () => {
+    contextEndedExternally = true
+    disconnect()
+  }
+  context.on('close', noteExternalEnd)
+  browser?.on('disconnected', noteExternalEnd)
   let pendingDelete = null
   let pendingDeleteLocator = null
 
@@ -1265,19 +1289,41 @@ export function createSession({ context, browser, page, botId, userDataDir, cook
         await pending
       }
     },
+    // Teardown runs exactly once, however many callers ask for it or ask again: a
+    // repeated read of a closing context cannot tell a wiped cookie jar from a dead
+    // one, and a second write would persist that confusion over the real cookies.
     async close() {
-      disconnect()
-      context.off?.('close', disconnect)
-      context.off?.('page', onPage)
-      browser?.off?.('disconnected', disconnect)
-      lastImage = ''
-      pages.clear()
-      for (const { download } of activeDownloads?.items ?? []) await download.cancel().catch(() => {})
-      if (browser) { await browser.close().catch(() => {}); return }
-      const cookies = await context.cookies().catch(() => [])
-      const kept = cookies.map(cookie => cookie.expires > 0 ? cookie : { ...cookie, expires: Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60 })
-      await writeFile(cookieFile, JSON.stringify(kept)).catch(() => {})
-      await context.close().catch(() => {})
+      closing ??= (async () => {
+        disconnect()
+        context.off?.('page', onPage)
+        lastImage = ''
+        pages.clear()
+        for (const { download } of activeDownloads?.items ?? []) await download.cancel().catch(() => {})
+        try {
+          if (browser) {
+            await browser.close().catch(() => {})
+            return
+          }
+          // The file keeps the cookies unless the context stayed alive through the
+          // whole read: a context already gone, a read that failed or answered in a
+          // shape cookies never take, or one that ended while the read was in flight
+          // all leave the file untouched, so a crash never masquerades as a logout.
+          // Only a live context that truly answers [] writes [], the way a jar the
+          // user cleared must still clear the file.
+          if (cookieFile && !contextEndedExternally) {
+            const cookies = await context.cookies().catch(() => undefined)
+            if (!contextEndedExternally && Array.isArray(cookies)) {
+              const kept = cookies.map(cookie => cookie.expires > 0 ? cookie : { ...cookie, expires: Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60 })
+              await writeCookiesFile(cookieFile, kept).catch(() => {})
+            }
+          }
+          await context.close().catch(() => {})
+        } finally {
+          context.off?.('close', noteExternalEnd)
+          browser?.off?.('disconnected', noteExternalEnd)
+        }
+      })()
+      return closing
     },
   }
 }

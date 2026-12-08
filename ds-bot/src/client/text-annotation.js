@@ -2,6 +2,7 @@ import { createElement as h, useEffect, useRef, useState } from 'react'
 import { t } from './i18n.js'
 import { CheckIcon, CopyIcon, PencilIcon, QuoteIcon } from './icons.js'
 import { reducedMotion, SPRING_TAP } from './motion.js'
+import { sendDraft } from './send-request.js'
 
 export const quoteMarkdown = text => text.replace(/\r\n?/gu, '\n').split('\n').map(line => `> ${line}`).join('\n')
 export const annotatedMessage = (text, annotation) => [quoteMarkdown(text), annotation.trim()].filter(Boolean).join('\n\n')
@@ -76,6 +77,7 @@ export function TextSelectionAction({
   const [copied, setCopied] = useState(false)
   const field = useRef(null)
   const pending = useRef(false)
+  const pendingSend = useRef(null)
   const closeTimer = useRef(null)
   const mountedRef = useRef(true)
   useEffect(() => { if (!sessionEnabled && !onCopy) dismiss() }, [sessionEnabled, onCopy, dismiss])
@@ -152,7 +154,7 @@ export function TextSelectionAction({
     pending.current = true
     setSending(true)
     try {
-      await actions.send(sessionId, annotatedMessage(text, annotation))
+      await sendDraft(actions.send, pendingSend, sessionId, annotatedMessage(text, annotation))
       if (!mountedRef.current) return
       close()
     } catch (error) {

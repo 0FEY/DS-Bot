@@ -913,16 +913,19 @@ test('keys and long entries are refused with what to do instead, and a full file
   await assert.rejects(tool('bot_remember', { text: 'x'.repeat(MEMORY_LIMITS.entry + 1) }, 'b2'), /at most 300 characters; this one has 301/)
   await assert.rejects(tool('bot_remember', { text: '  ' }, 'b2'), /Write the entry to save\.$/)
 
-  // A MEMORY.md written past its size by hand still takes a shorter replacement.
+  // A MEMORY.md written past its size by hand still takes a shorter replacement — and
+  // that replacement is a change like any other, so it heals the file: the oldest
+  // entries move out instead of the file staying over budget for good.
   const big = Array.from({ length: 40 }, (_, index) => `- Fact ${index} ${'y'.repeat(250)}`)
   mkdirSync(join(home, 'memory', 'bots', 'b2'), { recursive: true })
   writeFileSync(join(home, 'memory', 'bots', 'b2', 'MEMORY.md'), `# Memory\n\n${big.join('\n')}\n`)
   assert.match(await tool('bot_remember', { text: 'Fact 3 is short now', replace: 'Fact 3 y' }, 'b2'), /is now "Fact 3 is short now"/)
   assert.match(read('bots', 'b2', 'MEMORY.md'), /- Fact 3 is short now \[/)
-  await assert.rejects(tool('bot_forget', { entry: 'Fact 1' }, 'b2'), /matches \d+ entries in your memory; quote more of the one you mean:\n- Fact 1 y+ \(MEMORY\.md\)\n- Fact 10/)
-  // One more, on a MEMORY.md past its size: it is saved, and the oldest move out.
-  assert.match(await tool('bot_remember', { text: 'One more' }, 'b2'), /Saved to your memory.*its \d+ oldest entries moved to \[\[earlier\]\], where bot_recall finds them\./)
-  assert.match(read('bots', 'b2', 'MEMORY.md'), /- One more \[/)
+  assert.match(read('bots', 'b2', 'earlier.md'), /- Fact 0 y+/)
+  await assert.rejects(tool('bot_forget', { entry: 'Fact 1' }, 'b2'), /matches \d+ entries in your memory; quote more of the one you mean:\n- Fact 1\d y+ \(MEMORY\.md\)\n/)
+  // One more, on a MEMORY.md filled to its size: it is saved, and the oldest move out.
+  assert.match(await tool('bot_remember', { text: `One more ${'z'.repeat(290)}` }, 'b2'), /Saved to your memory.*its (?:oldest entry|\d+ oldest entries) moved to \[\[earlier\]\], where bot_recall finds (?:it|them)\./)
+  assert.match(read('bots', 'b2', 'MEMORY.md'), /- One more z/)
   assert.match(read('bots', 'b2', 'earlier.md'), /- Fact \d+ /)
   assert.match(read('bots', 'b2', 'MEMORY.md'), /\[\[earlier\]\]/)
   assert.match(await tool('bot_recall', { topic: 'earlier' }, 'b2'), /- Fact \d+ /)
@@ -1010,13 +1013,14 @@ test('a Session keeps its static system prompt across memory changes and freezes
 })
 
 for (const privateBot of [false, true]) test(`a ${privateBot ? 'private' : 'regular'} Bot drops a legacy frozen snapshot whose memory tool rules are outdated`, async (t) => {
-  const first = start()
+  // The private Bot is written into state.json before the runtime starts. Editing
+  // the file under the running host instead would be an outside edit the host
+  // adopts asynchronously — mid-write it invalidates the memory write lease and
+  // fails bot_remember with ELOCKLOST, a race the test cannot afford.
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify({ ...TEAM, bots: { ...TEAM.bots, b2: { ...TEAM.bots.b2, ...(privateBot ? { private: true } : {}) } } }))
+  const first = start({ home })
   t.after(() => first.stop())
-  if (privateBot) {
-    const team = JSON.parse(readFileSync(join(first.home, 'state.json'), 'utf8'))
-    team.bots.b2.private = true
-    writeFileSync(join(first.home, 'state.json'), JSON.stringify(team))
-  }
   await first.tool('bot_remember', { text: 'Likes tea' }, 'b2')
   const current = first.section('b2')
   const legacy = `${current}\n\n## Your memory (MEMORY.md)\n- Likes tea`.replace(/\bbot_(remember|forget|recall)\b/g, '$1')
@@ -3033,17 +3037,36 @@ test('what is said after a member leaves is still reviewed, for the group', asyn
 
 test('a group deleted while its review writes keeps no more of it, and its folder stays gone', async (t) => {
   const many = Array.from({ length: 8 }, (_, at) => ({ op: 'add', text: `The group likes thing ${at + 1}` }))
-  const { ctx, home, call, stop } = start({ replies: [JSON.stringify({ changes: many })], config: { memoryReviewDelayMs: 0 } })
-  t.after(() => stop())
+  // The write loop parks after the first entry landed and before the second
+  // write begins, so the deletion is guaranteed to interrupt the writes mid-loop
+  // however fast or slow the machine runs them — no wall-clock race.
+  let writeHeld
+  let releaseWrite
+  const held = new Promise(resolve => { writeHeld = resolve })
+  const gate = new Promise(resolve => { releaseWrite = resolve })
+  const beforeWrite = async (change) => {
+    if (change?.op === 'add' && change.text === 'The group likes thing 2') {
+      writeHeld()
+      await gate
+    }
+  }
+  const { ctx, home, call, stop } = start({ replies: [JSON.stringify({ changes: many })], config: { memoryReviewDelayMs: 0, memoryReviewBeforeWrite: beforeWrite } })
+  t.after(() => { releaseWrite(); return stop() })
   await call('state', {})
   ctx.emit('agent/status', { agent: { id: 'g3' }, status: 'idle' })
-  const folder = join(home, 'memory', 'groups', 'r1')
-  while (!existsSync(join(folder, 'MEMORY.md'))) await new Promise(resolve => setImmediate(resolve))
-  assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
+  // The first entry is durable in the group's memory and the loop waits on the second.
+  await held
+  try {
+    assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
+  } finally {
+    releaseWrite()
+  }
   await reviewed(call)
+  const folder = join(home, 'memory', 'groups', 'r1')
   assert.equal(existsSync(folder), false)
   const [archived] = readdirSync(join(home, 'memory', 'archive'))
-  assert.ok(parseMemory(readFileSync(join(home, 'memory', 'archive', archived, 'MEMORY.md'), 'utf8')).entries.length < 8)
+  const entries = parseMemory(readFileSync(join(home, 'memory', 'archive', archived, 'MEMORY.md'), 'utf8')).entries
+  assert.deepEqual(entries.map(entry => entry.text), ['The group likes thing 1'])
   assert.equal(existsSync(join(home, 'memory', 'team', 'MEMORY.md')), false)
 })
 
@@ -3091,15 +3114,35 @@ test('a keeper out of the group during the review keeps the place, and the next 
 
 test('a Bot deleted while its review writes keeps no more of it, and its folder stays gone', async (t) => {
   const many = Array.from({ length: 8 }, (_, at) => ({ op: 'add', text: `The user likes thing ${at + 1}` }))
-  const { ctx, home, call, stop } = start({ replies: [JSON.stringify({ changes: many })], config: { memoryReviewDelayMs: 0 } })
-  t.after(() => stop())
+  // Same deterministic interruption as the group's deletion: the write loop
+  // parks after the first entry landed and before the second write begins.
+  let writeHeld
+  let releaseWrite
+  const held = new Promise(resolve => { writeHeld = resolve })
+  const gate = new Promise(resolve => { releaseWrite = resolve })
+  const beforeWrite = async (change) => {
+    if (change?.op === 'add' && change.text === 'The user likes thing 2') {
+      writeHeld()
+      await gate
+    }
+  }
+  const { ctx, home, call, stop } = start({ replies: [JSON.stringify({ changes: many })], config: { memoryReviewDelayMs: 0, memoryReviewBeforeWrite: beforeWrite } })
+  t.after(() => { releaseWrite(); return stop() })
   await call('state', {})
   ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
-  const folder = join(home, 'memory', 'bots', 'b2')
-  while (!existsSync(join(folder, 'MEMORY.md'))) await new Promise(resolve => setImmediate(resolve))
-  assert.equal((await call('delete-bot', { id: 'b2' })).ok, true)
+  // The first entry is durable in the Bot's memory and the loop waits on the second.
+  await held
+  try {
+    assert.equal((await call('delete-bot', { id: 'b2' })).ok, true)
+  } finally {
+    releaseWrite()
+  }
   await reviewed(call)
+  const folder = join(home, 'memory', 'bots', 'b2')
   assert.equal(existsSync(folder), false)
+  const [archived] = readdirSync(join(home, 'memory', 'archive'))
+  const entries = parseMemory(readFileSync(join(home, 'memory', 'archive', archived, 'MEMORY.md'), 'utf8')).entries
+  assert.deepEqual(entries.map(entry => entry.text), ['The user likes thing 1'])
 })
 
 test('a long user message keeps both ends for the review', async (t) => {
@@ -3938,4 +3981,76 @@ test('backfill still reads archived parts when the current group Session is gone
   assert.match(requests[0].messages[0].content[0].text, /\nUser: Keep everything in UTC\n/)
   assert.deepEqual(JSON.parse(read('reviewed.json')), { 'group:r1': 80 })
   assert.deepEqual(warnings.filter(line => line.includes('left its log')), [])
+})
+
+test('a MEMORY.md already over its size heals on a replace that leaves it shorter but still over', async (t) => {
+  // The trim ran only when the write made the counted body bigger. A file already over
+  // the limit (edited by hand, or written before the limit was lowered) therefore stayed
+  // over it for good: a replace that saves a few characters changed nothing, and every
+  // conversation kept reading a memory past its budget.
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-'))
+  const dir = join(home, 'memory', 'bots', 'b2')
+  mkdirSync(dir, { recursive: true })
+  const entry = (at, width) => `- Fact ${at} ${'y'.repeat(width)} [added: 2026-01-${String(at).padStart(2, '0')}]`
+  writeFileSync(join(dir, 'MEMORY.md'), `# Memory\n\n${Array.from({ length: 30 }, (_, at) => entry(at + 1, 280)).join('\n')}\n\n## Index\n`)
+  const { tool, read, stop } = start({ home })
+  t.after(() => stop())
+  const counted = () => parseMemory(read('bots', 'b2', 'MEMORY.md')).entries.reduce((sum, item) => sum + item.text.length, 0)
+  assert.ok(counted() > MEMORY_LIMITS.bot, `the file starts over the limit (${counted()})`)
+  assert.equal(existsSync(join(dir, 'earlier.md')), false)
+  // Five counted characters fewer per entry: the body shrinks, and stays over the limit.
+  const answer = await tool('bot_remember', { text: `Fact 7 ${'z'.repeat(275)}`, replace: 'Fact 7 ' }, 'b2')
+  assert.match(answer, /is now/)
+  assert.ok(counted() <= MEMORY_LIMITS.bot, `the file heals (${counted()} of ${MEMORY_LIMITS.bot})`)
+  assert.equal(existsSync(join(dir, 'earlier.md')), true)
+  assert.match(read('bots', 'b2', 'earlier.md'), /Fact 1 /)
+  assert.match(read('bots', 'b2', 'MEMORY.md'), /Fact 7 /)
+})
+
+test('a topic write also heals a MEMORY.md that is already over its size', async (t) => {
+  // Adding a topic links it from MEMORY.md, so that write lands on the main file too.
+  // While the file is over its limit the link is what pushes it further, and the same
+  // pass moves the oldest entries out instead of leaving the file over budget.
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-'))
+  const dir = join(home, 'memory', 'bots', 'b2')
+  mkdirSync(dir, { recursive: true })
+  const entry = (at, width) => `- Fact ${at} ${'y'.repeat(width)} [added: 2026-01-${String(at).padStart(2, '0')}]`
+  writeFileSync(join(dir, 'MEMORY.md'), `# Memory\n\n${Array.from({ length: 30 }, (_, at) => entry(at + 1, 280)).join('\n')}\n\n## Index\n`)
+  const { tool, read, stop } = start({ home })
+  t.after(() => stop())
+  const counted = () => parseMemory(read('bots', 'b2', 'MEMORY.md')).entries.reduce((sum, item) => sum + item.text.length, 0)
+  assert.ok(counted() > MEMORY_LIMITS.bot, `the file starts over the limit (${counted()})`)
+  assert.match(await tool('bot_remember', { text: 'Flies from Hangzhou', topic: 'Travel' }, 'b2'), /in the new topic \[\[travel\]\], linked from MEMORY\.md/)
+  assert.match(read('bots', 'b2', 'MEMORY.md'), /\[\[travel\]\]/)
+  assert.ok(counted() <= MEMORY_LIMITS.bot, `the file heals (${counted()} of ${MEMORY_LIMITS.bot})`)
+  assert.equal(existsSync(join(dir, 'earlier.md')), true)
+  assert.match(read('bots', 'b2', 'earlier.md'), /Fact 1 /)
+  assert.match(read('bots', 'b2', 'travel.md'), /Flies from Hangzhou/)
+})
+
+test('a replace keeps the source, the actor and the day the entry was saved', async (t) => {
+  // A replace rewrites the line, and it rewrote every field with it: the entry's source,
+  // the actor and the day it was saved became the current conversation's, so a batch of
+  // updates lost the provenance of every entry it touched, and only journal.jsonl still
+  // had it. The text changes now, and the change itself is recorded as `updated`.
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-'))
+  const dir = join(home, 'memory', 'bots', 'b2')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(
+    join(dir, 'MEMORY.md'),
+    '# Memory\n\n- User prefers short replies [id: 1a2b; source: part 2 #1234; by: Coder; added: 2026-01-02]\n\n## Index\n',
+  )
+  const { tool, read, stop } = start({ home })
+  t.after(() => stop())
+  assert.match(
+    await tool('bot_remember', { text: 'User prefers detailed replies', replace: 'short replies' }, 'b2'),
+    /is now "User prefers detailed replies"/,
+  )
+  const line = read('bots', 'b2', 'MEMORY.md').split('\n').find(item => item.startsWith('- '))
+  assert.match(line, /^- User prefers detailed replies \[/)
+  assert.match(line, /id: 1a2b/)
+  assert.match(line, /source: part 2 #1234/)
+  assert.match(line, /by: Coder/)
+  assert.match(line, /added: 2026-01-02/)
+  assert.match(line, /updated: \d{4}-\d{2}-\d{2}/)
 })

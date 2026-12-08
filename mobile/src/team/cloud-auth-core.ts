@@ -245,10 +245,13 @@ export function createCloudAuthClient(deps: {
   tokenTimeoutMs?: number
 }) {
   const listeners = new Set<() => void>()
-  const authInfoCache = new Map<string, { at: number; info: RelayAuthInfo }>()
+  const authInfoCache = new Map<string, { at: number; ok: boolean; info: RelayAuthInfo }>()
   const trustedRelaysCache = new Map<string, { at: number; relays: string[] }>()
   let cachedAccess: { issuer: string; token: string; expiresAt: number } | null = null
   let refreshInFlight: Promise<string | undefined> | null = null
+  // Bumped whenever the session is replaced (signed in or out): a refresh already on
+  // the wire carries the old session, and its answer must not overwrite the new one.
+  let sessionGen = 0
   const now = deps.now ?? (() => Date.now())
   const defaultFetch = deps.fetchFn ?? fetch
   const authInfoTimeoutMs = deps.authInfoTimeoutMs ?? DEFAULT_AUTH_INFO_TIMEOUT_MS
@@ -277,7 +280,7 @@ export function createCloudAuthClient(deps: {
     if (!url) return { ok: false, info: { authMode: 'off' } }
     if (!options.bypassCache) {
       const cached = authInfoCache.get(url)
-      if (cached && now() - cached.at < 30_000) return { ok: true, info: cached.info }
+      if (cached && now() - cached.at < 30_000) return { ok: cached.ok, info: cached.info }
     }
     try {
       const res = await fetchJsonWithTimeout<Partial<RelayAuthInfo>>(
@@ -286,7 +289,12 @@ export function createCloudAuthClient(deps: {
         { headers: { accept: 'application/json' } },
         authInfoTimeoutMs,
       )
-      if (!res.ok || !res.json) return { ok: false, info: { authMode: 'off' } }
+      if (!res.ok || !res.json) {
+        if (res.status === 404 || res.status === 405) {
+          authInfoCache.set(url, { at: now(), ok: false, info: { authMode: 'off' } })
+        }
+        return { ok: false, info: { authMode: 'off' } }
+      }
       const json = res.json
       const mode = json.authMode === 'required' || json.authMode === 'optional' ? json.authMode : 'off'
       const safeIssuer = normalizeCloudAuthIssuer(typeof json.authIssuer === 'string' ? json.authIssuer : undefined)
@@ -294,7 +302,7 @@ export function createCloudAuthClient(deps: {
         authMode: mode,
         ...(safeIssuer !== null ? { authIssuer: safeIssuer } : {}),
       }
-      authInfoCache.set(url, { at: now(), info })
+      authInfoCache.set(url, { at: now(), ok: true, info })
       return { ok: true, info }
     } catch {
       return { ok: false, info: { authMode: 'off' } }
@@ -417,12 +425,13 @@ export function createCloudAuthClient(deps: {
     }
   }
 
-  const saveCloudSession = async (session: StoredCloudSession): Promise<void> => {
+  const saveCloudSession = async (session: StoredCloudSession, notifyListeners = true): Promise<void> => {
     await deps.store.setItemAsync(SESSION_KEY, JSON.stringify(session))
-    notify()
+    if (notifyListeners) notify()
   }
 
   const clearCloudSession = async (): Promise<void> => {
+    sessionGen += 1
     cachedAccess = null
     await deps.store.deleteItemAsync(SESSION_KEY).catch(() => {})
     notify()
@@ -550,6 +559,7 @@ export function createCloudAuthClient(deps: {
     }
 
     const ttlSec = typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) ? json.expires_in : 900
+    sessionGen += 1
     cachedAccess = {
       issuer: pending.issuer,
       token: json.access_token,
@@ -569,6 +579,8 @@ export function createCloudAuthClient(deps: {
     options: { issuer?: string; forceRefresh?: boolean; fetchFn?: typeof fetch } = {},
   ): Promise<string | undefined> => {
     const fetchFn = options.fetchFn ?? defaultFetch
+    // Taken before the session is read, so a sign-out during the read still counts.
+    const gen = sessionGen
     const session = await loadCloudSession()
     if (!session) return undefined
     const expectedIssuer = options.issuer?.replace(/\/+$/, '')
@@ -591,6 +603,7 @@ export function createCloudAuthClient(deps: {
         body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: session.refreshToken }),
       }, tokenTimeoutMs)
       const json = res.json
+      if (gen !== sessionGen) return undefined
       if (!res.ok) {
         if (res.status === 400 || res.status === 401) await clearCloudSession()
         return undefined
@@ -602,12 +615,15 @@ export function createCloudAuthClient(deps: {
         token: json.access_token,
         expiresAt: now() + ttlSec * 1000,
       }
+      // Rotating a refresh token does not change the signed-in session; notifying
+      // cloud-auth listeners here would tear down the live or in-flight relay socket.
       await saveCloudSession({
         issuer: session.issuer,
         refreshToken: json.refresh_token,
         user: json.user ?? session.user,
         updatedAt: now(),
-      })
+      }, false)
+      if (gen !== sessionGen) return undefined
       return json.access_token
     })()
       .catch(() => undefined)
@@ -617,6 +633,7 @@ export function createCloudAuthClient(deps: {
   }
 
   const signOutCloudAuth = async (fetchFn: typeof fetch = defaultFetch): Promise<void> => {
+    sessionGen += 1
     const session = await loadCloudSession()
     await clearCloudSession()
     if (session) {

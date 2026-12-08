@@ -117,18 +117,23 @@ test('the IM target picker scrolls and searches without losing selection or keyb
     } finally { await page.close() }
   })
 
-  await t.test('keyboard reopening during the exit restores search focus on the retained input', async () => {
+  await t.test('keyboard reopening during the exit restores search focus and resets the list scroll', async () => {
     const page = await openSettings({ reducedMotion: 'no-preference' })
     try {
       const trigger = page.getByRole('button', { name: 'Talks to' })
       const menu = page.getByRole('menu', { name: 'Talks to' })
       const search = menu.getByRole('searchbox')
+      const list = menu.locator('.bt-model-scroll')
       await trigger.focus()
       await page.keyboard.press('Enter')
       await search.waitFor()
       assert.equal(await search.evaluate(input => input === document.activeElement), true)
-      await page.keyboard.type('Bot 04')
-      assert.equal(await search.inputValue(), 'Bot 04')
+      await page.keyboard.type('Bot')
+      assert.equal(await search.inputValue(), 'Bot')
+      const box = await list.boundingBox()
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height - 20)
+      await page.mouse.wheel(0, 620)
+      await page.waitForFunction(node => node.scrollTop > 0, await list.elementHandle())
 
       // Keep the exit timer from unmounting the input before the keyboard reopens it.
       const time = Date.now()
@@ -143,6 +148,8 @@ test('the IM target picker scrolls and searches without losing selection or keyb
       assert.equal(await search.evaluate((input, retained) => input === retained, original), true)
       assert.equal(await search.inputValue(), '')
       assert.equal(await search.evaluate(input => input === document.activeElement), true)
+      assert.equal(await list.evaluate(node => node.scrollTop), 0)
+      assert.equal(await menu.getByRole('menuitemradio', { name: 'Bot 01' }).getAttribute('aria-checked'), 'true')
       await page.keyboard.type('Bot 20')
       assert.equal(await search.inputValue(), 'Bot 20')
       assert.deepEqual(await menu.getByRole('menuitemradio').allTextContents(), ['Bot 20'])

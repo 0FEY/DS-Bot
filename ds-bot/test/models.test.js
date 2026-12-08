@@ -509,6 +509,48 @@ function storedSessions(records) {
   }
 }
 
+test('local model sync checks actual own, task and group selections before trusting clean witnesses', async () => {
+  const route = { provider: 'local-grok-cli', model: 'devin' }
+  const ref = `${route.provider}/${route.model}`
+  const stale = { ...route, reasoningEffort: 'high' }
+  const ids = ['b1', 'task', 'member']
+  for (const cold of [false, true]) {
+    const actual = new Map(ids.map(id => [id, route]))
+    const records = storedSessions(Object.fromEntries(ids.map(id => [id, { live: !cold }])))
+    const { rt, selected } = bench({ services: {
+      ...records,
+      agents: { get: id => !cold && actual.has(id) ? { model: { current: () => actual.get(id) } } : undefined },
+      sessionProjectionCache: {
+        cachedSnapshot: ({ id }) => ({ values: { modelSelection: { pending: actual.get(id), lastUsed: route } } }),
+      },
+    } })
+    const bot = { id: 'b1', model: ref, effort: 'high', appliedModel: ref,
+      tasks: [{ id: 't', sessionId: 'task', status: 'running', segments: [] }] }
+    rt.state.bots = { b1: bot }
+    rt.state.sessionModelSelections = Object.fromEntries(ids.map(id => [id, { requested: route, resolved: route }]))
+    rt.isLocalAgentRef = value => value === ref
+    rt.groupSessionsOf = () => ['member']
+    const select = rt.ctx.sessionController.selectModel
+    rt.ctx.sessionController.selectModel = async ({ sessionId, ...selection }) => {
+      await select({ sessionId, ...selection })
+      actual.set(sessionId, selection)
+    }
+    if (!cold) {
+      for (const id of ids) await rt.selectSessionModel(id, route)
+      selected.length = 0
+    }
+    for (const id of ids) actual.set(id, stale)
+
+    await rt.syncModels()
+    assert.deepEqual(selected, ids.map(id => `${id}:${ref}`), `must rewrite every ${cold ? 'cold' : 'live'} Session`)
+    assert.deepEqual([...actual.values()], ids.map(() => route))
+    assert.equal(bot.effort, 'high')
+    selected.length = 0
+    await rt.applyModel(bot)
+    assert.deepEqual(selected, [], 'clean Sessions no longer owe a model write')
+  }
+})
+
 // Resuming a stored Session replays its whole log, so a start reads the selection the
 // Session records instead, and resumes only a Session that needs another one.
 test('a stored group Session on the Bot model is not resumed to select it', async () => {

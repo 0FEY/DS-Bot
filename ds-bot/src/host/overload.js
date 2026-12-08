@@ -18,6 +18,28 @@ const INPUT_CONTENT_BLOCKED_CODES = new Set([
   'sensitive_words_detected',
   'input_content_blocked',
 ])
+const LOCAL_AGENT_INPUT_BLOCK_CODES = new Set([
+  ...INPUT_CONTENT_BLOCKED_CODES, 'usage_policy_violation', 'safety_violation', 'cyber_policy', 'misalignment_policy_violation',
+])
+export const isLocalAgentInputBlockCode = code => typeof code === 'string'
+  && LOCAL_AGENT_INPUT_BLOCK_CODES.has(code.trim().replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().replace(/-/g, '_'))
+
+const LOCAL_REFUSAL_PREFIX = String.raw`^(?:(?:api[ \t]+)?error:[ \t]*)?`
+const LOCAL_INPUT_SUBJECT = String.raw`(?:(?:this|the|your)\s+)?(?:content|input|prompt|message|request)\s+`
+const LOCAL_INPUT_REJECTION = String.raw`(?:${LOCAL_INPUT_SUBJECT}(?:(?:was|is|has been)\s+)?)?(?:blocked|rejected|refused)\s+`
+const LOCAL_POLICY_OWNER = String.raw`(?:(?:the|our|its|an|[\w-]+['’]s)\s+)?(?:automated\s+)?`
+const LOCAL_NAMED_CONTENT_POLICY = String.raw`(?:safety|content|usage|acceptable\s+use)\s+polic(?:y|ies)`
+const LOCAL_CONTENT_POLICY = String.raw`(?:${LOCAL_NAMED_CONTENT_POLICY}|safety\s+system|content\s+(?:filter|moderation(?:\s+(?:system|policy))?))`
+const LOCAL_INPUT_REFUSALS = [
+  new RegExp(`${LOCAL_REFUSAL_PREFIX}${LOCAL_INPUT_SUBJECT}(?:(?:was|is|has been)\\s+)?flagged for possible\\s+(?:[a-z-]+\\s+){0,4}(?:risks?|violations?)\\b`, 'i'),
+  new RegExp(`${LOCAL_REFUSAL_PREFIX}${LOCAL_INPUT_REJECTION}(?:by|as a result of|due to)\\s+${LOCAL_POLICY_OWNER}${LOCAL_CONTENT_POLICY}\\b`, 'i'),
+  new RegExp(`${LOCAL_REFUSAL_PREFIX}${LOCAL_INPUT_REJECTION}due to (?:a )?violation of\\s+${LOCAL_POLICY_OWNER}${LOCAL_NAMED_CONTENT_POLICY}\\b`, 'i'),
+  new RegExp(`${LOCAL_REFUSAL_PREFIX}${LOCAL_INPUT_SUBJECT}(?:violates|violated)\\s+${LOCAL_POLICY_OWNER}${LOCAL_CONTENT_POLICY}\\b`, 'i'),
+  // Claude Code's current refusal includes its Usage Policy link. Older versions name the policy in the refusal itself.
+  /^API Error:[ \t]+[^\r\n]+? can['’]t help with this\. Start a new session to continue\.\s*[^\r\n]*?\bhttps:\/\/(?:www\.)?anthropic\.com\/legal\/aup(?=$|[\s)\]?#]|[.,](?=\s|$))/i,
+  new RegExp(`${LOCAL_REFUSAL_PREFIX}(?:Claude Code is )?unable to respond to this request, which appears to violate\\s+${LOCAL_POLICY_OWNER}${LOCAL_NAMED_CONTENT_POLICY}\\b`, 'i'),
+  /^(?:该|这条|您的)?(?:输入|内容|提示词|消息|请求)(?:因|由于)(?:触发|违反)?(?:内容(?:安全|审核|审计)(?:策略)?|内容策略|安全策略|使用政策)(?:而)?(?:被)?(?:拒绝|拦截|阻止)/,
+]
 const CONTENT_MODERATION_CODES = new Set([
   INPUT_CONTENT_BLOCKED,
   'CONTENT_POLICY',
@@ -28,11 +50,20 @@ const GENERIC_HTTP_REQUEST_CODE = /^HTTP_(?:400|404|413|422)$/
 
 const EMBEDDED_HTTP_STATUS = /\b(?:http(?:\/\d(?:\.\d)?)?\s+|status(?:[\s_-]*code)?\s*[:=(]?\s*|(?:error\s*code|returned)\s*[:=(]?\s*)(4\d{2}|5\d{2})(?=$|[\s:,)\]-]|\.(?:\s|$))/i
 
+function structuredHttpStatus(error) {
+  const info = error?.codexErrorInfo
+  const variants = info !== null && typeof info === 'object' ? Object.values(info) : []
+  return [error?.status, error?.statusCode, error?.httpStatusCode, info?.httpStatusCode, ...variants.map(value => value?.httpStatusCode)]
+    .find(status => Number.isInteger(status) && status >= 100 && status <= 599)
+}
+
 // Extract the HTTP error status (400-599) from structured fields, an `HTTP_NNN`
 // code, a leading numeric status prefix, or an explicit embedded status phrase.
 export function httpStatusOfError(error, message = typeof error?.message === 'string' ? error.message.trim() : '') {
   if (typeof error?.status === 'number') return error.status
   if (typeof error?.statusCode === 'number') return error.statusCode
+  const structured = [error, error?.data?.error, error?.data, error?.error].map(structuredHttpStatus).find(status => status !== undefined)
+  if (structured !== undefined) return structured
   const codeMatch = /^HTTP_(\d{3})$/.exec(typeof error?.code === 'string' ? error.code : '')
   if (codeMatch !== null) {
     const parsed = Number(codeMatch[1])
@@ -52,6 +83,12 @@ export function httpStatusOfError(error, message = typeof error?.message === 'st
   }
   return undefined
 }
+
+export function isImageUrlRejection(error, message = error?.message) {
+  return typeof message === 'string' && /'url' field must be a base64[- ]encoded image\b/i.test(message)
+    && httpStatusOfError(error, message) === 400
+}
+
 const HTTP_STATUS_IN_HEAD = /\b(?:http(?:\/\d(?:\.\d)?)?\s+|status(?:[\s_-]*code)?\s*[:=(]?\s*|api\s+error\s*\(\s*)(\d{3})(?=$|[\s:),\]])/i
 
 const MAX_JSON_SCAN_STEPS = 65_536
@@ -155,6 +192,27 @@ function inputContentBlocked(error, message) {
     if (typeof field === 'string' && INPUT_CONTENT_BLOCKED_CODES.has(field.trim().toLowerCase())) return true
   }
   return false
+}
+
+function codexInputBlocked(info) {
+  if (info !== null && typeof info === 'object' && !Array.isArray(info)) {
+    return [info.code, info.type, ...Object.keys(info)].some(isLocalAgentInputBlockCode)
+  }
+  return isLocalAgentInputBlockCode(info)
+}
+
+function localAgentContentBlocked(error, raw) {
+  const body = parseEmbeddedJsonObject(raw)
+  const details = [error, error.error, error.data, error.data?.error, body, body?.error].filter(value => value !== null && typeof value === 'object')
+  const messages = [raw, ...details.slice(1).flatMap(value => [value.message, value.detail, value.additionalDetails])]
+    .filter(value => typeof value === 'string').map(value => value.trim())
+  const non400 = status => status !== undefined && status !== 400
+  if (non400(httpStatusOfError(error, raw)) || details.some(value => non400(structuredHttpStatus(value)))
+    || messages.some(message => non400(httpStatusOfError(undefined, message) ?? statusFromHead(message).status)
+      || isContextOverflowMessage(message) || isRequestTooLargeMessage(error, message))) return false
+  return details.some(value => [value.providerCode, value.errorCode, value.code, value.type].some(isLocalAgentInputBlockCode)
+    || codexInputBlocked(value.codexErrorInfo))
+    || messages.some(message => LOCAL_INPUT_REFUSALS.some(pattern => pattern.test(message.replace(/^Internal error\r?\n/, '').trimStart())))
 }
 
 const TOOL_HISTORY_PATTERNS = [
@@ -285,8 +343,13 @@ export function normalizeFailureCode(error) {
   if ((rawCode === 'INVALID_REQUEST' || rawCode === 'BAD_REQUEST' || rawCode === 'HTTP_400') && inputContentBlocked(error, raw)) {
     return INPUT_CONTENT_BLOCKED
   }
+  if ((rawCode === 'CONTEXT_WINDOW_EXCEEDED' || GENERIC_REQUEST_CODES.has(rawCode) || rawCode === 'HTTP_400')
+    && isImageUrlRejection(error, raw)) return 'INVALID_REQUEST'
   if (rawCode === 'PI_AI_ERROR' && isOverloadFailure(error)) return 'SERVER'
-  if (rawCode === 'LOCAL_AGENT_ERROR' && isOverloadFailure(error)) return 'LOCAL_AGENT_BUSY'
+  if (rawCode === 'LOCAL_AGENT_ERROR') {
+    if (isOverloadFailure(error)) return 'LOCAL_AGENT_BUSY'
+    if (localAgentContentBlocked(error, raw)) return INPUT_CONTENT_BLOCKED
+  }
   if (GENERIC_REQUEST_CODES.has(rawCode) || GENERIC_HTTP_REQUEST_CODE.test(rawCode)) {
     if (isToolHistoryInvalidMessage(raw)) return TOOL_HISTORY_INVALID
     if (isContextOverflowMessage(raw)) return 'CONTEXT_WINDOW_EXCEEDED'
@@ -308,6 +371,7 @@ export function isContentModerationFailure(error) {
   if (error == null || typeof error !== 'object') return false
   if (error.code === 'CONTEXT_WINDOW_EXCEEDED') return false
   if (CONTENT_MODERATION_CODES.has(normalizeFailureCode(error))) return true
+  if (error.code === 'LOCAL_AGENT_ERROR' || error.code === 'LOCAL_AGENT_BUSY') return false
   const raw = typeof error.message === 'string' ? error.message.trim() : ''
   if (raw === '') return false
   const { status: inferred, bodyStart } = statusFromHead(raw)

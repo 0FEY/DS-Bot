@@ -508,6 +508,11 @@ async function runPrompt(session, prompt, requestId) {
     }
     return
   }
+  if (process.argv.includes('--profile-replay-3204')) {
+    const task = /^TASK-B-3204[^\n]*\n\n\[Current input\]/m.test(text) ? 'B' : 'A'
+    finish(`Synthetic result for task ${task}.`)
+    return
+  }
   update(sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: `thought about: ${text.slice(0, 40)}` } })
   update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't0', kind: 'read', status: 'in_progress', locations: [{ path: 'src/a.js' }] })
   update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't1', kind: 'execute', status: 'in_progress', rawInput: { command: 'npm test' } })
