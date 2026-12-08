@@ -2,6 +2,8 @@ export const selectionStyles = [
   ['.unrendered', 'display', 'none'],
   ['.decoration', 'user-select', 'none'],
   ['.prefixed', '-webkit-user-select', 'none'],
+  ['.visibility-hidden', 'visibility', 'hidden'],
+  ['.visibility-collapsed', 'visibility', 'collapse'],
 ]
 
 export const selectionEdges = [
@@ -12,7 +14,7 @@ export const selectionEdges = [
   { name: 'starts at the end of preceding metadata', start: 'beforeText', startOffset: 9, end: 'lineText', endOffset: 10 },
   { name: 'includes timestamp characters', end: 'stampText', endOffset: 2, copyOnly: true },
   { name: 'includes preceding metadata characters', start: 'beforeText', startOffset: 7, end: 'lineText', endOffset: 10, copyOnly: true },
-  { name: 'includes text from two message sources', between: 'empty', end: 'nextText', endOffset: 4, copyOnly: true },
+  { name: 'R3 quotes text from two messages', between: 'empty', end: 'nextText', endOffset: 4 },
   { name: 'ends in an editor', between: 'editor', end: 'editorText', endOffset: 3, hidden: true },
   { name: 'contains only layout whitespace', between: 'whitespace', start: 'space', end: 'space', endOffset: 2, hidden: true },
   { name: 'R2 ends at an empty input boundary', between: 'input', end: 'editor', endOffset: 0 },
@@ -36,6 +38,10 @@ export const selectionEdges = [
   { name: 'R2 skips a prefixed user-select none decoration', between: 'prefixed', end: 'nextText', endOffset: 0 },
   { name: 'R2 retains selectable text inside user-select none', between: 'selectableOverride', end: 'nextText', endOffset: 0, copyOnly: true },
   { name: 'R2 quotes from a paragraph through a code block in one bubble', withCode: true, end: 'stamp', endOffset: 0 },
+  { name: 'R3 quotes across two bubbles in one stack before the timestamp', withSecondBubble: true, end: 'stamp', endOffset: 0 },
+  { name: 'R3 skips inherited visibility hidden before the timestamp', beforeStamp: 'visibilityHidden', visibility: 'hidden', end: 'stamp', endOffset: 0 },
+  { name: 'R3 skips inherited visibility collapse before the timestamp', beforeStamp: 'visibilityCollapsed', visibility: 'collapse', end: 'stamp', endOffset: 0 },
+  { name: 'R3 retains an explicit visibility visible override', beforeStamp: 'visibilityOverride', visibility: 'visible', end: 'stamp', endOffset: 0, copyOnly: true },
 ]
 
 export function mountSelectionRange(document, edge) {
@@ -65,13 +71,24 @@ export function mountSelectionRange(document, edge) {
       selectable.style.setProperty('user-select', 'text')
       return element('div', { class: 'decoration' }, selectable)
     },
+    visibilityHidden: () => element('div', { class: 'visibility-hidden' }, element('span', { 'data-visibility-probe': '' }, 'Hidden')),
+    visibilityCollapsed: () => element('div', { class: 'visibility-collapsed' }, element('span', { 'data-visibility-probe': '' }, 'Collapsed')),
+    visibilityOverride: () => {
+      const visible = element('span', {}, element('b', { 'data-visibility-probe': '' }, 'Visible'))
+      visible.style.setProperty('visibility', 'visible')
+      return element('div', { class: 'visibility-hidden' }, visible)
+    },
     whitespace: () => document.createTextNode('  '),
   }
   const line = element('p', {}, 'Final line of the message.')
-  const bubble = element('div', { 'data-text-interaction-source': '' }, line)
+  const source = { class: 'bt-bubble', 'data-text-interaction-source': '' }
+  const bubble = element('div', source, line)
   if (edge.withCode) bubble.appendChild(element('pre', {}, element('code', {}, 'const answer = 42')))
   const before = edge.before ? variants[edge.before]() : element('div', { id: 'before' }, 'Previous!')
-  const group = element('div', {}, bubble)
+  const message = content => element('div', { class: 'bt-msg' }, element('div', { class: 'bt-msg-line' }, content))
+  const group = element('div', { class: 'bt-astack' }, message(bubble))
+  if (edge.withSecondBubble) group.appendChild(message(element('div', source, 'Second bubble in the message.')))
+  if (edge.beforeStamp) group.appendChild(variants[edge.beforeStamp]())
   if (edge.between && edge.between !== 'empty') group.appendChild(variants[edge.between]())
   if (!edge.between) group.appendChild(element('div', { id: 'stamp', class: edge.stampClass ?? 'bt-utime' }, '12:34'))
   const next = element('div', { 'data-text-interaction-source': '' }, 'Next message.')

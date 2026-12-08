@@ -418,6 +418,10 @@ for (const edge of selectionEdges) {
       useRoster: select => select({ byId: { s1: { id: 'bot-1' } }, roomsById: {} }),
     }))
     try {
+      if (edge.visibility) {
+        const child = container.querySelector('[data-visibility-probe]')
+        assert.equal(window.getComputedStyle(child).visibility, edge.visibility)
+      }
       await React.act(async () => { document.dispatchEvent(makeEvent('mouseup', { button: 0 })) })
       const labels = Array.from(document.body.querySelectorAll('.bt-selection-action'), button => button.getAttribute('aria-label'))
       assert.deepEqual(labels, edge.hidden ? [] : edge.copyOnly ? ['Copy'] : ['Copy', 'Quote', 'Annotate'])

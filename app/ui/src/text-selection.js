@@ -19,10 +19,13 @@ function isSelectableText(node, range, root) {
   const end = node === range.endContainer ? range.endOffset : node.data.length
   if (!/\S/.test(node.data.slice(start, end))) return false
 
+  const textElement = elementOf(node)
   let userSelect
-  for (let element = elementOf(node); element; element = elementOf(element.parentNode)) {
+  for (let element = textElement; element; element = elementOf(element.parentNode)) {
     const style = element.ownerDocument?.defaultView?.getComputedStyle?.(element)
     if (element.hidden || style?.display === 'none') return false
+    // Computed visibility at the text already includes inheritance and overrides.
+    if (element === textElement && (style?.visibility === 'hidden' || style?.visibility === 'collapse')) return false
     // Auto follows the enclosing user-select rule. An explicit value closer to
     // the text can make it selectable inside a non-selectable parent.
     const value = style?.userSelect
@@ -84,8 +87,7 @@ export function readContainerSelection(container, selection) {
   const rect = range.getBoundingClientRect()
   if (!rect || (rect.width === 0 && rect.height === 0)) return null
 
-  const source = start.closest(SOURCE)
-  const quotable = selection.rangeCount === 1 && Boolean(source && source === end.closest(SOURCE))
+  const quotable = selection.rangeCount === 1 && Boolean(start.closest(SOURCE) && end.closest(SOURCE))
   return {
     text,
     rawText,

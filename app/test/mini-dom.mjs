@@ -479,7 +479,12 @@ class RangeMini {
 
 function computedStyle(element) {
   const { style } = element
+  let visibility = ''
+  for (let node = element; node && !visibility; node = node.parentElement) {
+    visibility = node.style.visibility || node.style.getPropertyValue('visibility')
+  }
   return {
+    visibility: visibility || 'visible',
     display: style.display ?? style.getPropertyValue('display'),
     userSelect: style.userSelect ?? style.getPropertyValue('user-select'),
     webkitUserSelect: style.webkitUserSelect ?? style.getPropertyValue('-webkit-user-select'),

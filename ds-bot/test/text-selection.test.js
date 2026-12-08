@@ -16,6 +16,10 @@ for (const edge of selectionEdges) {
     const { window } = new JSDOM(`<style>${rules}</style>`)
     try {
       const { container, range, start, end } = mountSelectionRange(window.document, edge)
+      if (edge.visibility) {
+        const child = container.querySelector('[data-visibility-probe]')
+        assert.equal(window.getComputedStyle(child).visibility, edge.visibility)
+      }
       const selection = window.getSelection()
       selection.addRange(range)
       const result = readContainerSelection(container, selectionForEdge(edge, range, selection))
