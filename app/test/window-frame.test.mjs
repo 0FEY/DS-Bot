@@ -172,10 +172,10 @@ test('chat layout chain locks full viewport height and pins composer to the bott
   assert.ok(rootDecls.has('height:100%'))
   assert.ok(rootDecls.has('overflow:clip'))
 
-  // .dsb-frame defines an explicit single full-height row track instead of relying on implicit auto-row stretch.
+  // .dsb-frame locks row 1 unconditionally to 100% so implicit extra rows can never steal vertical height from .dsb-main.
   const frameDecls = declsOf(appCss, '.dsb-frame')
   assert.ok(frameDecls.has('display:grid'))
-  assert.ok(frameDecls.has('grid-template-rows:minmax(0,1fr)'))
+  assert.ok(frameDecls.has('grid-template-rows:100%'))
   assert.ok(frameDecls.has('overflow:clip'))
 
   // .dsb-side and .dsb-main anchor into row 1 at height:100%, and crashed shell overlays stay out of grid flow.

@@ -9,7 +9,7 @@ body[data-ds-dark-theme]{color-scheme:dark}
 ::-webkit-scrollbar-thumb:hover{background-color:var(--bt-ink-3)}
 ::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}
 
-.dsb-frame{display:grid;grid-template-columns:var(--dsb-side-w,280px) minmax(0,1fr);grid-template-rows:minmax(0,1fr);height:100%;overflow:hidden;overflow:clip}
+.dsb-frame{display:grid;grid-template-columns:var(--dsb-side-w,280px) minmax(0,1fr);grid-template-rows:100%;height:100%;overflow:hidden;overflow:clip}
 .dsb-frame[data-surface=bot],.dsb-frame[data-surface=agent][data-collapsed]{grid-template-columns:minmax(0,1fr)}
 .bt-leftcol{contain:style}
 
