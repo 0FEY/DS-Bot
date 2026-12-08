@@ -237,6 +237,7 @@ const NON_CONTEXT_LIMIT = /\b(?:rate[\s_-]*limit|tokens?\s+per\s+(?:minute|secon
 const INPUT_LENGTH_TERM = /\b(?:input(?:\s+(?:length|tokens?))?|prompt(?:\s+(?:length|tokens?))?|messages?)\b/i
 const OUTPUT_LIMIT_TERM = /\b(?:max[_\s-]?tokens|max[_\s-]?output[_\s-]?tokens|max[_\s-]?completion[_\s-]?tokens)\b/i
 const CONTEXT_LIMIT_TERM = /\b(?:context\s+(?:length|window|limit)|exceed(?:s|ed)?\s+(?:the\s+)?(?:model(?:'s)?\s+)?(?:maximum\s+)?context|too\s+many\s+(?:input|prompt|context)\s+tokens?)\b/i
+const COMBINED_IO_TOKENS_TERM = /\b(?:combined|total)\s+(?:input\s+(?:and|\+)\s+output|prompt\s+(?:and|\+)\s+completion)\s+tokens?\b/i
 const OUTPUT_CONFIG_LIMIT = /\b(?:max[_\s-]?tokens|max[_\s-]?output[_\s-]?tokens|max[_\s-]?completion[_\s-]?tokens)\b[^.\n;]{0,60}\b(?:too\s+(?:large|high|big)|exceed(?:s|ed)?|must\s+be\s+(?:at\s+most|less|<=)|invalid|out\s+of\s+range|greater\s+than|limit|>\s*\d)|\b(?:invalid|unsupported)\s+(?:value\s+for\s+)?[`'"]?(?:max_tokens|max_output_tokens|max_completion_tokens)[`'"]?|\b(?:output|completion)\s+tokens?\s+(?:limit|exceed(?:s|ed)?|too\s+large)\b/i
 const BYTE_PAYLOAD_LIMIT = /(?:^|\b)(?:413(?:\s|:|$|\))|http\s*413\b|status(?:\s+code)?\s*413\b)|(?<![a-z0-9_])request_too_large(?![a-z0-9_])|\b(?:payload|request\s+entity|entity|request\s+body|content|upload)\s+(?:is\s+)?too\s+large\b|\bfailed\s+to\s+buffer\s+the\s+request\s+body\b|\blength\s+limit\s+exceeded\b|\b(?:body|payload|request|content)\s+size\b[^.\n;]{0,40}\b(?:exceed(?:s|ed)?|limit|too\s+large)\b/i
 const CONTEXT_OVERFLOW_PATTERNS = [
@@ -245,6 +246,8 @@ const CONTEXT_OVERFLOW_PATTERNS = [
   /\b(?:request|prompt|input|messages?)\s+(?:is\s+|are\s+)?too\s+(?:large|long)\s+for\s+(?:(?:this|the)\s+)?(?:model(?:'s)?\s+)?(?:context(?:\s+window)?|model)\b/i,
   /\b(?:prompt|input)\s+(?:is\s+)?too\s+long\b/i,
   /\b(?:input|prompt|request|messages?)\b.{0,45}\b(?:exceed(?:s|ed)?|overflows?|is\s+larger\s+than)\b.{0,40}\b(?:the\s+)?(?:model(?:'s)?\s+)?(?:context(?:\s+(?:length|window|limit))?|maximum\s+(?:number\s+of\s+)?(?:input\s+|prompt\s+|context\s+)?tokens?)\b/i,
+  /\b(?:accepts?|allows?|supports?)\s+(?:at\s+most|up\s+to)\s+[\d,]+\s+(?:combined|total)\s+(?:input\s+(?:and|\+)\s+output|prompt\s+(?:and|\+)\s+completion)\s+tokens?\b/i,
+  /\b(?:combined|total)\s+(?:input\s+(?:and|\+)\s+output|prompt\s+(?:and|\+)\s+completion)\s+tokens?\b[^.\n;]{0,60}\b(?:exceed(?:s|ed)?|limit|maximum|at\s+most)\b/i,
   /\btoo\s+many\s+(?:input|prompt|context)\s+tokens\b/i,
   /\b(?:context|prompt|input)\s+token\s+limit\s+exceeded\b/i,
   /\breduce\s+the\s+length\s+of\s+the\s+messages\b/i,
@@ -253,13 +256,14 @@ const CONTEXT_OVERFLOW_PATTERNS = [
 export function isOutputConfigLimitMessage(message) {
   const text = String(message ?? '')
   if (text === '') return false
+  if (COMBINED_IO_TOKENS_TERM.test(text)) return false
   if (INPUT_LENGTH_TERM.test(text) && OUTPUT_LIMIT_TERM.test(text) && CONTEXT_LIMIT_TERM.test(text)) return false
   return OUTPUT_CONFIG_LIMIT.test(text)
 }
 
 export function isContextOverflowMessage(message) {
   const text = String(message ?? '')
-  if (text === '' || NON_CONTEXT_LIMIT.test(text) || isOutputConfigLimitMessage(text)) return false
+  if (text === '' || (NON_CONTEXT_LIMIT.test(text) && !COMBINED_IO_TOKENS_TERM.test(text)) || isOutputConfigLimitMessage(text)) return false
   if (BYTE_PAYLOAD_LIMIT.test(text) && !/\btokens?\b/i.test(text)) return false
   return CONTEXT_OVERFLOW_PATTERNS.some(pattern => pattern.test(text))
 }

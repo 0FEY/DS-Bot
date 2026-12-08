@@ -23,16 +23,24 @@ const RATE_LIMIT_TEXT = /\b(?:rate[\s_-]*limit|tpm|rpm|tpd|rpd|quota)\b/i
 const OUTPUT_LIMIT_TEXT = /\b(?:output|completion|max[_\s-]?output|max[_\s-]?completion|max_tokens)\b/i
 const PROMPT_TOKEN_OVERFLOW = /\b(?:prompt|input)\s+(?:is\s+)?too\s+long\b|\btoo\s+many\s+(?:input|prompt|context)\s+tokens\b|\b(?:context|prompt|input)\s+token\s+limit\s+exceeded\b/i
 const NON_CONTEXT_OVERFLOW = /\b(?:rate[\s_-]*limit|tokens?\s+per\s+(?:minute|second|hour|day)|tpm|rpm|tpd|rpd|quota|output\s+tokens?\s+limit|completion\s+tokens?\s+limit)\b/i
+const COMBINED_IO_TOKENS_TERM = /\b(?:combined|total)\s+(?:input\s+(?:and|\+)\s+output|prompt\s+(?:and|\+)\s+completion)\s+tokens?\b/i
 const BYTE_PAYLOAD_OVERFLOW = /(?:^|\b)(?:413(?:\s|:|$|\))|http\s*413\b|status(?:\s+code)?\s*413\b)|(?<![a-z0-9_])request_too_large(?![a-z0-9_])|\b(?:payload|request\s+entity|entity|request\s+body|body|content|upload)\s+(?:is\s+)?too\s+large\b|\bfailed\s+to\s+buffer\s+the\s+request\s+body\b|\b(?:body|payload|request|content)\s+size\b[^.\n;]{0,40}\b(?:exceed(?:s|ed)?|limit|too\s+large)\b|\b\d+(?:[.,]\d+)?\s*(?:bytes?|octets?|kib|mib|gib|kb|mb|gb|tb)\b/i
 
 const CONTEXT_WINDOW_LIMIT_PATTERNS = [
   { regex: /(?:max(?:imum)?\s+)?context\s+(?:length|window|size)\s*(?:limit)?\s*(?:is|of|:|=|\()\s*([\d,]+)/gi, contextAnchored: true },
+  { regex: /\b(?:accepts?|allows?|supports?)\s+(?:at\s+most|up\s+to)\s+([\d,]+)\s+(?:combined|total)\s+(?:input\s+(?:and|\+)\s+output|prompt\s+(?:and|\+)\s+completion)\s+tokens?\b/gi, contextAnchored: true },
+  { regex: /\b(?:combined|total)\s+(?:input\s+(?:and|\+)\s+output|prompt\s+(?:and|\+)\s+completion)\s+tokens?\s+limit\s*(?:is|of|:|=|\()\s*([\d,]+)/gi, contextAnchored: true },
   { regex: /\btokens?\s*>\s*([\d,]+)\s*(?:max(?:imum)?|limit|tokens?)/gi, contextAnchored: false },
   { regex: /maximum\s+(?:number\s+of\s+)?(?:input\s+|prompt\s+|context\s+)?tokens?\s*(?:allowed|supported|permitted)?\s*(?:is|of|:|=|\()\s*([\d,]+)/gi, contextAnchored: false },
   { regex: /\bcontext(?:\s+tokens?)?\s+limit\s*(?:is|of|:|=|\()\s*([\d,]+)/gi, contextAnchored: true },
   { regex: /\b(?:(?:input|prompt)\s+)?tokens?\s+limit\s*(?:is|of|:|=|\()\s*([\d,]+)/gi, contextAnchored: false },
   { regex: /\b(?:input|prompt)\s+limit\s*(?:is|of|:|=|\()\s*([\d,]+)\s*\)?\s*tokens?\b/gi, contextAnchored: false },
   { regex: /\b(?:context|prompt|input|window)\b[^.\n;]{0,40}\blimit\s*(?:is|of|:|=)\s*([\d,]+)\s*tokens?\b/gi, contextAnchored: false },
+]
+
+const COMBINED_OUTPUT_RESERVE_PATTERNS = [
+  /\b(?:asks?\s+for|requested|requesting)\s+([\d,]+)\s+(?:output|completion)\s+tokens?\b/gi,
+  /\bmax[_\s-]?(?:output[_\s-]?|completion[_\s-]?)?tokens?\s*(?:is|of|:|=|\()\s*([\d,]+)/gi,
 ]
 
 const parsePositiveTokens = (raw) => {
@@ -72,6 +80,23 @@ export function parseContextWindowLimit(message) {
   return undefined
 }
 
+// Extracts the requested output-token reservation reported inside a combined
+// input+output overflow error (e.g. "accepts at most 1048576 combined input and
+// output tokens. However, your request has 804619 input tokens and asks for
+// 384000 output tokens."). Ignored for standalone output-limit messages.
+export function parseCombinedOutputReserve(message) {
+  const text = String(message ?? '')
+  if (text === '' || !COMBINED_IO_TOKENS_TERM.test(text)) return undefined
+  for (const regex of COMBINED_OUTPUT_RESERVE_PATTERNS) {
+    regex.lastIndex = 0
+    for (const match of text.matchAll(regex)) {
+      const parsed = parsePositiveTokens(match[1])
+      if (parsed !== undefined) return parsed
+    }
+  }
+  return undefined
+}
+
 // Distinguishes genuine token/context-window overflow evidence from HTTP
 // byte-size payload rejections (including HTTP 413 / payload-too-large errors
 // that DSH's pi-ai adapter maps to `CONTEXT_WINDOW_EXCEEDED`) and unrelated
@@ -88,7 +113,7 @@ export function isTokenContextOverflow(errorOrFailure) {
   const inspectMessage = (msg) => {
     if (msg === '') return
     if (BYTE_PAYLOAD_OVERFLOW.test(msg)) sawByteOr413 = true
-    if (NON_CONTEXT_OVERFLOW.test(msg)) {
+    if (NON_CONTEXT_OVERFLOW.test(msg) && !COMBINED_IO_TOKENS_TERM.test(msg)) {
       sawNonContext = true
       return
     }
@@ -144,6 +169,26 @@ function parseContextWindowLimitFromError(errorOrFailure, fallbackMessage) {
     }
     const message = current?.message ?? current?.failure?.message ?? (typeof current === 'string' ? current : undefined)
     const parsed = parseContextWindowLimit(message)
+    if (parsed !== undefined) return parsed
+    current = typeof current === 'object' ? (current.cause ?? current.failure?.cause) : undefined
+  }
+  return undefined
+}
+
+function parseCombinedOutputReserveFromError(errorOrFailure, fallbackMessage) {
+  const direct = parseCombinedOutputReserve(fallbackMessage)
+  if (direct !== undefined) return direct
+  if (errorOrFailure === undefined || errorOrFailure === null) return undefined
+  if (typeof errorOrFailure === 'string') return parseCombinedOutputReserve(errorOrFailure)
+  const seen = new Set()
+  let current = errorOrFailure
+  for (let depth = 0; current !== undefined && current !== null && depth < 8; depth += 1) {
+    if (typeof current === 'object') {
+      if (seen.has(current)) break
+      seen.add(current)
+    }
+    const message = current?.message ?? current?.failure?.message ?? (typeof current === 'string' ? current : undefined)
+    const parsed = parseCombinedOutputReserve(message)
     if (parsed !== undefined) return parsed
     current = typeof current === 'object' ? (current.cause ?? current.failure?.cause) : undefined
   }
@@ -447,7 +492,7 @@ export function install(rt) {
     }
   }
 
-  function learnedCeilingOf(provider, model, { route, declared } = {}) {
+  function learnedEntryOf(provider, model, { route, declared } = {}) {
     const key = modelRouteKey(provider, model)
     if (key === undefined) return undefined
     const entry = learnedCeilings.get(key)
@@ -465,7 +510,11 @@ export function install(rt) {
         return undefined
       }
     }
-    return entry.window
+    return entry
+  }
+
+  function learnedCeilingOf(provider, model, { route, declared } = {}) {
+    return learnedEntryOf(provider, model, { route, declared })?.window
   }
 
   // Learns or tightens a per-`provider/model` runtime ceiling after genuine
@@ -504,10 +553,20 @@ export function install(rt) {
     if (candidate === undefined) return undefined
     const declared = lastDeclared.get(key)
     const existing = learnedCeilings.get(key)
-    const previous = existing !== undefined && existing.fingerprint === fingerprint ? existing.window : undefined
+    const sameFingerprint = existing !== undefined && existing.fingerprint === fingerprint
+    const previous = sameFingerprint ? existing.window : undefined
     const next = previous !== undefined ? Math.min(previous, candidate) : candidate
+    const parsedReserve = parseCombinedOutputReserveFromError(error, message)
+    const validParsedReserve = parsedReserve !== undefined && parsedReserve < next ? parsedReserve : undefined
+    const previousReserve = sameFingerprint && Number.isInteger(existing.reserve) && existing.reserve > 0
+      ? existing.reserve
+      : undefined
+    const nextReserve = previousReserve !== undefined && validParsedReserve !== undefined
+      ? Math.max(previousReserve, validParsedReserve)
+      : (validParsedReserve ?? previousReserve)
     learnedCeilings.set(key, {
       window: next,
+      ...(nextReserve !== undefined ? { reserve: nextReserve } : {}),
       source: parsed !== undefined ? 'learned-limit' : 'learned-overflow',
       at: Date.now(),
       fingerprint,
@@ -737,9 +796,19 @@ export function install(rt) {
     const key = modelRouteKey(route.provider, route.model)
     const applyLearned = (resolved, observedDeclared) => {
       if (key !== undefined && observedDeclared !== undefined) lastDeclared.set(key, observedDeclared)
-      const ceiling = learnedCeilingOf(route.provider, route.model, { route, declared: observedDeclared })
-      if (ceiling !== undefined && (resolved.window === undefined || ceiling < resolved.window)) {
-        return { ...resolved, window: ceiling, source: 'learned' }
+      const learned = learnedEntryOf(route.provider, route.model, { route, declared: observedDeclared })
+      if (learned === undefined) return resolved
+      const ceiling = learned.window
+      const tightenWindow = ceiling !== undefined && (resolved.window === undefined || ceiling < resolved.window)
+      const learnedReserve = Number.isInteger(learned.reserve) && learned.reserve > 0 ? learned.reserve : undefined
+      const tightenReserve = learnedReserve !== undefined && learnedReserve > (resolved.reserve ?? 0)
+      if (tightenWindow || tightenReserve) {
+        return {
+          ...resolved,
+          window: tightenWindow ? ceiling : resolved.window,
+          reserve: tightenReserve ? learnedReserve : resolved.reserve,
+          source: 'learned',
+        }
       }
       return resolved
     }

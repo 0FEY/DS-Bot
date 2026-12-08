@@ -4,8 +4,9 @@ import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import * as PiAiPlugin from '@deepseek-ai/dsh-llm-pi-ai'
-import { install as installContextRuntime, isTokenContextOverflow, parseContextWindowLimit } from '../src/host/context-runtime.js'
+import { install as installContextRuntime, isTokenContextOverflow, parseCombinedOutputReserve, parseContextWindowLimit } from '../src/host/context-runtime.js'
 import { install as installModels } from '../src/host/models.js'
+import { isContextOverflowMessage, isOutputConfigLimitMessage, normalizeFailureCode } from '../src/host/overload.js'
 import { install as installParts } from '../src/host/parts.js'
 import { DEEPSEEK_DEFAULTS, PI_AI_DEFAULTS, install as installProviders } from '../src/host/providers.js'
 import { DEFAULT_WINDOW, linesFor } from '../src/host/steward.js'
@@ -1475,4 +1476,163 @@ test('isSyntheticPiAiDefaultWindow does not cache empty discovery, normalizes mo
   assert.equal(newlyAdded.window, 1_000_000, 'expired TTL refreshes catalog and recognizes new 1M model')
   assert.equal(newlyAdded.source, 'model-declared')
   assert.equal(discoverCalls, 4)
+})
+
+test('combined input+output token overflow (#3491) is classified, parsed, and learns output reserve without misclassifying standalone output limits', async () => {
+  const exact3491 = 'This model configuration accepts at most 1048576 combined input and output tokens. However, your request has 804619 input tokens and asks for 384000 output tokens.'
+
+  // 1) Overload classification recognizes combined input+output overflow under generic 400/INVALID_REQUEST.
+  assert.equal(isOutputConfigLimitMessage(exact3491), false)
+  assert.equal(isContextOverflowMessage(exact3491), true)
+  assert.equal(normalizeFailureCode({ code: 'HTTP_400', status: 400, message: exact3491 }), 'CONTEXT_WINDOW_EXCEEDED')
+  assert.equal(normalizeFailureCode({ code: 'INVALID_REQUEST', status: 400, message: exact3491 }), 'CONTEXT_WINDOW_EXCEEDED')
+
+  // Combined phrasing mentioning "output tokens limit" must not be swallowed by standalone output-limit guards.
+  const combinedVariant = 'Request rejected: combined input and output tokens limit is 1048576 (input: 804619, requested 384000 output tokens).'
+  assert.equal(isOutputConfigLimitMessage(combinedVariant), false)
+  assert.equal(isContextOverflowMessage(combinedVariant), true)
+  assert.equal(parseContextWindowLimit(combinedVariant), 1_048_576)
+  assert.equal(parseCombinedOutputReserve(combinedVariant), 384_000)
+
+  // Standalone output-parameter errors remain excluded.
+  assert.equal(isContextOverflowMessage('output token limit is 4096'), false)
+  assert.equal(isContextOverflowMessage('max_tokens 4096 is too large'), false)
+  assert.equal(parseContextWindowLimit('output token limit is 4096'), undefined)
+  assert.equal(parseCombinedOutputReserve('output token limit is 4096'), undefined)
+
+  // 2) ContextRuntime parses both the combined ceiling and the requested output reserve.
+  assert.equal(parseContextWindowLimit(exact3491), 1_048_576)
+  assert.equal(parseCombinedOutputReserve(exact3491), 384_000)
+  assert.equal(isTokenContextOverflow({ code: 'INVALID_REQUEST', status: 400, message: exact3491 }), true)
+
+  // 3) Learning from the #3491 400 error lowers usable/hard/check below the 664,576 cliff even when
+  // the declared model window (1,000,000) is smaller than the provider's combined limit (1,048,576)
+  // and defaultMaxTokens was not exposed by resolveModelInfo.
+  const ctx = fakeContext()
+  ctx.llm = {
+    resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 } }),
+  }
+  const rt = { ctx, config: { checkRatio: 0.86 }, state: {} }
+  const cr = installContextRuntime(rt)
+  const route = { provider: 'gateway', model: 'big-1m' }
+  const session = { id: 'g1', requestHeader: () => ({ config: route }) }
+
+  const before = await cr.linesForSession(session)
+  assert.equal(before.window, 1_000_000)
+  assert.equal(before.usable, 1_000_000)
+  assert.equal(before.check, 860_000)
+
+  const learned = cr.learnWindowCeiling(route, {
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: exact3491,
+    lastInputTokens: 804_619,
+    currentHard: before.hard,
+    currentWindowSource: before.source,
+  })
+  assert.equal(learned, 1_048_576)
+
+  const after = await cr.linesForSession(session)
+  assert.equal(after.source, 'learned')
+  assert.equal(after.window, 1_000_000)
+  assert.equal(after.usable, 616_000)
+  assert.equal(after.hard, 585_200)
+  assert.equal(after.check, Math.floor(616_000 * 0.86))
+  assert.ok(after.hard < 664_576, 'hard line must sit safely below the 664,576 provider cliff')
+})
+
+test('parts.js agent/request-error recovers from #3491 combined input+output HTTP 400 instead of deadlocking', async () => {
+  let currentTokens = 804_619
+  const ctx = fakeContext({
+    services: {
+      contextEngine: {
+        estimateContext: () => ({ totalTokens: currentTokens, nodes: [] }),
+        estimateMessage: msg => Math.ceil((msg.content ?? []).map(b => b.text ?? '').join('').length / 4),
+      },
+    },
+  })
+  ctx.sessions = { flush: async () => {} }
+  ctx.workspaceRegistry = { archiveSession: async () => {} }
+  ctx.llm = {
+    resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 } }),
+  }
+
+  const bot = { id: 'b1', name: 'Kai', sessionId: 's1', model: 'gateway/big-1m', segments: [] }
+  const session = {
+    id: 's1',
+    header: { cwd: '/tmp/team' },
+    requestHeader: () => ({ config: { provider: 'gateway', model: 'big-1m' } }),
+    deriveMessages: () => [{ role: 'user', content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } }],
+    toolHistory: () => [],
+  }
+  const agent = {
+    id: 's1', session, status: 'idle',
+    whenIdle: async () => {},
+    runMaintenance: async job => job(AbortSignal.timeout(5_000)),
+    inbox: { nextStep: [], nextTurn: [] },
+    followup: () => {},
+    send: async () => {},
+  }
+  const fresh = {
+    id: 's2',
+    session: { id: 's2', header: { cwd: '/tmp/team' }, requestHeader: () => ({ config: { provider: 'gateway', model: 'big-1m' } }), deriveMessages: () => [], toolHistory: () => [] },
+    status: 'idle',
+    whenIdle: async () => {},
+    runMaintenance: async job => job(AbortSignal.timeout(5_000)),
+    inbox: { nextStep: [], nextTurn: [] },
+    followup: () => {},
+    send: async () => {},
+  }
+  const live = new Map()
+  const rt = {
+    ctx, home: '/unused', config: { checkRatio: 0.86 },
+    state: { bots: { b1: bot }, rooms: {}, prefs: {}, exchanges: [], capabilities: { items: {} }, switching: {}, questions: {}, views: {} },
+    warn: () => {}, load: async () => {}, save: async () => {}, readOnly: () => undefined,
+    ownRequest: () => false,
+    botOf: id => rt.state.bots[id], roomOf: () => undefined, selfOf: () => 'b1',
+    chatOf: () => bot.sessionId, sessionOfRoom: () => undefined,
+    isBotSession: id => ['s1', 's2'].includes(id), isLocalAgentRef: () => false, isLocalAgentRoute: () => false,
+    chatOwners: new Map([['s1', 'b1']]), groupOwners: new Map(), pastOwners: new Map(), roomOwners: new Map(),
+    live, liveOf: id => (live.has(id) ? live.get(id) : (live.set(id, { joined: [] }), live.get(id))),
+    teamTools: [], groupSessionsOf: () => [], unreadOf: () => [],
+    eventsBackwards: async function* (_sid, _sig, _pages, scan) {
+      yield { type: 'user/message', seq: 1, time: 1, data: { content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } } }
+      if (scan) scan.complete = true
+    },
+    resolveAgent: async id => (id === 's2' ? fresh : agent),
+    createSession: async () => 's2',
+    desiredModel: async subject => subject.model,
+    desiredEffort: async () => undefined,
+    selectSessionModel: async () => {}, applyPermission: async () => {}, ensureCapabilities: async () => {},
+    renewMemory: () => {}, moveSchedules: async () => {}, deliver: async () => {},
+    teamFolder: () => '/tmp/team', workDirOf: () => '/tmp/team', isFolder: async () => true,
+    roomProgress: new Map(),
+  }
+  installParts(rt)
+
+  // Before the 400, session is in the 664k..860k dead zone (below check=860k and hard=950k).
+  const before = await rt.contextRuntime.linesForSession(session)
+  assert.ok(currentTokens < before.check && currentTokens < before.hard)
+
+  // Dispatch the exact #3491 HTTP 400 INVALID_REQUEST failure.
+  let fellThrough = false
+  const reqErrListeners = ctx.listeners.get('agent/request-error') ?? []
+  const payload = {
+    agent,
+    failure: {
+      code: 'INVALID_REQUEST',
+      status: 400,
+      message: 'This model configuration accepts at most 1048576 combined input and output tokens. However, your request has 804619 input tokens and asks for 384000 output tokens.',
+    },
+  }
+  const dispatch = i => (i < reqErrListeners.length ? reqErrListeners[i](payload, () => dispatch(i + 1)) : Promise.resolve((fellThrough = true)))
+  await dispatch(0)
+
+  // Must intercept as overflow (not fall through to permanent 400 error), mark switched, and learn the 384k reserve.
+  assert.equal(fellThrough, false, 'overflow handler must intercept the #3491 400 error')
+  assert.equal(rt.liveOf('s1').switched, true, 'must trigger overflow recovery switch')
+  const after = await rt.contextRuntime.linesForSession(fresh.session)
+  assert.equal(after.source, 'learned')
+  assert.equal(after.usable, 616_000)
+  assert.equal(after.hard, 585_200)
 })
