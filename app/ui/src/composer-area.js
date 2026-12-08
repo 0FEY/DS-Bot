@@ -23,7 +23,6 @@ import { QuestionDock } from '../../../ds-bot/src/client/questions.js'
 import { SecretDock } from '../../../ds-bot/src/client/secret-card.js'
 import { newSendRequestId } from '../../../ds-bot/src/client/send-request.js'
 import { parseNewPartLine } from '../../../ds-bot/src/client/new-part-syntax.js'
-import { matchSideEnter, parseSideLine, submitSide } from '../../../ds-bot/src/client/side-model.js'
 import { composeQuotedMessage, quotePreviewText } from '../../../ds-bot/src/client/text-annotation.js'
 import { WidgetDock } from '../../../ds-bot/src/client/widget-cell.js'
 import { WorkPauseDock } from '../../../ds-bot/src/client/work-pause-card.js'
@@ -1910,7 +1909,8 @@ export const Composer = memo(function Composer({
     // In Bot DM & group chats, intercept `/side` (with or without arguments) via side-model:
     // refuses cleanly in group chats, with attachments, or when empty; asks `side-ask` with
     // `recent: true` and opens the side chat instead of leaking `/side ...` to the main thread.
-    if (!isAgentChat && stagedQuotes.length === 0) {
+    if (!isAgentChat && stagedQuotes.length === 0 && (rawValue === '/side' || /^\/side\s/.test(rawValue))) {
+      const { matchSideEnter, parseSideLine, submitSide } = await import('../../../ds-bot/src/client/side-model.js')
       const parsedSide = parseSideLine(rawValue)
       if (parsedSide !== null) {
         if (submittingSideRef.current) return
