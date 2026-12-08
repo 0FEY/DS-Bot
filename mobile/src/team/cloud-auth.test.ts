@@ -186,6 +186,57 @@ test('web and mobile cloud auth client completes PKCE sign-in, preserves pending
   }
 })
 
+// A client with a stored session and a token endpoint the test answers by hand.
+async function heldSessionClient() {
+  const held: { body: Record<string, string>; answer: (status: number, json: unknown) => void }[] = []
+  const fetchFn: typeof fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname
+    if (path === '/v1/logout') return new Response('{}', { status: 200 })
+    if (path !== '/v1/token') return new Response('{}', { status: 404 })
+    const body = JSON.parse(String(init?.body))
+    return await new Promise<Response>(resolve => held.push({ body, answer: (status, json) => resolve(new Response(JSON.stringify(json), { status })) }))
+  }
+  const store = memoryStore()
+  store.bag.set('dsbot.cloudAuth', JSON.stringify({ issuer: ISSUER, refreshToken: 'old-refresh', user: null, updatedAt: 1 }))
+  const client = createCloudAuthClient({ store, fetchFn })
+  assert.equal((await client.loadCloudSession())?.refreshToken, 'old-refresh')
+  const waitHeld = async (count: number) => {
+    for (let i = 0; i < 200 && held.length < count; i++) await new Promise(resolve => setTimeout(resolve, 5))
+    assert.equal(held.length, count)
+  }
+  return { client, held, waitHeld }
+}
+
+test('a refresh answered after sign-out does not restore the session', async () => {
+  const { client, held, waitHeld } = await heldSessionClient()
+  const token = client.getCloudAccessToken({ forceRefresh: true })
+  await waitHeld(1)
+  await client.signOutCloudAuth()
+  held[0].answer(200, { access_token: 'new-access', refresh_token: 'new-refresh', expires_in: 900 })
+  assert.equal(await token, undefined)
+  assert.equal(await client.loadCloudSession(), null)
+  assert.equal(await client.getCloudAccessToken(), undefined)
+})
+
+test('a stale refresh rejected after a new sign-in does not clear the new session', async () => {
+  const { client, held, waitHeld } = await heldSessionClient()
+  const token = client.getCloudAccessToken({ forceRefresh: true })
+  await waitHeld(1)
+  const startUrl = await client.beginCloudSignIn({ provider: 'github', issuer: ISSUER, isWeb: false })
+  const state = new URL(startUrl).searchParams.get('client_state')!
+  const completing = client.completeCloudSignIn({ code: 'c1', state }, { isWeb: false })
+  await waitHeld(2)
+  assert.equal(held[1].body.grant_type, 'authorization_code')
+  held[1].answer(200, { access_token: 'signed-in-access', refresh_token: 'signed-in-refresh', expires_in: 900 })
+  assert.equal((await completing).ok, true)
+
+  // The old refresh token was rotated away by the sign-in, so the server rejects it.
+  held[0].answer(401, { error: 'invalid_grant' })
+  assert.equal(await token, undefined)
+  assert.equal((await client.loadCloudSession())?.refreshToken, 'signed-in-refresh')
+  assert.equal(await client.getCloudAccessToken(), 'signed-in-access')
+})
+
 test('resolveRelayTokenIssuer probes /v1/auth-info, fails closed for third-party relays, and respects explicit off mode', async () => {
   const client = createCloudAuthClient({ store: memoryStore() })
 
@@ -318,4 +369,43 @@ test('resolveRelayTokenIssuer probes /v1/auth-info, fails closed for third-party
   const offlineRes = await client.fetchCloudAuthProviders(ISSUER, async () => { throw new Error('offline') })
   assert.equal(offlineRes.reachable, false)
   assert.deepEqual(offlineRes.providers.map(p => p.id), ['google', 'github', 'zhihu'])
+})
+
+test('silent getCloudAccessToken refresh rotates stored token without firing onCloudAuthChange listeners', async () => {
+  const { client, held, waitHeld } = await heldSessionClient()
+  let notifications = 0
+  const off = client.onCloudAuthChange(() => { notifications += 1 })
+  try {
+    const tokenPromise = client.getCloudAccessToken({ forceRefresh: true })
+    await waitHeld(1)
+    held[0].answer(200, { access_token: 'fresh-access', refresh_token: 'rotated-refresh', expires_in: 900 })
+    assert.equal(await tokenPromise, 'fresh-access')
+    assert.equal((await client.loadCloudSession())?.refreshToken, 'rotated-refresh')
+    assert.equal(notifications, 0, 'routine access-token refresh must not trigger link teardown')
+
+    // A 401 expiry clears the session and DOES notify listeners.
+    const expiredPromise = client.getCloudAccessToken({ forceRefresh: true })
+    await waitHeld(2)
+    held[1].answer(401, { error: 'invalid_grant' })
+    assert.equal(await expiredPromise, undefined)
+    assert.equal(notifications, 1, 'session expiration must notify listeners')
+  } finally {
+    off()
+  }
+})
+
+test('resolveRelayTokenIssuer caches HTTP 404 responses until invalidated', async () => {
+  const client = createCloudAuthClient({ store: memoryStore() })
+  let hits = 0
+  const fetch404: typeof fetch = async () => {
+    hits += 1
+    return new Response(null, { status: 404 })
+  }
+  assert.equal(await client.resolveRelayTokenIssuer('wss://relay.dsbot.app/v1/link', { fetchFn: fetch404 }), ISSUER)
+  assert.equal(await client.resolveRelayTokenIssuer('wss://relay.dsbot.app/v1/link', { fetchFn: fetch404 }), ISSUER)
+  assert.equal(hits, 1, '404 auth-info must be cached across rapid reconnects')
+
+  client.invalidateRelayAuthInfo('wss://relay.dsbot.app/v1/link')
+  assert.equal(await client.resolveRelayTokenIssuer('wss://relay.dsbot.app/v1/link', { fetchFn: fetch404 }), ISSUER)
+  assert.equal(hits, 2)
 })

@@ -623,11 +623,46 @@ export function install(rt) {
   }
 
   // ---- the canvas web route ---------------------------------------------------
+  // One prefix, two layers: `/api/bot-canvas/<ticketId>/<path>` is the host-generated
+  // sandbox wrapper of an HTML document, `/api/bot-canvas/doc/<ticketId>/<path>` the raw
+  // untrusted asset itself. The split keeps relative links inside the untrusted document
+  // (`<a href="page2.html">`, `style.css`, `img.png`) resolving inside the `/doc/` route —
+  // under the old `?__canvas_doc=1` marker the browser dropped the query on every relative
+  // navigation, so each click re-wrapped the page in one more iframe without bound.
+  // The literal segment `doc` can never be mistaken for a ticket: real ticket ids are
+  // 16–64 characters of base64url (`randomBytes(24)`), never three characters long.
   const CANVAS_ROUTE = '/api/bot-canvas'
 
-  const serveAsset = async (ticket, pathname) => {
-    const prefix = `${CANVAS_ROUTE}/${ticket.id}/`
-    const rest = pathname.slice(prefix.length)
+  // The single parser every consumer of the route shares (the registered handler here,
+  // the asset server, and tests that stand up the same contract): given the pathname of a
+  // `/api/bot-canvas/...` request, return `{ layer: 'wrapper'|'doc', ticketId, assetRest }`
+  // or undefined when the path is not a ticketed canvas asset. `assetRest` keeps the raw,
+  // still-encoded remainder exactly as the URL carried it (interior `//` included), and
+  // is always non-empty — a trailing slash or bare ticket is not a servable asset.
+  const parseCanvasRoute = (pathname) => {
+    if (typeof pathname !== 'string' || !pathname.startsWith(`${CANVAS_ROUTE}/`)) return undefined
+    const segments = pathname.slice(CANVAS_ROUTE.length + 1).split('/')
+    let ticketId
+    let assetSegments
+    if (segments[0] === 'doc') {
+      ticketId = segments[1] ?? ''
+      assetSegments = segments.slice(2)
+    } else {
+      ticketId = segments[0] ?? ''
+      assetSegments = segments.slice(1)
+    }
+    if (ticketId === '' || assetSegments.length === 0) return undefined
+    const assetRest = assetSegments.join('/')
+    if (assetRest === '' || assetRest.endsWith('/') || /%2f|%5c/i.test(assetRest)) return undefined
+    return { layer: segments[0] === 'doc' ? 'doc' : 'wrapper', ticketId, assetRest }
+  }
+
+  // The raw bytes of one asset inside the ticket's own directory, or the refusal page:
+  // untrusted content, served with the sandboxing CSP, never wrapped.
+  const serveAssetPath = async (ticket, rest) => {
+    if (typeof rest !== 'string' || rest === '' || rest.endsWith('/') || /%2f|%5c/i.test(rest)) {
+      return errorPage(404, 'Not found')
+    }
     let rel
     try {
       rel = decodeURIComponent(rest)
@@ -667,6 +702,11 @@ export function install(rt) {
     })
   }
 
+  const serveAsset = async (ticket, pathname) => {
+    const prefix = `${CANVAS_ROUTE}/${ticket.id}/`
+    return serveAssetPath(ticket, pathname.slice(prefix.length))
+  }
+
   const requestOrigin = (req) => {
     const rawHost = typeof req?.headers?.host === 'string' ? req.headers.host.trim() : ''
     if (rawHost !== '' && /^[a-z0-9.:\-[\]]+$/i.test(rawHost)) {
@@ -691,8 +731,17 @@ export function install(rt) {
   // directly in a new tab as an entry or sibling HTML) to this ticket's prefix, even when the
   // top-level page (e.g. DSH Web) carries no parent CSP.
   const serveRequest = async (ticket, url, req) => {
-    const asset = await serveAsset(ticket, url.pathname)
-    if (asset.status !== 200 || url.searchParams.get('__canvas_doc') === '1') {
+    const route = parseCanvasRoute(url.pathname)
+    if (route === undefined || route.ticketId !== ticket.id) {
+      return errorPage(404, 'Not found')
+    }
+    // The inner document route answers the raw asset, HTML included — never a fresh
+    // wrapper, or every relative navigation would nest the shell one layer deeper.
+    if (route.layer === 'doc') {
+      return serveAssetPath(ticket, route.assetRest)
+    }
+    const asset = await serveAssetPath(ticket, route.assetRest)
+    if (asset.status !== 200) {
       return asset
     }
     const contentType = asset.headers.get('content-type') ?? ''
@@ -700,11 +749,10 @@ export function install(rt) {
       return asset
     }
     const origin = requestOrigin(req)
-    const params = new URLSearchParams(url.searchParams)
-    params.set('__canvas_doc', '1')
-    const innerPath = `${url.pathname}?${params.toString()}`
+    const assetPath = url.pathname.slice(`${CANVAS_ROUTE}/${ticket.id}/`.length)
+    const innerPath = `${CANVAS_ROUTE}/doc/${ticket.id}/${assetPath}${url.search}`
     const innerSrc = origin ? `${origin}${innerPath}` : innerPath
-    const frameAllow = origin ? `${origin}${CANVAS_ROUTE}/${ticket.id}/` : "'none'"
+    const frameAllow = origin ? `${origin}${CANVAS_ROUTE}/doc/${ticket.id}/` : "'none'"
     const wrapperCsp = [
       'sandbox allow-scripts',
       "default-src 'none'",
@@ -730,45 +778,58 @@ export function install(rt) {
     })
   }
 
-  const webServer = ctx.get?.('webServer')
-  if (webServer !== undefined && typeof webServer.register === 'function') {
-    ctx.effect(() => webServer.register({
+  const canvasRouteHandler = async (req, res) => {
+    const method = String(req.method ?? 'GET').toUpperCase()
+    const write = async (response) => {
+      res.writeHead(response.status, Object.fromEntries(response.headers.entries()))
+      if (method === 'HEAD') {
+        res.end()
+        return
+      }
+      res.end(Buffer.from(await response.arrayBuffer()))
+    }
+    if (method !== 'GET' && method !== 'HEAD') {
+      res.writeHead(405, { allow: 'GET, HEAD', 'content-type': 'text/plain; charset=utf-8' })
+      res.end('Method not allowed')
+      return
+    }
+    try {
+      const url = new URL(req.url ?? '/', 'http://canvas.invalid')
+      const route = parseCanvasRoute(url.pathname)
+      const ticket = route === undefined ? undefined : tickets.get(route.ticketId)
+      if (ticket === undefined || ticket.expiresAt <= Date.now()) {
+        await write(errorPage(404, 'This preview is no longer available; refresh it from the Canvas tab.'))
+        return
+      }
+      // The ticket itself is the authorization: this route answers any browser
+      // that presents it, never a cookie, and it only ever serves files inside
+      // the entry document's own directory.
+      await write(await serveRequest(ticket, url, req))
+    } catch (error) {
+      rt.warn('ds-bot: canvas route failed: %s', error?.message ?? error)
+      await write(errorPage(500, 'The preview could not be served.'))
+    }
+  }
+
+  // The webServer service can load after ds-bot (Web composition ordering), and an
+  // in-place reload retires one instance for a fresh one. A one-shot `ctx.get` at
+  // install time would then leave the Canvas route unregistered — every preview
+  // 404s — or registered on a dead instance. `ctx.inject` instead owns one fiber
+  // per availability epoch: the effect registers the route whenever an instance is
+  // active, and the disposer removes it the moment the instance unloads.
+  const attach = (sub) => {
+    const webServer = sub.webServer ?? sub.get?.('webServer')
+    if (typeof webServer?.register !== 'function') return
+    sub.effect(() => webServer.register({
       kind: 'prefix',
       path: CANVAS_ROUTE,
-      handler: async (req, res) => {
-        const method = String(req.method ?? 'GET').toUpperCase()
-        const write = async (response) => {
-          res.writeHead(response.status, Object.fromEntries(response.headers.entries()))
-          if (method === 'HEAD') {
-            res.end()
-            return
-          }
-          res.end(Buffer.from(await response.arrayBuffer()))
-        }
-        if (method !== 'GET' && method !== 'HEAD') {
-          res.writeHead(405, { allow: 'GET, HEAD', 'content-type': 'text/plain; charset=utf-8' })
-          res.end('Method not allowed')
-          return
-        }
-        try {
-          const url = new URL(req.url ?? '/', 'http://canvas.invalid')
-          const segments = url.pathname.slice(CANVAS_ROUTE.length).split('/').filter(part => part !== '')
-          const id = segments[0] ?? ''
-          const ticket = tickets.get(id)
-          if (ticket === undefined || ticket.expiresAt <= Date.now() || segments.length < 2) {
-            await write(errorPage(404, 'This preview is no longer available; refresh it from the Canvas tab.'))
-            return
-          }
-          // The ticket itself is the authorization: this route answers any browser
-          // that presents it, never a cookie, and it only ever serves files inside
-          // the entry document's own directory.
-          await write(await serveRequest(ticket, url, req))
-        } catch (error) {
-          rt.warn('ds-bot: canvas route failed: %s', error?.message ?? error)
-          await write(errorPage(500, 'The preview could not be served.'))
-        }
-      },
+      handler: canvasRouteHandler,
     }), 'ds-bot: canvas route')
+  }
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['webServer'], attach)
+  } else if (ctx.get?.('webServer') !== undefined) {
+    attach({ webServer: ctx.get('webServer'), effect: (execute, label) => ctx.effect(execute, label) })
   }
 
   const frameUrl = (ticket) => {
@@ -1114,6 +1175,7 @@ export function install(rt) {
       previewRevision,
       serveAsset,
       serveRequest,
+      parseCanvasRoute,
       frameUrl,
       isUtf8,
       diffBases,

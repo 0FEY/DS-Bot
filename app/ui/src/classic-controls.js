@@ -5,7 +5,7 @@
 import { createElement as h, Fragment, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { CheckIcon, ChevronRightIcon, CloseIcon, GoalIcon, LayersIcon, ListCheckIcon, PauseIcon, ResumeIcon, ShieldIcon, TrashIcon } from '../../../ds-bot/src/client/icons.js'
+import { CheckIcon, CloseIcon, LayersIcon, ShieldIcon } from '../../../ds-bot/src/client/icons.js'
 import { Caret, ModelMenu, useAnchoredMenu } from '../../../ds-bot/src/client/model-menu.js'
 import { useLinger } from '../../../ds-bot/src/client/motion.js'
 import { Dialog } from '../../../ds-bot/src/client/ui/dialog.js'
@@ -299,117 +299,6 @@ export function formatTokensCompact(count) {
 }
 
 /**
- * Collapsible persistent Todo dock mounted above QueueDock whenever active todos exist
- * (works in both Classic Agent sessions and Bot DMs).
- */
-export function TodoDock({ todos, classic = false }) {
-  const [expanded, setExpanded] = useState(false)
-  const items = Array.isArray(todos) ? todos : []
-  const activeItems = items.filter(item => item?.status !== 'completed')
-  if (items.length === 0 || activeItems.length === 0) return null
-
-  const doneCount = items.length - activeItems.length
-  const currentItem = items.find(item => item.status === 'in_progress') ?? activeItems[0]
-  const summary = currentItem?.content || t('Tasks')
-
-  return h('div', {
-    className: classic ? 'dsb-todo-dock dsb-dock-classic' : 'dsb-todo-dock',
-    'data-todo-dock': '',
-    'data-expanded': expanded ? '' : undefined,
-  },
-  h('button', {
-    type: 'button',
-    className: 'dsb-todo-dock-head',
-    'aria-expanded': expanded,
-    onClick: () => setExpanded(prev => !prev),
-  },
-  h('span', { className: 'dsb-todo-dock-ico', 'aria-hidden': true }, h(ListCheckIcon)),
-  h('span', { className: 'dsb-todo-dock-summary' }, summary),
-  h('span', { className: 'dsb-todo-dock-count' }, `${doneCount}/${items.length}`),
-  h('span', { className: 'dsb-todo-dock-chev', 'aria-hidden': true }, h(ChevronRightIcon))),
-  expanded ? h('ul', { className: 'dsb-todo-dock-list', role: 'list' },
-    items.map((item, index) => h('li', {
-      key: `${index}:${item.content}`,
-      className: 'dsb-todo-dock-item',
-      'data-status': item.status,
-    },
-    h('span', { className: 'dsb-todo-dock-mark', 'aria-hidden': true },
-      item.status === 'completed' ? h(CheckIcon) : null),
-    h('span', { className: 'dsb-todo-dock-text' }, item.content)))) : null)
-}
-
-/**
- * Classic session Goal dock mounted above the composer whenever a Classic session
- * has an active, paused, or blocked `/goal`.
- */
-export function ClassicGoalDock({ sessionId, goal, disabled = false, actions, onUpdated }) {
-  const [busy, setBusy] = useState(false)
-  if (!goal || goal.phase === 'complete') return null
-
-  const isArmed = goal.phase === 'active' && goal.activation !== 'disarmed'
-  const phaseLabel = goal.phase === 'paused'
-    ? t('Paused')
-    : goal.phase === 'blocked'
-      ? t('Blocked')
-      : goal.activation === 'disarmed'
-        ? t('Waiting to continue')
-        : t('Goal')
-  const roundText = Number.isSafeInteger(goal.maxGoalRounds) && goal.maxGoalRounds > 0
-    ? `${goal.roundsStarted ?? 0}/${goal.maxGoalRounds}`
-    : ''
-
-  const runGoalAction = async (subcommand) => {
-    if (disabled || busy || typeof actions?.runSessionCommand !== 'function') return
-    setBusy(true)
-    try {
-      const res = await actions.runSessionCommand(sessionId, `/goal ${subcommand}`)
-      if (res?.controls) onUpdated?.(res.controls)
-    } catch (error) {
-      actions?.reportError?.(error, 'classic-goal')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return h('div', {
-    className: 'dsb-goal-dock dsb-dock-classic',
-    'data-goal-dock': '',
-    'data-phase': goal.phase,
-    title: goal.phase === 'blocked' && goal.blockedReason?.message ? goal.blockedReason.message : goal.objective,
-  },
-  h('span', { className: 'dsb-goal-dock-ico', 'aria-hidden': true }, h(GoalIcon)),
-  h('span', { className: 'dsb-goal-dock-phase' }, phaseLabel),
-  h('span', { className: 'dsb-goal-dock-obj' }, goal.objective),
-  roundText ? h('span', { className: 'dsb-goal-dock-rounds' }, roundText) : null,
-  h('div', { className: 'dsb-goal-dock-acts' },
-    isArmed
-      ? h('button', {
-        type: 'button',
-        className: 'dsb-goal-dock-btn',
-        disabled: disabled || busy,
-        'aria-label': t('Pause goal'),
-        title: t('Pause goal'),
-        onClick: () => { void runGoalAction('pause') },
-      }, h(PauseIcon))
-      : h('button', {
-        type: 'button',
-        className: 'dsb-goal-dock-btn',
-        disabled: disabled || busy,
-        'aria-label': t('Resume goal'),
-        title: t('Resume goal'),
-        onClick: () => { void runGoalAction('resume') },
-      }, h(ResumeIcon)),
-    h('button', {
-      type: 'button',
-      className: 'dsb-goal-dock-btn',
-      disabled: disabled || busy,
-      'aria-label': t('Clear goal'),
-      title: t('Clear goal'),
-      onClick: () => { void runGoalAction('clear') },
-    }, h(TrashIcon))))
-}
-
-/**
  * Compact context usage ring + click-open breakdown popover (System / Tools / Messages / Free)
  * with optional `/compact` trigger for Classic mode.
  */
@@ -418,9 +307,9 @@ export function ContextMeter({ pressure, breakdown, subtle = false, disabled = f
   const [compacting, setCompacting] = useState(false)
 
   const contextWindow = Number.isFinite(pressure?.contextWindow) && pressure.contextWindow > 0 ? pressure.contextWindow : 0
-  const rawUsed = Number.isFinite(pressure?.pressureTokens)
-    ? pressure.pressureTokens
-    : (Number.isFinite(pressure?.projectedTokens) ? pressure.projectedTokens : null)
+  const rawUsed = Number.isFinite(pressure?.projectedTokens)
+    ? pressure.projectedTokens
+    : (Number.isFinite(pressure?.pressureTokens) ? pressure.pressureTokens : null)
   const breakdownSum = breakdown
     ? (breakdown.systemTokens ?? 0) + (breakdown.toolsTokens ?? 0) + (breakdown.messageTokens ?? 0)
     : 0

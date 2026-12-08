@@ -746,86 +746,46 @@ test('DSH D2 delivery attempt keys and crash reconciliation (not_found, interrup
   assert.equal(db.peekReady({ botId: 'botA' }).some(r => r.workId === taskPaused.workId), false)
 })
 
-test('workspace serial policy for writable tasks vs parallel readonly/isolated tasks', (t) => {
+test('works sharing the same workspaceDir claim concurrently without a folder-level write lock', (t) => {
   const { db } = makeDb(t)
-  const wWrite1 = db.createWork({ botId: 'botA', kind: 'task', workspaceDir: '/repo', workspaceMode: 'write' }).work
-  const wWrite2 = db.createWork({ botId: 'botB', kind: 'task', workspaceDir: '/repo', workspaceMode: 'write' }).work
-  const wRead = db.createWork({ botId: 'botC', kind: 'task', workspaceDir: '/repo', workspaceMode: 'read' }).work
-  const wIso = db.createWork({ botId: 'botD', kind: 'task', workspaceDir: '/repo-wt', workspaceMode: 'isolated' }).work
+  const repoDir = resolve('/repo')
+  const wWrite1 = db.createWork({ botId: 'botA', kind: 'task', sessionId: 'sess-a', workspaceDir: repoDir, workspaceMode: 'write' }).work
+  const wWrite2 = db.createWork({ botId: 'botB', kind: 'task', sessionId: 'sess-b', workspaceDir: repoDir, workspaceMode: 'write' }).work
+  const wCli = db.createWork({ botId: 'botCli', kind: 'task', sessionId: 'sess-cli', executionKind: 'local_cli', workspaceDir: repoDir, workspaceMode: 'write' }).work
+  const wRead = db.createWork({ botId: 'botC', kind: 'task', sessionId: 'sess-c', workspaceDir: repoDir, workspaceMode: 'read' }).work
+  const wIso = db.createWork({ botId: 'botD', kind: 'task', sessionId: 'sess-d', workspaceDir: '/repo-wt', workspaceMode: 'isolated' }).work
 
-  for (const w of [wWrite1, wWrite2, wRead, wIso]) {
+  for (const w of [wWrite1, wWrite2, wCli, wRead, wIso]) {
     db.receiveMessage({ workId: w.workId, kind: 'request', bodyPreview: 'run' })
   }
 
-  const c1 = db.claimReady({ respectWorkspaceLock: true })
-  assert.equal(c1.work.workId, wWrite1.workId)
-
-  const c2 = db.claimReady({ respectWorkspaceLock: true })
-  assert.equal(c2.work.workId, wRead.workId)
-  const c3 = db.claimReady({ respectWorkspaceLock: true })
-  assert.equal(c3.work.workId, wIso.workId)
-  const c4 = db.claimReady({ respectWorkspaceLock: true })
-  assert.equal(c4, undefined)
-
-  db.yieldWork({ workId: wWrite1.workId, claimToken: c1.claimToken, ackThroughSeq: c1.claimedInboxSeq })
-  const c5 = db.claimReady({ respectWorkspaceLock: true })
-  assert.equal(c5.work.workId, wWrite2.workId)
+  const claimed = []
+  for (let i = 0; i < 5; i += 1) {
+    const c = db.claimReady()
+    assert.ok(c, `expected work #${i + 1} to claim concurrently`)
+    claimed.push(c.work.workId)
+  }
+  assert.deepEqual(claimed, [wWrite1.workId, wWrite2.workId, wCli.workId, wRead.workId, wIso.workId])
+  assert.equal(db.claimReady(), undefined)
 })
 
-// #3159: waiting on a folder's write lock used to be silent, which reads as "never dispatched" to
-// whoever delegated. One line per work names the folder and the holder; a second pass says nothing.
-test('a work waiting for a folder write lock says so once, naming the holder', (t) => {
-  const warned = []
-  const { db } = makeDb(t, { onWarn: (...args) => warned.push(args) })
+test('excludeSessionIds serializes work on the same busy session while other sessions in the same folder run', (t) => {
+  const { db } = makeDb(t)
   const repoDir = resolve('/repo')
-  const holder = db.createWork({ botId: 'botA', kind: 'task', workspaceDir: repoDir, workspaceMode: 'write' }).work
-  const waiting = db.createWork({ botId: 'botB', kind: 'task', workspaceDir: repoDir, workspaceMode: 'write' }).work
-  for (const w of [holder, waiting]) db.receiveMessage({ workId: w.workId, kind: 'request', bodyPreview: 'run' })
+  const busyFirst = db.createWork({ botId: 'botA', kind: 'task', sessionId: 'sess-a', workspaceDir: repoDir, workspaceMode: 'write' }).work
+  const busySecond = db.createWork({ botId: 'botA', kind: 'task', sessionId: 'sess-a', workspaceDir: repoDir, workspaceMode: 'write' }).work
+  const otherBot = db.createWork({ botId: 'botB', kind: 'task', sessionId: 'sess-b', workspaceDir: repoDir, workspaceMode: 'write' }).work
+  for (const w of [busyFirst, busySecond, otherBot]) {
+    db.receiveMessage({ workId: w.workId, kind: 'request', bodyPreview: 'run' })
+  }
 
-  assert.equal(db.claimReady({ respectWorkspaceLock: true }).work.workId, holder.workId)
-  assert.equal(db.claimReady({ respectWorkspaceLock: true }), undefined, 'the second work waits for the folder')
-  assert.equal(db.claimReady({ respectWorkspaceLock: true }), undefined, 'and keeps waiting')
-
-  const lines = warned.filter(args => String(args[0]).includes('waiting for the write lock'))
-  assert.equal(lines.length, 1, 'one line per work, not one per pass')
-  assert.equal(lines[0][1], waiting.workId, 'it names the waiting work')
-  assert.equal(lines[0][2], repoDir, 'and the folder')
-  assert.equal(lines[0][3], 'botA', 'and the Bot holding it')
-
-  // The holder's own work never reports waiting for itself.
-  assert.equal(lines.some(args => args[1] === holder.workId), false)
-})
-
-// #3159: the "already reported" memory belongs to a live wait, not to the work forever. Once the
-// work is claimed it stops being remembered, so waiting again later reports again.
-test('a work that waits twice reports twice, and only once per wait', (t) => {
-  const warned = []
-  const { db } = makeDb(t, { onWarn: (...args) => warned.push(args) })
-  const first = db.createWork({ botId: 'botA', kind: 'task', workspaceDir: '/repo', workspaceMode: 'write' }).work
-  const second = db.createWork({ botId: 'botB', kind: 'task', workspaceDir: '/repo', workspaceMode: 'write' }).work
-  for (const w of [first, second]) db.receiveMessage({ workId: w.workId, kind: 'request', bodyPreview: 'run' })
-  const waitingLines = () => warned.filter(args => String(args[0]).includes('waiting for the write lock'))
-
-  const c1 = db.claimReady({ respectWorkspaceLock: true })
-  assert.equal(c1.work.workId, first.workId)
-  assert.equal(db.claimReady({ respectWorkspaceLock: true }), undefined)
-  assert.equal(db.claimReady({ respectWorkspaceLock: true }), undefined)
-  assert.equal(waitingLines().length, 1, 'one line while it waits')
-
-  // The holder yields, so the second work is claimed: its wait is over and forgotten.
-  db.yieldWork({ workId: first.workId, claimToken: c1.claimToken, ackThroughSeq: c1.claimedInboxSeq })
-  const c2 = db.claimReady({ respectWorkspaceLock: true })
-  assert.equal(c2.work.workId, second.workId)
-  db.yieldWork({ workId: second.workId, claimToken: c2.claimToken, ackThroughSeq: c2.claimedInboxSeq })
-
-  // A later job on the same work meets the same folder, held again by the first: a new wait.
-  db.receiveMessage({ workId: first.workId, kind: 'request', bodyPreview: 'run again' })
-  assert.equal(db.claimReady({ respectWorkspaceLock: true }).work.workId, first.workId, 'the first holds the folder again')
-  db.receiveMessage({ workId: second.workId, kind: 'request', bodyPreview: 'run again' })
-  assert.equal(db.claimReady({ respectWorkspaceLock: true }), undefined)
-  assert.equal(db.claimReady({ respectWorkspaceLock: true }), undefined)
-  assert.equal(waitingLines().length, 2, 'the second wait reports again')
-  assert.equal(waitingLines()[1][1], second.workId)
+  const c1 = db.claimReady()
+  assert.equal(c1.work.workId, busyFirst.workId)
+  const c2 = db.claimReady({ excludeSessionIds: new Set(['sess-a']) })
+  assert.equal(c2.work.workId, otherBot.workId, 'different session in the same folder runs immediately')
+  assert.equal(db.claimReady({ excludeSessionIds: new Set(['sess-a']) }), undefined, 'same busy session waits')
+  const c3 = db.claimReady()
+  assert.equal(c3.work.workId, busySecond.workId, 'once session is free, queued work claims')
 })
 
 test('readonly mode safely reads WAL snapshot from active writer, blocks all mutations, and install(rt) upgrades on adopt', (t) => {
@@ -1553,7 +1513,7 @@ test('idempotent migration from legacy state.json, inflight.json, and api-runs.j
   assert.equal(snapAfter.ready.length, snapBefore.ready.length)
 })
 
-test('verifier regressions: foreground chain isolation, reconcileDeliveryStatus edge cases, ask unblock on terminal target, chain revision stagnation, workspace lock vs foreground, and readonly schema check', (t) => {
+test('verifier regressions: foreground chain isolation, reconcileDeliveryStatus edge cases, ask unblock on terminal target, chain revision stagnation, busy-session scan vs foreground, and readonly schema check', (t) => {
   const { db, path } = makeDb(t)
 
   // 1. P0 #1: Tasks spawned from foreground own independent causal chains; pausing task1 never pauses foreground or task2.
@@ -1586,9 +1546,9 @@ test('verifier regressions: foreground chain isolation, reconcileDeliveryStatus 
   // 4. P0 #4: Running background write task does NOT block foreground chat on same workspaceDir.
   const bgWrite = db.createWork({ botId: 'botA', kind: 'task', workspaceDir: '/ws', workspaceMode: 'write' }).work
   db.receiveMessage({ workId: bgWrite.workId, kind: 'request', bodyPreview: 'bg write' })
-  const bgWriteClaim = db.claimReady({ workId: bgWrite.workId, respectWorkspaceLock: true })
+  const bgWriteClaim = db.claimReady({ workId: bgWrite.workId })
   assert.equal(bgWriteClaim.work.workId, bgWrite.workId)
-  const fgClaim = db.claimReady({ botId: 'botA', respectWorkspaceLock: true })
+  const fgClaim = db.claimReady({ botId: 'botA' })
   assert.equal(fgClaim.work.workId, fg.workId)
 
   // 2. P0 #2: reconcileDeliveryStatus on failed foreground releases claim (never sticks in running).
@@ -1638,19 +1598,16 @@ test('verifier regressions: foreground chain isolation, reconcileDeliveryStatus 
   assert.equal(db.getWork(askerB.workId).status, 'queued')
   assert.equal(db.listWaits({ workId: askerB.workId, status: 'open' }).length, 0)
 
-  // 7. P1 #7: claimReady scans past >100 workspace-blocked writable tasks to find a readonly task,
+  // 7. P1 #7: claimReady scans past >100 busy-session tasks to find a claimable task on another session,
   //    and readonly openCoordinationDb enforces PRAGMA user_version check.
-  const holder = db.createWork({ botId: 'botX', kind: 'task', workspaceDir: '/busy-ws', workspaceMode: 'write' }).work
-  db.receiveMessage({ workId: holder.workId, kind: 'request', bodyPreview: 'hold lock' })
-  db.claimReady({ workId: holder.workId, respectWorkspaceLock: true })
   for (let i = 0; i < 105; i += 1) {
-    const blocked = db.createWork({ botId: 'botX', kind: 'task', workspaceDir: '/busy-ws', workspaceMode: 'write' }).work
+    const blocked = db.createWork({ botId: 'botX', kind: 'task', sessionId: 'busy-sess', workspaceDir: '/busy-ws', workspaceMode: 'write' }).work
     db.receiveMessage({ workId: blocked.workId, kind: 'request', bodyPreview: `blocked-${i}` })
   }
-  const tailRead = db.createWork({ botId: 'botX', kind: 'task', workspaceDir: '/busy-ws', workspaceMode: 'read' }).work
-  db.receiveMessage({ workId: tailRead.workId, kind: 'request', bodyPreview: 'readonly tail' })
-  const tailClaim = db.claimReady({ botId: 'botX', respectWorkspaceLock: true })
-  assert.equal(tailClaim.work.workId, tailRead.workId)
+  const tailFree = db.createWork({ botId: 'botX', kind: 'task', sessionId: 'free-sess', workspaceDir: '/busy-ws', workspaceMode: 'write' }).work
+  db.receiveMessage({ workId: tailFree.workId, kind: 'request', bodyPreview: 'free session tail' })
+  const tailClaim = db.claimReady({ botId: 'botX', excludeSessionIds: new Set(['busy-sess']) })
+  assert.equal(tailClaim.work.workId, tailFree.workId)
 
   // Readonly schema version guard: newer user_version throws structured coordination/schema_newer.
   const futureDir = tempDir('dsb-coord-future-')
@@ -2390,4 +2347,145 @@ test('corrupt recovery produces independently openable and readable real SQLite 
       `${label}: opening .corrupt-* backup with DatabaseSync must return all original committed records`,
     )
   }
+})
+
+test('importLegacyState and addWait remain idempotent after deterministic legacy waits are resolved', (t) => {
+  const { db } = makeDb(t)
+
+  const legacyState = {
+    bots: {
+      botA: {
+        id: 'botA',
+        sessionId: 'sess-a',
+        tasks: [
+          { id: 'task-appr', status: 'waiting_approval', sessionId: 'sess-task-appr', title: 'Approve deploy' },
+        ],
+      },
+      botB: {
+        id: 'botB',
+        sessionId: 'sess-b',
+      },
+    },
+    works: {
+      w_ask: { id: 'w_ask', from: 'botA', to: 'botB', state: 'need_input', question: 'Need info?' },
+    },
+    questions: {
+      'sess-a': { text: 'Legacy question without id?' },
+    },
+    secretRequests: {
+      botA: [{ id: 'sec_1', name: 'API_TOKEN', status: 'pending', sessionId: 'sess-a' }],
+    },
+  }
+
+  const first = db.importLegacyState({ state: legacyState })
+  assert.ok(first.imported.waits >= 4)
+
+  // Resolve every imported deterministic wait (moving them out of status='open').
+  db.resolveWait({ waitId: 'wt_legacy_q_sess-a', status: 'resolved', resolution: { answer: 'yes' } })
+  db.resolveWait({ waitId: 'wt_legacy_sec_botA_sec_1', status: 'resolved', resolution: { granted: true } })
+  db.resolveWait({ waitId: 'wt_legacy_appr_task_task-appr', status: 'resolved', resolution: { approved: true } })
+  db.resolveWait({ waitId: 'wt_legacy_ask_w_ask', status: 'resolved', resolution: { reply: 'done' } })
+
+  // Re-running importLegacyState after restart must NOT hit PRIMARY KEY constraint failures or re-open closed waits.
+  const second = db.importLegacyState({ state: legacyState })
+  assert.equal(second.imported.waits, 0)
+  assert.equal(db.listWaits({ workId: 'fg:botA', kind: 'user_question', status: 'open' }).length, 0)
+  assert.equal(db.listWaits({ workId: 'fg:botA', kind: 'secret', status: 'open' }).length, 0)
+  assert.equal(db.listWaits({ workId: 'task:task-appr', kind: 'approval', status: 'open' }).length, 0)
+  assert.equal(db.listWaits({ workId: 'handoff:w_ask', kind: 'ask', status: 'open' }).length, 0)
+
+  // A later modern ask_user card (with UUID `id`) on the same session must import cleanly without colliding
+  // with the historical closed `wt_legacy_q_sess-a`, and must not duplicate or resurrect once resolved.
+  const withNewCard = {
+    ...legacyState,
+    questions: {
+      'sess-a': { id: 'q-card-2', question: 'Second question on same session?' },
+    },
+  }
+  const third = db.importLegacyState({ state: withNewCard })
+  assert.equal(third.imported.waits, 1)
+  const card2Waits = db.listWaits({ workId: 'fg:botA', kind: 'user_question', status: 'open' })
+  assert.equal(card2Waits.length, 1)
+  assert.equal(card2Waits[0].waitId, 'wt_legacy_q_q-card-2')
+  assert.equal(card2Waits[0].targetId, 'question:q-card-2')
+
+  db.resolveWait({ waitId: 'wt_legacy_q_q-card-2', status: 'resolved', resolution: { answer: 'ok' } })
+  const fourth = db.importLegacyState({ state: withNewCard })
+  assert.equal(fourth.imported.waits, 0)
+  assert.equal(db.listWaits({ workId: 'fg:botA', kind: 'user_question', status: 'open' }).length, 0)
+
+  // If tools.js already created a runtime wait keyed by `question:${card.id}`, importLegacyState must not duplicate it.
+  const runtimeWait = db.addWait({
+    workId: 'fg:botA',
+    kind: 'user_question',
+    targetId: 'question:q-card-3',
+    meta: { questionId: 'q-card-3' },
+  })
+  assert.equal(runtimeWait.created, true)
+  const fifth = db.importLegacyState({
+    state: {
+      ...legacyState,
+      questions: {
+        'sess-a': { id: 'q-card-3', question: 'Runtime-tracked question' },
+      },
+    },
+  })
+  assert.equal(fifth.imported.waits, 0)
+  assert.equal(db.listWaits({ workId: 'fg:botA', kind: 'user_question', status: 'open' }).length, 1)
+
+  // Direct addWait with an existing waitId: idempotent on same (workId, kind, targetId), CoordinationError on mismatch.
+  const dupSame = db.addWait({
+    waitId: 'wt_legacy_q_sess-a',
+    workId: 'fg:botA',
+    kind: 'user_question',
+    targetId: 'question:sess-a',
+  })
+  assert.equal(dupSame.created, false)
+  assert.equal(dupSame.wait.status, 'resolved')
+
+  assert.throws(
+    () => db.addWait({
+      waitId: 'wt_legacy_q_sess-a',
+      workId: 'fg:botB',
+      kind: 'user_question',
+      targetId: 'question:other',
+    }),
+    (err) => err instanceof CoordinationError && err.code === 'coordination/conflict',
+  )
+
+  // Exact v0.4.7 upgrade path: a card WITH `id` was previously imported by an older version under
+  // `wt_legacy_q_${sid}` (target `question:${sid}`, card stored in `meta.question`) and then resolved.
+  // Re-importing must match `meta.question.id` via findUserQuestionWaitsByCard and skip cleanly.
+  const { db: db2 } = makeDb(t)
+  db2.ensureForegroundWork({ botId: 'botA', sessionId: 'sess-upgrade' })
+  db2.addWait({
+    waitId: 'wt_legacy_q_sess-upgrade',
+    workId: 'fg:botA',
+    kind: 'user_question',
+    targetId: 'question:sess-upgrade',
+    meta: { migratedFrom: 'state.questions', question: { id: 'q-old-v047', question: 'Old v0.4.7 card?' } },
+  })
+  db2.resolveWait({ waitId: 'wt_legacy_q_sess-upgrade', status: 'resolved', resolution: { answer: 'done' } })
+  const upgradeRes = db2.importLegacyState({
+    state: {
+      bots: { botA: { id: 'botA', sessionId: 'sess-upgrade' } },
+      questions: { 'sess-upgrade': { id: 'q-old-v047', question: 'Old v0.4.7 card?' } },
+    },
+  })
+  assert.equal(upgradeRes.imported.waits, 0)
+  assert.equal(db2.listWaits({ workId: 'fg:botA', kind: 'user_question', status: 'open' }).length, 0)
+
+  // Secret request with an explicit `req.id` already tracked on another work must not create a duplicate wait.
+  const taskWork = db2.createWork({ botId: 'botA', kind: 'task', title: 'Secret task' }).work
+  db2.addWait({ workId: taskWork.workId, kind: 'secret', targetId: 'secret:sec_cross_work' })
+  const crossWorkSecretRes = db2.importLegacyState({
+    state: {
+      bots: { botA: { id: 'botA', sessionId: 'sess-upgrade' } },
+      secretRequests: {
+        botA: [{ id: 'sec_cross_work', name: 'CROSS_KEY', status: 'pending', sessionId: 'sess-upgrade' }],
+      },
+    },
+  })
+  assert.equal(crossWorkSecretRes.imported.waits, 0)
+  assert.equal(db2.listWaits({ kind: 'secret', targetId: 'secret:sec_cross_work', status: 'open' }).length, 1)
 })

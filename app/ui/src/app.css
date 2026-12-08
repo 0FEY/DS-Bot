@@ -1335,6 +1335,8 @@ body[data-bt-goal="2"] .dsb-main:not([data-classic]) .dsb-scroll{padding-top:cal
 .dsb-head{padding-top:calc(16px + env(safe-area-inset-top,0px))}
 .dsb-main[data-classic] .dsb-head{padding-top:env(safe-area-inset-top,0px)}
 .dsb-main[data-classic] .dsb-scroll{padding:20px calc(16px + env(safe-area-inset-right,0px)) 24px calc(16px + env(safe-area-inset-left,0px))}
+body[data-bt-classic-island] .dsb-main[data-classic] .dsb-scroll{padding-top:64px}
+body[data-bt-classic-island="2"] .dsb-main[data-classic] .dsb-scroll{padding-top:104px}
 
 @media (max-width:768px){
   .dsb-frame,.dsb-frame[data-surface=bot],.dsb-frame[data-surface=agent][data-collapsed]{grid-template-columns:minmax(0,1fr)}

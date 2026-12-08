@@ -1,5 +1,5 @@
 // Plain helpers for the Create Bot form and the Runs on card, kept free of React so tests can load them.
-import { agentAvatar, isLocalRoute, modelsFor, routeOf } from './agent-routes.js'
+import { agentAvatar, botEngineOf, isLocalRoute, modelsFor, routeOf } from './agent-routes.js'
 import { t } from './i18n.js'
 
 export function freshBotName(roster, base = 'New Bot') {
@@ -37,13 +37,22 @@ export function createPayload({ name, look, image, model, effort, brief, role, i
 
 // A Bot that wears its old CLI's logo changes it along; a picture of its own stays.
 export function avatarAfter(bot, target) {
-  const worn = bot.engine === undefined ? undefined : agentAvatar(bot.engine)?.image
+  const currentEngine = botEngineOf(bot)
+  const worn = currentEngine === undefined ? undefined : agentAvatar(currentEngine)?.image
   if (worn === undefined || bot.avatar?.image !== worn) return {}
   const { image: _worn, ...rest } = bot.avatar
   const logo = isLocalRoute(target) ? agentAvatar(routeOf(target))?.image : undefined
   if (logo !== undefined) return { avatar: { ...rest, image: logo } }
   return { avatar: Object.keys(rest).length > 0 ? rest : null }
 }
+
+// The updateBot patch that moves a Bot across engines (model <-> CLI or CLI A <-> CLI B).
+export const engineSwitchPatch = (bot, target) => ({
+  model: target,
+  effort: null,
+  changeEngine: true,
+  ...avatarAfter(bot, target),
+})
 
 // What the change does to this Bot, in the words the confirmation shows.
 export function runModeNotes({ bot, roster, target, agent }) {

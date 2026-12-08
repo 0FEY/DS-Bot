@@ -76,6 +76,189 @@ const CLASSIC_TEAM = {
   agents: { a1: { id: 'a1', name: 'Classic', sessions: ['classic-a', 'classic-b'], createdAt: 1 } },
 }
 
+test('group activity is scoped to the selected member and pins only the requested turn', async (t) => {
+  let newer = false
+  const event = (seq, type, turn, data = {}) => ({ type: 'event', event: { seq, type, time: 100 + seq, data: { turn, ...data } } })
+  const records = [
+    event(1, 'turn/start', 1),
+    event(2, 'step/start', 1, { step: 1 }),
+    event(3, 'user/message', 1, { content: [{ type: 'text', text: 'internal group prompt' }] }),
+    event(4, 'tool/call', 1, { callId: 'x', name: 'read', arguments: '{}', step: 1 }),
+    event(5, 'tool/result', 1, { message: { toolCallId: 'x', isError: true, content: [{ type: 'text', text: 'Read failed' }] } }),
+    event(6, 'assistant/message', 1, { message: { content: [
+      { type: 'reasoning', text: 'hidden reasoning' },
+      { type: 'text', text: '<thi' },
+      { type: 'text', text: 'nk>inline private reasoning</think>\nTrying again' },
+    ] } }),
+    event(7, 'turn/end', 1, { reason: { kind: 'aborted' } }),
+    event(8, 'turn/start', 2),
+    event(9, 'assistant/message', 2, { message: { content: [{ type: 'text', text: 'New work' }] } }),
+  ]
+  const { call, asked, stop } = start({
+    team: { ...TEAM, rooms: {
+      room: { id: 'room', name: 'Group', members: ['m1'], sessions: { m1: 'group-member' }, segments: { m1: [{ sessionId: 'earlier-member' }] } },
+      other: { id: 'other', name: 'Other', members: ['m1'], sessions: { m1: 'other-member' } },
+    } },
+    page: async ({ beforeSeq }) => ({ records: !newer ? records.slice(0, 7)
+      : beforeSeq === undefined ? records.slice(6) : records.slice(0, 6), hasMore: newer && beforeSeq === undefined }),
+  })
+  t.after(stop)
+  const activity = fields => call('session-page', { groupActivity: { roomId: 'room', botId: 'm1', ...fields } })
+  assert.equal((await activity({ botId: 'not-a-member' })).error.code, 'bot/not-found')
+  assert.equal((await activity({ handle: 'unknown' })).error.code, 'bot/not-found')
+  assert.deepEqual(asked.page, [])
+  const initial = await activity()
+  assert.equal(typeof initial.value.handle, 'string')
+  assert.equal(initial.value.sessionId, undefined)
+  assert.equal(initial.value.turn, undefined)
+  newer = true
+  const result = await activity({ handle: initial.value.handle })
+  assert.equal(result.ok, true)
+  assert.equal(asked.page[0].address.sessionId, 'group-member')
+  assert.equal(asked.page[2].beforeSeq, 7)
+  assert.equal(result.value.status, 'stopped')
+  assert.equal(result.value.startedAt, 101)
+  assert.equal(result.value.finishedAt, 107)
+  assert.equal(result.value.recentError, 'A tool call failed.')
+  assert.deepEqual(result.value.rows, [
+    { seq: 4, kind: 'tool', name: 'read', step: 1, status: 'failed' },
+    { seq: 6, kind: 'output', step: 1, text: 'Trying again' },
+  ])
+  assert.doesNotMatch(JSON.stringify(result), /internal group prompt|hidden reasoning|inline private reasoning|New work|group-member/)
+  assert.equal((await activity({ roomId: 'other', handle: initial.value.handle })).error.code, 'bot/not-found')
+  assert.equal((await activity()).value.rows.at(-1).text, 'New work')
+})
+
+test('group activity masks a vault value split across assistant text blocks', async (t) => {
+  const records = [
+    { event: { type: 'turn/start', seq: 1, time: 101, data: { turn: 1 } } },
+    { event: { type: 'assistant/message', seq: 2, time: 102, data: { turn: 1, message: { content: [
+      { type: 'text', text: 'Public text: synthetic vau' },
+      { type: 'text', text: 'lt value.' },
+    ] } } } },
+  ]
+  const { call, stop } = start({
+    team: { ...TEAM, rooms: { room: { id: 'room', members: ['m1'], sessions: { m1: 'group-member' } } } },
+    page: async () => ({ records }),
+  })
+  t.after(stop)
+  assert.equal((await call('secret-set', { name: 'PRIVATE_KEY', value: 'synthetic vault value' })).ok, true)
+  const { value } = await call('session-page', { groupActivity: { roomId: 'room', botId: 'm1' } })
+  assert.equal(value.rows.at(-1)?.text, 'Public text: [secret].')
+})
+
+test('group activity separates progress blocks in one assistant event', async (t) => {
+  const records = [
+    { event: { type: 'turn/start', seq: 1, time: 101, data: { turn: 1 } } },
+    { event: { type: 'assistant/message', seq: 2, time: 102, data: { turn: 1, message: { content: [
+      { type: 'text', text: 'I found the build logs.' },
+      { type: 'text', text: 'Reading the log headers.' },
+    ] } } } },
+  ]
+  const { call, stop } = start({
+    team: { ...TEAM, rooms: { room: { id: 'room', members: ['m1'], sessions: { m1: 'group-member' } } } },
+    page: async () => ({ records }),
+  })
+  t.after(stop)
+  const { value } = await call('session-page', { groupActivity: { roomId: 'room', botId: 'm1' } })
+  assert.equal(value.rows.at(-1)?.text, 'I found the build logs.\nReading the log headers.')
+})
+
+test('group activity pins the clicked turn when a newer turn is already in the window', async (t) => {
+  const event = (seq, type, turn, data = {}) => ({ type: 'event', event: { seq, type, time: 100 + seq, data: { turn, ...data } } })
+  const { call, stop } = start({
+    team: { ...TEAM, rooms: { room: { id: 'room', name: 'Group', members: ['m1'], sessions: { m1: 'group-member' } } } },
+    page: async () => ({
+      records: [
+        event(1, 'turn/start', 1),
+        event(2, 'assistant/message', 1, { message: { content: [{ type: 'text', text: 'Clicked work' }] } }),
+        event(3, 'turn/end', 1, { reason: { kind: 'completed' } }),
+        event(4, 'turn/start', 2),
+        event(5, 'assistant/message', 2, { message: { content: [{ type: 'text', text: 'New work' }] } }),
+      ],
+    }),
+  })
+  t.after(stop)
+  const { value } = await call('session-page', { groupActivity: { roomId: 'room', botId: 'm1', since: 101 } })
+  assert.equal(value.status, 'done')
+  assert.equal(typeof value.handle, 'string')
+  assert.equal(value.rows.at(-1).text, 'Clicked work')
+  assert.doesNotMatch(JSON.stringify(value), /New work/)
+})
+
+test('group activity pins the turn running at since when its work ended before the first poll', async (t) => {
+  const event = (seq, type, turn, data = {}) => ({ type: 'event', event: { seq, type, time: 100 + seq, data: { turn, ...data } } })
+  const { call, stop } = start({
+    team: { ...TEAM, rooms: { room: { id: 'room', name: 'Group', members: ['m1'], sessions: { m1: 'group-member' } } } },
+    page: async () => ({
+      records: [
+        event(1, 'turn/start', 1),
+        event(2, 'assistant/message', 1, { message: { content: [{ type: 'text', text: 'Helper work' }] } }),
+        event(3, 'turn/end', 1, { reason: { kind: 'completed' } }),
+      ],
+    }),
+  })
+  t.after(stop)
+  const { value } = await call('session-page', { groupActivity: { roomId: 'room', botId: 'm1', since: 102 } })
+  assert.equal(value.status, 'done')
+  assert.equal(typeof value.handle, 'string')
+  assert.equal(value.rows.at(-1).text, 'Helper work')
+})
+
+test('generic history and follow refuse hidden member sessions and their subagent addresses', async (t) => {
+  const { call, open, asked, stop } = start({
+    team: { ...TEAM, rooms: { room: {
+      id: 'room', members: ['m1'], sessions: { m1: 'group-member' },
+      segments: { m1: [{ sessionId: 'earlier-member' }] },
+    } } },
+  })
+  t.after(stop)
+  for (const [sessionId, parent] of [['group-member'], ['earlier-member'], ['helper', 'group-member'], ['group-member', 'm1']]) {
+    assert.equal((await call('session-page', { sessionId, parent })).error.code, 'bot/refused')
+    assert.equal((await open(`id=${sessionId}${parent ? `&parent=${parent}` : ''}`)).status, 403)
+  }
+  assert.deepEqual(asked.page, [])
+  assert.deepEqual(asked.follow, [])
+})
+
+test('group activity shows that a program sub-call failed without exposing its error text', async (t) => {
+  const { call, stop } = start({
+    team: { ...TEAM, rooms: { room: { id: 'room', name: 'Group', members: ['m1'], sessions: { m1: 'group-member' } } } },
+    page: async () => ({
+      records: [
+        { seq: 1, type: 'turn/start', data: { turn: 1 } },
+        { seq: 2, type: 'tool/ptc-dispatch-start', data: { turn: 1, subCallId: 'sub-1', name: 'read' } },
+        { seq: 3, type: 'tool/ptc-dispatch', data: { turn: 1, subCallId: 'sub-1', name: 'read', error: 'Sub-call timed out' } },
+      ].map(event => ({ event })),
+    }),
+  })
+  t.after(stop)
+  const { value } = await call('session-page', { groupActivity: { roomId: 'room', botId: 'm1' } })
+  assert.equal(value.recentError, 'A tool call failed.')
+  assert.deepEqual(value.rows, [{ seq: 2, kind: 'tool', name: 'read', status: 'failed' }])
+})
+
+test('group activity never shares private archive, memory or tool exception text', async (t) => {
+  const { call, stop } = start({
+    team: { ...TEAM, rooms: { room: { id: 'room', members: ['m1'], sessions: { m1: 'group-member' } } } },
+    page: async () => ({
+      records: [
+        { type: 'turn/start' },
+        { type: 'tool/call', data: { name: 'read_own_chat', callId: 'archive' } },
+        { type: 'tool/result', data: { message: { toolCallId: 'archive', content: 'private archive fixture' } } },
+        { type: 'tool/ptc-dispatch-start', data: { name: 'bot_recall', subCallId: 'memory' } },
+        { type: 'tool/ptc-dispatch', data: { subCallId: 'memory', error: 'personal memory fixture' } },
+        { type: 'turn/end', data: { reason: { kind: 'error', message: 'private exception fixture' } } },
+      ].map(({ type, data }, seq) => ({ event: { type, seq, data: { turn: 1, ...data } } })),
+    }),
+  })
+  t.after(stop)
+  const { value } = await call('session-page', { groupActivity: { roomId: 'room', botId: 'm1' } })
+  assert.deepEqual(value.rows.map(({ name, status }) => [name, status]), [['read_own_chat', 'done'], ['bot_recall', 'failed']])
+  assert.equal(value.recentError, 'A tool call failed.')
+  assert.doesNotMatch(JSON.stringify(value), /private archive fixture|personal memory fixture|private exception fixture/)
+})
+
 test('Classic trace pages a fixed journal, reconstructs old and new request surfaces, and excludes Bot chats', async (t) => {
   const session = Session.create('classic-a')
   const add = (type, data, intent) => session.append(type, data, intent)
@@ -561,7 +744,7 @@ test('group session pages and live events omit vault tool inputs', async (t) => 
   const records = [callEvent, assistant, attempt, nestedCall, catalog, notice].map(event => ({ type: 'event', event }))
   const page = { cursor: 6, records }
   const { call, open, asked, stop } = start({
-    team: { ...TEAM, rooms: { room: { id: 'room', name: 'Group', memberIds: ['m1'], sessions: { m1: 'group-member' } } } },
+    team: { ...TEAM, rooms: { room: { id: 'room', name: 'Group', memberIds: ['m1'], sessionId: 'group-member' } } },
     page: async () => page,
     follow: (request, signal) => frames([{ type: 'snapshot', ...page }, ...records, {
       type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'tool-call-delta', argumentsDelta: argumentsText } },
@@ -595,7 +778,7 @@ for (const locked of [false, true]) {
     } } }
     const page = { cursor: 1, records: [record] }
     const { call, open, stop } = start({
-      team: { ...TEAM, rooms: { room: { id: 'room', memberIds: ['m1'], sessions: { m1: 'group-member' } } } },
+      team: { ...TEAM, rooms: { room: { id: 'room', memberIds: ['m1'], sessionId: 'group-member' } } },
       vault: locked ? encryptSecrets({ version: 1, secrets: [entry] }, 'synthetic passphrase for this test') : undefined,
       page: async () => page,
       follow: (request, signal) => frames([{ type: 'snapshot', ...page }], signal),
@@ -616,7 +799,7 @@ for (const locked of [false, true]) {
 test('group session follow projects pending input in snapshots and live inbox splices', async (t) => {
   const entry = { name: 'FOLLOW_QUEUE_KEY', purpose: 'private follow queue purpose', value: 'synthetic follow queue value', scope: 'all' }
   const passphrase = 'synthetic follow queue passphrase'
-  const team = { ...TEAM, rooms: { room: { id: 'room', members: ['m1'], sessions: { m1: 'group-member' } } } }
+  const team = { ...TEAM, rooms: { room: { id: 'room', members: ['m1'], sessionId: 'group-member' } } }
   const queued = { id: 'pending', role: 'user', source: { kind: 'user', rpcId: 'rpc', title: entry.name },
     content: [{ type: 'text', text: `Remember ${entry.purpose}` },
       { type: 'file', attachment: { attachmentId: 'attachment', name: `${entry.name}.txt`, bytes: 10 } }] }
@@ -688,7 +871,7 @@ test('group assistant streams and checkpoint request records mask vault phrases'
     type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'one', chunk: { type: 'text-delta', index: 0, text } },
   }))
   const { call, open, stop } = start({
-    team: { ...TEAM, rooms: { room: { id: 'room', name: 'Group', memberIds: ['m1'], sessions: { m1: 'group-member' } } } },
+    team: { ...TEAM, rooms: { room: { id: 'room', name: 'Group', memberIds: ['m1'], sessionId: 'group-member' } } },
     page: async () => page,
     follow: (request, signal) => frames([{ type: 'snapshot', ...page, assistantStream: {
       revision: 2, activeAttempt: { attemptId: 'one', nextIndex: 1, stream: [

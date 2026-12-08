@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { AcpEngine } from '../src/host/local-agents/acp.js'
+import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { setTimeout as realDelay } from 'node:timers/promises'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
@@ -158,9 +161,9 @@ async function createRig(t, { flushImpl, deliveryStatusImpl, retryInitialMs = 40
     }
   }
 
-  const delegate = (args, fromSessionId = 'dm-a') => {
+  const delegate = (args, fromSessionId = 'dm-a', callId = 'call-1') => {
     const fn = rt.teamTools.find(item => item.name === 'delegate_work')
-    return fn.execute(args, { agent: agents.get(fromSessionId), callId: 'call-1', name: 'delegate_work', signal: AbortSignal.timeout(10_000) })
+    return fn.execute(args, { agent: agents.get(fromSessionId), callId, name: 'delegate_work', signal: AbortSignal.timeout(10_000) })
   }
 
   t.after(async () => {
@@ -537,6 +540,141 @@ test('#2761: synchronous pre-enqueue failed settlement (not-found session & unre
   )
 })
 
+test('#3204: profile edits stay silent and the first cold ACP prompt executes the newly delegated work', async (t) => {
+  const rig = await createRig(t)
+  const writer = rig.agents.get('dm-b')
+  await rig.delegate({ to: 'Writer', goal: 'TASK-A-3204: list the blue cards' })
+  const oldWork = rig.rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).find(work => work.kind === 'task')
+  const completed = { id: 'a-answer', role: 'assistant', content: [{ type: 'text', text: 'The blue cards are listed.' }] }
+  const original = writer.calls.find(([kind]) => kind === 'followup')[1]
+  await rig.emit('dm-b', 'turn/start', { turn: 1 })
+  await rig.emit('dm-b', 'user/message', { content: original.content, source: original.source })
+  await rig.emit('dm-b', 'assistant/message', { message: completed })
+  await rig.emit('dm-b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await settle(() => rig.rt.coordDb.getWork(oldWork.workId).status === 'done')
+  const caller = rig.agents.get('dm-a')
+  await settle(() => caller.calls.length > 0)
+  const firstResult = caller.calls.at(-1)[1]
+  await rig.emit('dm-a', 'turn/start', { turn: 1 })
+  await rig.emit('dm-a', 'user/message', { content: firstResult.content, source: firstResult.source })
+  await rig.emit('dm-a', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  writer.calls.length = 0
+
+  const messages = [{ ...original, id: 'work-a' }, completed]
+  const turns = []
+  writer.appendNote = message => { messages.push(message) }
+  writer.onFollowup = message => {
+    messages.push(message)
+    const instructions = rig.ctx.sections.get('bot-identity').text({ agent: writer })
+    const system = { id: 'sys', role: 'system', content: [{ type: 'text', text: instructions }] }
+    turns.push({ source: message.source, messages: [system, ...messages] })
+  }
+  const deliver = rig.rt.deliver
+  let notice
+  rig.rt.deliver = options => {
+    const delivery = deliver(options)
+    if (options.role === 'update') notice = delivery
+    return delivery
+  }
+  await rig.rt.updateBot('b', { instructions: 'Use green cards for the next assignment.' })
+  // Let the earlier profile delivery reach the inbox before observing the next
+  // dispatch. No CLI turn is run before both inputs have reached the host.
+  assert.ok(notice)
+  await notice
+  const receipt = await rig.delegate({ to: 'Writer', goal: 'TASK-B-3204: count the green cards' }, 'dm-a', 'call-3204-b')
+  assert.match(receipt, /Delegated work/)
+  const work = rig.rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).find(item => item.kind === 'task')
+  assert.ok(work)
+
+  const record = join(rig.home, 'acp-rpc.jsonl')
+  const fixture = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url))
+  const adapter = new LocalAgentAdapter({
+    rt: { warn() {} },
+    customAgents: () => [{ id: 'profile-replay', name: 'Synthetic ACP', command: 'x', args: [] }],
+    findExecutable: name => name,
+    spawnEngine: (_kind, route, spec) => new AcpEngine(route, {
+      ...spec, command: process.execPath, args: [fixture, '--record', record, '--profile-replay-3204'],
+    }, { findExecutable: name => name }),
+    record: () => undefined,
+    saveRecord() {},
+    presetFor: () => 'workspace-write',
+    cwdFor: async () => rig.home,
+    toolsFor: () => [],
+  })
+  t.after(() => adapter.dispose())
+  let answer = ''
+  for (const turn of turns) {
+    // Keep a cold CLI for the first wake and explicitly record each host turn.
+    let text = ''
+    for await (const chunk of adapter.stream({
+      provider: 'local-acp-profile-replay', model: 'default', sessionId: 'dm-b',
+      messages: turn.messages, tools: [], signal: AbortSignal.timeout(10_000),
+    })) {
+      if (chunk.type === 'text-delta') text += chunk.text
+    }
+    if (turn.source.role === 'request') answer = text
+  }
+  const prompts = readFileSync(record, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    .filter(call => call.method === 'session/prompt')
+    .map(call => call.params.prompt.map(block => block.text ?? '').join('\n'))
+  const first = prompts[0]
+  const evidence = {
+    profileWakes: turns.filter(turn => turn.source.role === 'update').length,
+    acpPrompts: prompts.length,
+    historicalTaskInFirstPrompt: first.includes('TASK-A-3204'),
+    newTaskHitsInFirstPrompt: [...first.matchAll(/TASK-B-3204/g)].length,
+    explicitHistoryBoundary: first.includes('Do not rerun completed work.'),
+    newInstructionsInFirstPrompt: first.includes('Use green cards for the next assignment.'),
+    currentTaskInFirstPrompt: /^TASK-B-3204[^\n]*\n\n\[Current input\]/m.test(first),
+    answer,
+  }
+  if (process.env.DSB_3204_EVIDENCE) writeFileSync(process.env.DSB_3204_EVIDENCE, JSON.stringify(evidence, null, 2)+'\n')
+
+  assert.equal(evidence.profileWakes, 0)
+  assert.equal(evidence.acpPrompts, 1)
+  assert.equal(evidence.historicalTaskInFirstPrompt, true)
+  assert.equal(evidence.newTaskHitsInFirstPrompt, 1)
+  assert.equal(evidence.explicitHistoryBoundary, true)
+  assert.equal(evidence.newInstructionsInFirstPrompt, true)
+  assert.equal(evidence.currentTaskInFirstPrompt, true)
+  assert.equal(answer, 'Synthetic result for task B.')
+  const input = turns[0].messages.at(-1)
+  await rig.emit('dm-b', 'turn/start', { turn: 2 })
+  await rig.emit('dm-b', 'user/message', { content: input.content, source: input.source })
+  await rig.emit('dm-b', 'assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: answer }] } })
+  await rig.emit('dm-b', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await settle(() => rig.rt.coordDb.getWork(work.workId).status === 'done')
+  await settle(() => caller.calls.some(([, message]) => textOf(message.content).includes(answer)))
+  const finalResult = caller.calls.find(([, message]) => textOf(message.content).includes(answer))[1]
+  await rig.emit('dm-a', 'turn/start', { turn: 2 })
+  await rig.emit('dm-a', 'user/message', { content: finalResult.content, source: finalResult.source })
+  await rig.emit('dm-a', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await rig.rt.ledger.written('pair-a-b')
+})
+
+test('#3204: a model Bot reads its edited instructions on the next turn without a self-edit notice or a wake', async (t) => {
+  const rig = await createRig(t)
+  const writer = rig.agents.get('dm-b')
+  rig.rt.botOf('b').model = 'mock/mock-1'
+  let notice
+  const deliver = rig.rt.deliver
+  rig.rt.deliver = (options) => { notice = deliver(options); return notice }
+  const notes = []
+  writer.appendNote = message => { notes.push(message) }
+
+  await rig.rt.updateBot('b', { instructions: 'File the yellow cards.' }, 'b', 'dm-b')
+  assert.equal(notice, undefined)
+  await rig.rt.updateBot('b', { instructions: 'File the purple cards.' })
+  assert.ok(notice)
+  await notice
+  assert.equal(writer.calls.length, 0)
+  assert.equal(notes.length, 1)
+  assert.equal(notes[0].source.silent, true)
+  const identity = rig.ctx.sections.get('bot-identity').text({ agent: writer })
+  assert.match(identity, /File the purple cards/)
+  assert.doesNotMatch(identity, /File the yellow cards/)
+})
+
 test('#3061: a hung session activation cannot wedge the scheduler; delegation retries and dispatches', async (t) => {
   const rig = await createRig(t, { retryInitialMs: 30 })
   rig.rt.dispatchActivationTimeoutMs = 50
@@ -701,4 +839,74 @@ test('#3061: a stale delivery-status timeout cannot pause a newer claim', async 
   assert.equal(latest.status, 'running', 'old status timeout must not pause the replacement claim')
   assert.equal(latest.claimToken, newClaim.claimToken)
   assert.equal(latest.activeDeliveryKey, newDeliveryKey)
+})
+
+
+test('#3204: profile updates survive the SQLite note fallback after a delegated work finishes', async (t) => {
+  const { ctx, rt, agents, delegate, emit } = await createRig(t)
+  const writer = agents.get('dm-b')
+  assert.equal(writer.appendNote, undefined)
+  await delegate({ to: 'Writer', goal: 'Completed work before the profile update' })
+  const task = rt.coordDb.getWorkBySessionId('dm-b')
+  assert.equal(task.kind, 'task')
+  const [, original] = writer.calls[0]
+  await emit('dm-b', 'turn/start', { turn: 1 })
+  await emit('dm-b', 'user/message', { content: original.content, source: original.source })
+  await emit('dm-b', 'assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'Finished.' }] } })
+  await emit('dm-b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await settle(() => rt.coordDb.getWork(task.workId).status === 'done')
+  assert.equal(rt.coordDb.getForegroundWork('b'), undefined)
+  assert.equal(rt.coordDb.getWorkBySessionId('dm-b').workId, task.workId)
+
+  const calls = writer.calls.length
+  await rt.updateBot('b', { instructions: 'Review the current document.' })
+  assert.equal(writer.calls.length, calls)
+  assert.deepEqual(rt.coordDb.listInbox(task.workId).filter(item => item.kind === 'note'), [])
+  const fg = rt.coordDb.getForegroundWork('b')
+  assert.ok(fg, 'the update creates or reuses the foreground work')
+  const notes = rt.coordDb.listInbox(fg.workId, { unreadOnly: true })
+  assert.equal(notes.length, 1)
+  assert.equal(notes[0].kind, 'note')
+  assert.equal(notes[0].payload.role, 'update')
+
+  ctx.sessionController.page = async () => ({ records: [], hasMore: false })
+  const input = { role: 'user', content: [{ type: 'text', text: 'Open the new document.' }], source: { kind: 'user' } }
+  const step = { agent: writer, step: 1, messages: [input], signal: AbortSignal.timeout(5_000) }
+  const decide = (ctx.listeners.get('agent/pre-step') ?? [])
+    .reduceRight((next, listener) => () => listener(step, next), async () => ({ kind: 'enter', messages: [input] }))
+  const decision = await decide()
+  const profile = decision.messages.find(message => message.source?.coordWorkId === fg.workId)
+  assert.ok(profile)
+  assert.ok(decision.messages.includes(input))
+  assert.ok(decision.messages.indexOf(profile) < decision.messages.indexOf(input))
+  assert.equal(profile.source.role, 'update')
+  assert.equal(profile.source.silent, true)
+  assert.match(textOf(profile.content), /Review the current document/)
+  assert.equal(rt.coordDb.listInbox(fg.workId, { unreadOnly: true }).length, 1)
+  await emit('dm-b', 'user/message', { content: profile.content, source: profile.source })
+  assert.equal(rt.coordDb.listInbox(fg.workId, { unreadOnly: true }).length, 0)
+})
+
+
+test('#3204: unaddressed own-chat notes use foreground without redirecting explicit finished work', async (t) => {
+  const { rt, agents } = await createRig(t)
+  const { work: task } = rt.coordDb.createWork({
+    botId: 'b', kind: 'task', status: 'done', sessionId: 'dm-b',
+  })
+  assert.equal(rt.coordDb.getWorkBySessionId('dm-b').workId, task.workId)
+  assert.equal(rt.coordDb.getWorkBySessionId('dm-c'), undefined)
+  const explicit = await rt.dispatchNote(task.workId, 'About the finished work')
+  assert.equal(explicit.queuedInDb, false)
+  assert.equal(rt.coordDb.getForegroundWork('b'), undefined)
+  for (const botId of ['b', 'c']) {
+    await rt.deliver({ toId: botId, text: 'For the next turn', role: 'note', wake: false })
+    const fg = rt.coordDb.getForegroundWork(botId)
+    assert.ok(fg)
+    const notes = rt.coordDb.listInbox(fg.workId, { unreadOnly: true })
+    assert.equal(notes.length, 1)
+    assert.equal(notes[0].kind, 'note')
+    assert.match(notes[0].payload.renderedText, /For the next turn/)
+    assert.equal(agents.get(rt.chatOf(botId)).calls.length, 0)
+  }
+  assert.equal(rt.coordDb.listInbox(task.workId, { unreadOnly: true }).length, 0)
 })

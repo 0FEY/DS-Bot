@@ -99,13 +99,13 @@ const models = [
 // the failed one; `account` is the shell account snapshot's view, which a test may change
 // between renders; `asked` marks the failed turn, or the turns listed, as ones another
 // Bot asked for.
-function cell({ code, message = '', turn = 3, blocked, model = models[0].ref, later = false, signIn = true, account, sessionId = 'chief-part', bot: botPatch = {}, catalog = models, defaultModel = null, asked = false } = {}) {
+function cell({ code, message = '', turn = 3, blocked, model = models[0].ref, later = false, signIn = true, account, sessionId = 'chief-part', bot: botPatch = {}, catalog = models, defaultModel = null, asked = false, rooms = [] } = {}) {
   slots.clear()
   effects.length = 0
   const calls = []
   const bot = { id: 'chief', name: 'Chief', model, sessionId: 'chief-part', blocked, ...botPatch }
   const byId = Object.fromEntries([...(bot.parts ?? []), 'chief-part', 'chief'].map(id => [id, bot]))
-  const roster = { ready: true, byId, roomsById: {}, models: catalog, defaultModel, exchangeTurns: asked ? { [sessionId]: asked === true ? [turn] : asked } : {} }
+  const roster = { ready: true, byId, bots: [bot], rooms, roomsById: {}, models: catalog, defaultModel, exchangeTurns: asked ? { [sessionId]: asked === true ? [turn] : asked } : {} }
   const ops = account ? { hooks: { account: { subscribe: () => () => {}, getSnapshot: () => ({ view: account }) } } } : {}
   const actions = {
     resume: async (id) => { calls.push(['resume', id]); if (actions.failResume) throw new Error(actions.failResume) },
@@ -137,6 +137,34 @@ function cell({ code, message = '', turn = 3, blocked, model = models[0].ref, la
   return { render, buttons, tech, calls, actions, bot, roster }
 }
 const labels = list => list.filter(entry => !entry.node.props.className?.includes('bt-fail-copy')).map(entry => entry.label)
+
+test('an AUTH block in another session gates Retry without replacing private failure facts', () => {
+  const side = cell({ code: 'AUTH', blocked: { code: 'AUTH', sessionId: 'chief-part', requestId: 'private-request' } })
+  const retryIsShown = () => labels(side.buttons(side.render())).includes('Retry')
+  assert.ok(side.tech(side.render()).includes('private-request'))
+  assert.equal(retryIsShown(), false)
+  side.bot.blocked = { code: 'AUTH', roomId: 'desk', sessionId: 'desk-chief', requestId: 'group-request' }
+  assert.ok(!side.tech(side.render()).includes('group-request'))
+  assert.equal(retryIsShown(), false)
+  side.bot.blocked = undefined
+  assert.equal(retryIsShown(), true)
+})
+
+test('a hidden group failure still retries its original member session after credentials are repaired', () => {
+  const room = { id: 'desk', memberSessions: { chief: 'desk-chief' }, parts: ['desk-chief', 'desk-chief-older'] }
+  const side = cell({ code: 'AUTH', sessionId: 'desk-chief', rooms: [room], blocked: { code: 'AUTH', roomId: 'desk', sessionId: 'desk-chief' } })
+  side.actions.resume = (id, target) => side.calls.push(['resume', id, { ...target }])
+  assert.ok(labels(side.buttons(side.render())).includes('Enter the key again'))
+  assert.ok(!labels(side.buttons(side.render())).includes('Retry'))
+  side.bot.blocked = undefined
+  const retry = side.buttons(side.render()).find(button => button.label === 'Retry')
+  assert.ok(retry)
+  retry.node.props.onClick()
+  assert.deepEqual(side.calls, [['resume', 'chief', { sessionId: 'desk-chief', roomId: 'desk' }]])
+
+  const retired = cell({ code: 'AUTH', sessionId: 'desk-chief-older', rooms: [room] })
+  assert.ok(!labels(retired.buttons(retired.render())).includes('Retry'))
+})
 
 test('a missing key offers the key first, the sign-in and another model, but no retry while the host holds it', () => {
   const side = cell({ code: 'MISSING_CREDENTIAL', message: 'llm-deepseek: no API key for provider route', blocked: { code: 'MISSING_CREDENTIAL', provider: 'deepseek-official', at: 1 } })

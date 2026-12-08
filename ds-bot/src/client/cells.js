@@ -28,6 +28,7 @@ import { metaToolTextName } from '../shared/meta-tools.js'
 import { FOLD_AT, FOLD_HUGE, stripLongNote, useFold } from './fold.js'
 import { useSessionMentions } from './session-mentions.js'
 import { ReplyGuide } from './reading.js'
+import { consumeEarlierPages, peekEarlierPage, peekEarlierPages, primeEarlierPage, primeEarlierPages } from './earlier-cache.js'
 import { noHover, useViewport, viewBottom } from './motion.js'
 import { BtwCardView } from './btw.js'
 import { partIndexOf, withBtwRows } from './btw-model.js'
@@ -965,46 +966,86 @@ export function earlierJumpStep(view, { messageId, pages, retried }) {
   return 'page'
 }
 
+export { peekEarlierPage, peekEarlierPages, primeEarlierPage, primeEarlierPages }
+
+function viewFromPrimed(sessionId, entries, partIndexFor) {
+  let pages = []
+  let startedAt = null
+  let cursor
+  for (const item of entries) {
+    const page = item?.page ?? item
+    if (!page) continue
+    pages = mergeEarlierPage(pages, page, partIndexFor(item?.cursorUsed))
+    if (startedAt === null && page.startedAt !== undefined && page.startedAt !== null) startedAt = page.startedAt
+    cursor = page.cursor
+  }
+  return { sessionId, pages, cursor, loading: false, failed: false, startedAt }
+}
+
 // The earlier parts of a Bot's own chat, above its current part as one conversation.
 // Pages load from the host as the user scrolls up; a thin line marks where each
 // part begins, the last one where the current part begins.
 export function EarlierParts({ sessionId, roster, actions, openFile, useUi, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply }) {
-  const [view, setView] = useState({ pages: [], cursor: undefined, loading: true, failed: false, startedAt: null })
+  const closedEarlier = earlierClosedKey(roster.byId[sessionId]?.parts, sessionId, roster.closedCards)
+  const ownerId = roster.byId[sessionId]?.id ?? roster.roomsById[sessionId]?.id ?? null
+  const partIndexFor = (cursor) => {
+    const room = roster.roomsById[sessionId]
+    const owner = roster.byId[sessionId] ?? (room === undefined ? undefined : { parts: room.ownParts, sessionId: room.sessionId })
+    return partIndexOf(owner, sessionId, cursor)
+  }
+  const initialPrimed = useRef(undefined)
+  if (initialPrimed.current === undefined) initialPrimed.current = peekEarlierPages(sessionId)
+  const [view, setView] = useState(() => {
+    const entries = initialPrimed.current
+    if (!entries) return { sessionId, pages: [], cursor: undefined, loading: true, failed: false, startedAt: null }
+    return viewFromPrimed(sessionId, entries, partIndexFor)
+  })
   const top = useRef(null)
   const busy = useRef(false)
   const generation = useRef(0)
   const restore = useRef(null)
-  const load = (cursor) => {
+  const prevOwnerRef = useRef(ownerId)
+  const prevSessionRef = useRef(sessionId)
+  const prevClosedRef = useRef(closedEarlier)
+  const consumedPrimeKeyRef = useRef(initialPrimed.current ? `${sessionId}:${closedEarlier}` : '')
+  // Synchronously adopt preloaded earlier pages when the same-Bot session rolls over
+  // while EarlierParts stays mounted, preventing even a single frame of stale/missing history.
+  if (view.sessionId !== sessionId) {
+    const primed = peekEarlierPages(sessionId)
+    if (primed) {
+      consumedPrimeKeyRef.current = `${sessionId}:${closedEarlier}`
+      setView(viewFromPrimed(sessionId, primed, partIndexFor))
+    }
+  }
+  const load = (cursor, { replace = false, silent = false } = {}) => {
     if (busy.current) return
     const mine = generation.current
     // The host numbers a page by the same part index: cursor.part, or the part
     // before this one. A group's own Session chains `room.ownParts` + `sessionId`.
-    const room = roster.roomsById[sessionId]
-    const owner = roster.byId[sessionId] ?? (room === undefined ? undefined : { parts: room.ownParts, sessionId: room.sessionId })
-    const partIndex = partIndexOf(owner, sessionId, cursor)
+    const partIndex = partIndexFor(cursor)
     busy.current = true
-    setView(current => ({ ...current, loading: true, failed: false }))
+    if (!silent) setView(current => ({ ...current, loading: true, failed: false }))
     actions.earlier(sessionId, cursor, typeof renderDeliverables === 'function').then((page) => {
       if (mine !== generation.current) return
       busy.current = false
       // The chat's scroller does not anchor content prepended above the viewport,
       // so the page keeps its distance from the end by hand.
       const scroller = top.current && scrollParent(top.current)
-      if (scroller) restore.current = { scroller, fromEnd: scroller.scrollHeight - scroller.scrollTop }
+      if (scroller && !replace) restore.current = { scroller, fromEnd: scroller.scrollHeight - scroller.scrollTop }
       setView(current => ({
-        pages: mergeEarlierPage(current.pages, page, partIndex),
+        sessionId,
+        pages: mergeEarlierPage(replace ? [] : current.pages, page, partIndex),
         cursor: page.cursor,
         loading: false,
         failed: false,
-        startedAt: page.startedAt ?? current.startedAt,
+        startedAt: page.startedAt ?? (replace ? null : current.startedAt),
       }))
     }, () => {
       if (mine !== generation.current) return
       busy.current = false
-      setView(current => ({ ...current, loading: false, failed: true }))
+      setView(current => ({ ...current, sessionId, loading: false, failed: true }))
     })
   }
-  const closedEarlier = earlierClosedKey(roster.byId[sessionId]?.parts, sessionId, roster.closedCards)
   // #3091: a jump into the collapsed earlier parts steers this surface's own paging —
   // the cursor state lives here, so the walk can only happen here. The ui store's
   // `jumpEarlier` names the target line; every terminal verdict goes back through
@@ -1041,9 +1082,33 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, rend
     return undefined
   }, [jumpState, view])
   useEffect(() => {
+    const key = `${sessionId}:${closedEarlier}`
+    const sameOwner = ownerId !== null && prevOwnerRef.current === ownerId
+    const sameSession = prevSessionRef.current === sessionId
+    const closedChangedSameSession = sameSession && prevClosedRef.current !== closedEarlier
+    prevOwnerRef.current = ownerId
+    prevSessionRef.current = sessionId
+    prevClosedRef.current = closedEarlier
     generation.current += 1
     busy.current = false
-    setView({ pages: [], cursor: undefined, loading: true, failed: false, startedAt: null })
+    if (consumedPrimeKeyRef.current === key) {
+      consumedPrimeKeyRef.current = ''
+      consumeEarlierPages(sessionId)
+      return () => { generation.current += 1 }
+    }
+    const primed = !closedChangedSameSession ? peekEarlierPages(sessionId) : null
+    if (primed) {
+      consumeEarlierPages(sessionId)
+      setView(viewFromPrimed(sessionId, primed, partIndexFor))
+      return () => { generation.current += 1 }
+    }
+    if (sameOwner) {
+      // Keep the previous segment's rendered history on screen until the new segment's
+      // earlier page arrives, so same-Bot part rollovers never flash blank or show a loader.
+      load(undefined, { replace: true, silent: true })
+      return () => { generation.current += 1 }
+    }
+    setView({ sessionId, pages: [], cursor: undefined, loading: true, failed: false, startedAt: null })
     load(undefined)
     return () => { generation.current += 1 }
   }, [sessionId, closedEarlier])
@@ -1477,6 +1542,13 @@ export function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, c
   })
 }
 
+export function ProfileUpdateCell({ node }) {
+  const source = node?.data?.source
+  return source?.kind === 'bot' && source.role === 'update'
+    ? h('div', { className: 'bt-event' }, t('Profile updated'))
+    : h(CellEmpty)
+}
+
 export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTurnClock, useUi, actions }) {
   const roster = useRosterPick(useRoster, TRIGGER_ROSTER_FIELDS)
   const data = node.data
@@ -1530,10 +1602,9 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
       if (source.role === 'kickoff' || source.role === 'room' || source.role === 'goal' || source.role === 'task-handoff' || source.role === 'handback') return null
       // The secret card itself shows what the user did; the note to the Bot stays out.
       if (source.role === 'secret' || deferred) return null
+      // A non-waking profile notice still appears as a chat event.
+      if (source.role === 'update') return h(ProfileUpdateCell, { node })
       if (source.role === 'note' || source.role === 'cancelled' || source.silent === true) return null
-      // A profile notice is the user's edit landing in the Bot's chat, not a peer
-      // message: show it as an event, with no exchange to open.
-      if (source.role === 'update') return h('div', { className: 'bt-event' }, t('Profile updated'))
       if (source.role === 'post') {
         // A post logged into a running round already shows there, not again as a trigger.
         if (source.logged !== undefined) return null
@@ -2153,8 +2224,8 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
   // so the cell redraws only when that changes.
   const pending = range !== undefined ? (view?.open ? view.speaking ?? [] : []) : done ? [] : live.speaking
   const doing = JSON.parse(useWork?.(work => JSON.stringify(pending.map((id) => {
-    const tool = work.bots?.[id]?.tool
-    return tool ? [tool, workPhrase(work.bots[id])] : []
+    const entry = work.rooms?.[roster.roomsById[sessionId]?.id]?.find(item => item.botId === id)
+    return entry ? [entry.tool, entry.tool ? workPhrase(entry) : '', entry.since, entry.switching === true] : []
   }))) ?? '[]')
   if (replies.length === 0 && pending.length === 0) {
     // A pruned tool result left nothing to draw; keep a marker row instead of an
@@ -2206,10 +2277,16 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
     pending.map((id, at) => {
       const bot = roster.byId[id]
       if (!bot) return null
-      const [tool, phrase] = doing[at] ?? []
-      return h('div', { key: `pending-${id}`, className: 'bt-activity' },
+      const [tool, phrase, since, switching] = doing[at] ?? []
+      const text = phrase ? `${bot.name} · ${phrase}…` : t('{name} is typing…', { name: bot.name })
+      const canOpen = room && actions.openGroupActivity
+      const label = t('View {name}’s group activity', { name: bot.name })
+      return h(canOpen ? 'button' : 'div', {
+        key: `pending-${id}`, className: canOpen ? 'bt-activity bt-activity-open' : 'bt-activity',
+        ...(canOpen ? { type: 'button', title: label, 'aria-label': `${text} · ${label}`, onClick: () => actions.openGroupActivity(room.id, id, since, switching) } : {}),
+      },
         h(BotMark, { bot: bot, size: 22, state: tool ? toolState(tool) : 'thinking' }),
-        h(Shimmer, null, phrase ? `${bot.name} · ${phrase}…` : t('{name} is typing…', { name: bot.name })))
+        h(Shimmer, null, text))
     }))
 }
 

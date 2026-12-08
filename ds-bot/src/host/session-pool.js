@@ -528,7 +528,7 @@ export function install(rt) {
   // Cold-safe inbox read: live Agent inbox fast-path, else durable `inbox`
   // projection via `sessionQuery.observeSession` (with post-await live re-check),
   // else synthetic test fallback.
-  async function readSessionInbox(sessionId, { includeEvents = false } = {}) {
+  async function readSessionInbox(sessionId, { includeEvents = false, allowHydration = true } = {}) {
     if (typeof sessionId !== 'string' || sessionId === '') return undefined
     const live = liveAgent(sessionId)
     if (live !== undefined) return liveInboxSnapshot(live)
@@ -550,7 +550,7 @@ export function install(rt) {
     const liveAfter = liveAgent(sessionId)
     if (liveAfter !== undefined) return liveInboxSnapshot(liveAfter)
     if (observed !== undefined) return observed
-    if (!hasRealAgentRegistry()) {
+    if (allowHydration && !hasRealAgentRegistry()) {
       const fallback = await rt.resolveAgent(sessionId).catch(() => undefined)
       if (fallback !== undefined) return liveInboxSnapshot(fallback)
     }
@@ -704,8 +704,11 @@ export function install(rt) {
       const composition = await composeAgent(presetId, { fallbackSessionId: sessionId })
       throwIfActivationCancelled(signal, sessionId)
       assertActiveContext()
-      if (disposing.has(sessionId) || isArchivedSession(sessionId)) {
-        throw Object.assign(new Error(`session "${sessionId}" is no longer resumable`), { code: 'session/not-found' })
+      if (isArchivedSession(sessionId)) {
+        throw Object.assign(new Error(`session "${sessionId}" is no longer resumable`), { code: 'session/not-found', archived: true })
+      }
+      if (disposing.has(sessionId)) {
+        throw Object.assign(new Error(`session "${sessionId}" is currently disposing`), { code: 'session/disposing' })
       }
       const published = service('sessions')?.get?.(sessionId)
       if (published?.header?.origin === 'subagent') {
@@ -732,7 +735,7 @@ export function install(rt) {
       }
       return handle.agent
     } catch (error) {
-      if (error?.code === 'plugin/disposed' || error?.code === 'session/not-found' || error?.code === 'session/subagent-owned') {
+      if (error?.code === 'plugin/disposed' || error?.code === 'session/not-found' || error?.code === 'session/disposing' || error?.code === 'session/subagent-owned') {
         throw error
       }
       throwIfActivationCancelled(signal, sessionId)
@@ -765,8 +768,10 @@ export function install(rt) {
     assertActiveContext()
     const activationTimeoutMs = Number(options.activationTimeoutMs)
     const bounded = Number.isFinite(activationTimeoutMs) && activationTimeoutMs > 0
+    const activationDeadline = bounded ? Date.now() + activationTimeoutMs : undefined
     const waitBounded = async (promise) => {
       if (!bounded) return promise
+      const remainingMs = Math.max(1, activationDeadline - Date.now())
       let timer
       return Promise.race([
         promise,
@@ -776,7 +781,7 @@ export function install(rt) {
               new Error(`Session activation for ${sessionId} did not finish within ${activationTimeoutMs}ms`),
               { code: 'session/activation-timeout', sessionId, timeoutMs: activationTimeoutMs },
             ))
-          }, activationTimeoutMs)
+          }, remainingMs)
         }),
       ]).finally(() => clearTimeout(timer))
     }
@@ -865,7 +870,21 @@ export function install(rt) {
           }, Math.max(1, deadline - Date.now()))
         }
       }
-      const agent = await waitBounded(ensureActivationWaiterPromise(pending))
+      let agent
+      try {
+        agent = await waitBounded(ensureActivationWaiterPromise(pending))
+      } catch (error) {
+        if (error?.code === 'session/disposing' && !stopped) {
+          if (bounded && Date.now() >= activationDeadline) {
+            throw Object.assign(
+              new Error(`Session activation for ${sessionId} did not finish within ${activationTimeoutMs}ms`),
+              { code: 'session/activation-timeout', sessionId, timeoutMs: activationTimeoutMs },
+            )
+          }
+          continue
+        }
+        throw error
+      }
       assertActiveContext()
       touchSession(sessionId)
       rt.hideBotUnusedTools?.(agent)

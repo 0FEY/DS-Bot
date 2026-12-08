@@ -59,7 +59,18 @@ export function serveWeb(req: IncomingMessage, res: ServerResponse, directory: s
     res.writeHead(308, { location: '/web/' }).end()
     return true
   }
-  void sendFile().catch(() => { res.writeHead(500).end() })
+  // Error replies written after a failure mid-response must not throw ERR_HTTP_HEADERS_SENT
+  // (or write to a destroyed stream), which would escape as an unhandled rejection.
+  const failSafe = (status: number): void => {
+    if (!res.headersSent && !res.writableEnded && !res.destroyed) {
+      try {
+        res.writeHead(status).end()
+        return
+      } catch { /* fall through to destroy */ }
+    }
+    if (!res.destroyed) res.destroy()
+  }
+  void sendFile().catch(() => failSafe(500))
   return true
 
   async function sendFile() {
@@ -94,7 +105,7 @@ export function serveWeb(req: IncomingMessage, res: ServerResponse, directory: s
       res.writeHead(200, headers).end(req.method === 'HEAD' ? undefined : body)
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
-      res.writeHead(code === 'ENOENT' || code === 'ENOTDIR' ? 404 : code === 'EACCES' ? 403 : 500).end()
+      failSafe(code === 'ENOENT' || code === 'ENOTDIR' ? 404 : code === 'EACCES' ? 403 : 500)
     }
   }
 }

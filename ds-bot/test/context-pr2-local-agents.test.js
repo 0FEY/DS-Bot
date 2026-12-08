@@ -11,7 +11,8 @@ import { format } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { LlmError } from '@deepseek-ai/dsh-llm'
-import { isContextOnlyMessage, isContextOnlySource } from '../src/host/context-messages.js'
+import { buildReplayPack } from '../src/host/context-pack.js'
+import { isClockSource, isContextOnlyMessage, isContextOnlySource } from '../src/host/context-messages.js'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { AcpEngine } from '../src/host/local-agents/acp.js'
 import { CodexEngine } from '../src/host/local-agents/codex.js'
@@ -214,11 +215,17 @@ function makePartsHarness({ local = true, context = { used: 220_000, size: 262_0
 // ---------------------------------------------------------------------------
 
 test('R1: isContextOnlyMessage classifies clocks, memory snapshots/updates/recalls, snapshots, and silent notices', () => {
-  for (const kind of ['runtime-context', 'time-context', 'ds-bot-time-context', 'ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall', 'working-directory', 'compact-checkpoint', 'snapshot']) {
+  for (const kind of ['runtime-context', 'time-context', 'ds-bot-time-context', 'agent-instructions', 'ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall', 'working-directory', 'compact-checkpoint', 'snapshot']) {
     assert.equal(isContextOnlyMessage(user('u', 'ctx', { kind })), true, kind)
   }
-  assert.equal(isContextOnlyMessage(user('u', 'snap', { kind: 'custom', form: 'snapshot' })), true)
-  for (const role of ['note', 'cancelled', 'stopped']) {
+  for (const form of ['snapshot', 'instructions', 'catalog']) {
+    assert.equal(isContextOnlyMessage(user('u', form, { kind: 'custom', form })), true, form)
+  }
+  for (const form of ['notice', 'relay', 'recall']) {
+    assert.equal(isContextOnlyMessage(user('u', form, { kind: 'custom', form })), false, form)
+  }
+  assert.equal(isContextOnlyMessage(user('u', 'session ref', { kind: 'session-reference', form: 'recall' })), false)
+  for (const role of ['note', 'cancelled', 'stopped', 'update']) {
     assert.equal(isContextOnlyMessage(user('u', 'notice', { kind: 'bot', role })), true, role)
   }
   assert.equal(isContextOnlyMessage(user('u', 'silent', { kind: 'bot', role: 'request', silent: true })), true)
@@ -591,6 +598,33 @@ test('an input-content block neither auto-recovers as overflow nor wakes queued 
   parts.ctx.emit('agent/status', { agent: parts.agent, status: 'idle' })
   await Promise.resolve()
   assert.equal(wakes, 0)
+})
+
+test('a first local policy refusal leaves queued input unwoken and starts a clean part without replay', async () => {
+  const failure = { code: 'LOCAL_AGENT_ERROR', message: 'Your prompt was blocked by the safety system.' }
+  const end = { type: 'turn/end', data: { reason: { kind: 'error', failure } } }
+  for (const fromLedger of [false, true]) {
+    const { rt, ctx, bot, agent, followed, notes } = makePartsHarness({ lastEnd: fromLedger ? undefined : end })
+    bot.failures = { s1: { ...failure, consecutive: 1 } }
+    const queued = user('queued', 'Queued input must not go to the clean part')
+    agent.inbox.nextTurn.push(queued)
+    const lifecycle = []
+    rt.stopBlockedPartRuns = input => lifecycle.push(['stop', ...input.map(message => message.id)])
+    rt.closeLocalAgentSession = async id => { lifecycle.push(['close', id]) }
+    rt.forgetLocalAgentSession = id => lifecycle.push(['forget', id])
+    agent.inbox.remove = () => true
+    agent.send = () => lifecycle.push(['wake'])
+    if (!fromLedger) {
+      ctx.emit('agent/status', { agent, status: 'idle' })
+      await Promise.resolve()
+    }
+    assert.deepEqual(await rt.recoverNewPart('b1', 's1'), { sessionId: 's2' })
+    assert.deepEqual(notes, [])
+    assert.deepEqual(followed, [])
+    assert.deepEqual(lifecycle.filter(([step]) => step === 'stop' || step === 'wake'), [['stop', 'queued']])
+    assert.ok(lifecycle.some(([step, id]) => step === 'close' && id === 's1'))
+    assert.ok(lifecycle.some(([step, id]) => step === 'forget' && id === 's1'))
+  }
 })
 
 test('clean recovery can use a saved content block, but rejects unrelated failures and stale records', async () => {
@@ -1046,4 +1080,91 @@ test('Claude Code writes long system prompts to a temp file via --append-system-
   assert.equal(existsSync(parsed.filePath), true, 'prompt file stays readable while process lives')
   await adapter.dispose()
   assert.equal(existsSync(parsed.filePath), false, 'prompt temp file must be cleaned up when process exits')
+})
+
+test('#3204: replay labels unread input and preserves context without treating it as a new task', async () => {
+  const old = user('old', 'Previously answered work')
+  const answer = { id: 'answer', role: 'assistant', content: [{ type: 'text', text: 'Already handled' }] }
+  const update = user('update', 'Profile changed', { kind: 'bot', role: 'update' })
+  const note = user('note', 'Read this later', { kind: 'bot', role: 'note' })
+  const handoff = user('handoff', 'Part opened with a handoff', { kind: 'bot', role: 'handoff', handoff: true })
+  const pending = [user('b', 'First unread request'), user('c', 'Second unread request')]
+  const active = await replay3204([old, answer, update, handoff, ...pending, note], [old, ...pending])
+  assert.deepEqual(replayMarkers3204(active), ['First unread request', 'Second unread request'])
+  assert.match(active, /Latest memory[\s\S]*Already handled[\s\S]*Profile changed[\s\S]*Part opened with a handoff[\s\S]*Read this later/)
+  assert.deepEqual(replayMarkers3204(await replay3204([old, answer])), [])
+  assert.deepEqual(replayMarkers3204(await replay3204([old, answer, update, handoff, note])), [])
+  assert.deepEqual(replayMarkers3204(await replay3204([note, pending[0]])), ['First unread request'])
+})
+
+
+async function replay3204(messages, preserve = [], limits) {
+  const blocks = await buildReplayPack({
+    messages, preserve, limits, isClockSource,
+    ownMemorySource: 'ds-bot-own-memory',
+    groupMemorySource: 'ds-bot-group-memory',
+    memoryUpdateSource: 'ds-bot-memory-update',
+    blocksOfMessage: (message, { maxText }) => message.content.map(block =>
+      block.type === 'text' ? { ...block, text: block.text.slice(0, maxText) } : block),
+    mergeTextBlocks: values => values,
+    freshMemory: { own: 'Latest memory' },
+    ownHeading: '# Your memory',
+  })
+  return blocks.map(block => block.text).join('\n')
+}
+
+const replayMarkers3204 = text => [...text.matchAll(/^User: (.*)\n\[Current input\]$/gm)].map(match => match[1])
+
+test('#3204: cold replay preserves every unread input across the history budget without preserve', async () => {
+  const first = 'The entire first unread request must survive'
+  const second = 'The entire second unread request must survive'
+  const messages = [
+    user('completed', 'Discardable answered request'),
+    { role: 'assistant', content: [{ type: 'text', text: 'Completed response' }] },
+    user('first', first),
+    user('second', second),
+    user('note', 'Quiet tail', { kind: 'bot', role: 'note', silent: true }),
+  ]
+  const text = await replay3204(messages, undefined, { messages: 1, totalMax: 2, bytes: 20, lineMax: 8 })
+  assert.deepEqual(replayMarkers3204(text), [first, second])
+  assert.match(text, /Quiet tail/)
+  assert.doesNotMatch(text, /Discardable answered request/)
+})
+
+test('#3204: a mid-turn tool result does not mark the original input answered', async () => {
+  const messages = [
+    user('completed', 'Previous work'),
+    { role: 'assistant', content: [{ type: 'text', text: 'Final answer' }] },
+    user('new', 'Inspect the document'),
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'read-1', name: 'read' }] },
+    { role: 'tool', toolCallId: 'read-1', content: [{ type: 'text', text: 'Document contents' }] },
+    user('steer', 'Also check the summary'),
+  ]
+  assert.deepEqual(replayMarkers3204(await replay3204(messages)), ['Inspect the document', 'Also check the summary'])
+  const complete = { role: 'assistant', content: [{ type: 'text', text: 'Document checked' }] }
+  assert.deepEqual(replayMarkers3204(await replay3204([...messages, complete])), [])
+})
+
+test('#3204: a replay with no unread input does not ask for an answer to a current input', async () => {
+  const text = await replay3204([
+    user('done', 'Answered work'),
+    { role: 'assistant', content: [{ type: 'text', text: 'Finished' }] },
+    user('profile', 'A quiet update', { kind: 'bot', role: 'update' }),
+  ])
+  assert.doesNotMatch(text, /Current input/)
+  assert.match(text, /Do not rerun completed work/)
+  assert.match(text, /continue any explicitly pending work/i)
+})
+
+test('#3337: replay keeps current-turn workspace instructions whole alongside a skill invocation without marking them current input', async () => {
+  const longInstructions = `AGENTS_HEADER_${'x'.repeat(2_500)}_AGENTS_TAIL`
+  const longSkill = `SKILL_HEADER_${'y'.repeat(2_500)}_SKILL_TAIL`
+  const text = await replay3204([
+    user('prompt', 'Run the skill'),
+    user('ws', longInstructions, { kind: 'agent-instructions', form: 'instructions' }),
+    user('skill', longSkill, { kind: 'skill-invocation', form: 'instructions' }),
+  ], undefined, { lineMax: 64, bytes: 128 })
+  assert.deepEqual(replayMarkers3204(text), ['Run the skill'])
+  assert.ok(text.includes(longInstructions), 'workspace instructions must not be truncated at lineMax')
+  assert.ok(text.includes(longSkill), 'skill invocation instructions must not be truncated at lineMax')
 })

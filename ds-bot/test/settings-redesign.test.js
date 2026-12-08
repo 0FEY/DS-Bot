@@ -1123,7 +1123,7 @@ test('SettingsTour scrolls off-screen targets into view before clipping, tracks 
   })
 })
 
-test('PhonePage offers one-click Turn on & pair and collapses custom relay server editor by default', async () => {
+test('PhonePage supports 4 connection modes, one-click Turn on & pair, and relay/Tailscale/SSH controls', async () => {
   const code = await loadBundle("export { PhonePage } from './src/client/phone-page.js'")
   await withGlobals(async () => {
     const harness = makeStatefulReact()
@@ -1142,23 +1142,41 @@ test('PhonePage offers one-click Turn on & pair and collapses custom relay serve
       phonePair: () => { calls.push(['pair']); return Promise.resolve() },
       phonePairCancel: () => Promise.resolve(),
       phoneRemove: () => Promise.resolve(),
+      phoneProbe: () => { calls.push(['probe']); return Promise.resolve() },
+      phoneTest: url => { calls.push(['test', url]); return Promise.resolve({ ok: true, latencyMs: 24, authMode: 'off' }) },
     }
 
-    let phone = { on: false, status: 'off', server: '', phones: [], pairing: null }
+    let phone = { mode: 'official', on: false, status: 'off', server: 'wss://relay.dsbot.app/v1/link', customServer: '', phones: [], pairing: null }
     const draw = () => harness.render(harness.React.createElement(PhonePage, {
       roster: { phone }, actions, Section, Row,
     }))
 
     let tree = draw()
-    // Server input is collapsed by default.
     assert.equal(findAll(tree, n => n.type === 'a' && textOf(n) === 'Download').length, 1)
+    // Official mode keeps custom relay input hidden.
     assert.equal(findAll(tree, n => n.type === 'input' && n.props?.['aria-label'] === 'Server').length, 0)
-    // Click Edit to reveal Server input.
-    const editBtn = findAll(tree, n => n.type === 'button' && textOf(n) === 'Edit')[0]
-    assert.ok(editBtn)
-    editBtn.props.onClick()
+
+    // Switch to Custom relay via Segmented mode picker.
+    const customBtn = findAll(tree, n => n.type === 'button' && textOf(n) === 'Custom relay')[0]
+    assert.ok(customBtn)
+    customBtn.props.onClick()
+    assert.deepEqual(calls, [['set', { mode: 'custom-relay' }]])
+    calls.length = 0
+
+    phone = { ...phone, mode: 'custom-relay' }
     tree = draw()
-    assert.equal(findAll(tree, n => n.type === 'input' && n.props?.['aria-label'] === 'Server').length, 1)
+    const serverInput = findAll(tree, n => n.type === 'input' && n.props?.['aria-label'] === 'Server')[0]
+    assert.ok(serverInput)
+    serverInput.props.onChange({ target: { value: 'wss://my-relay.example/v1/link' } })
+    tree = draw()
+    const testBtn = findAll(tree, n => n.type === 'button' && textOf(n) === 'Test')[0]
+    assert.ok(testBtn)
+    testBtn.props.onClick()
+    await new Promise(resolve => setImmediate(resolve))
+    tree = draw()
+    assert.deepEqual(calls, [['test', 'wss://my-relay.example/v1/link']])
+    assert.match(textOf(tree), /Reachable \(24 ms\)/)
+    calls.length = 0
 
     // Click Turn on & pair while phone access is off.
     const pairBtn = findAll(tree, n => n.type === 'button' && textOf(n) === 'Turn on & pair')[0]
@@ -1174,8 +1192,46 @@ test('PhonePage offers one-click Turn on & pair and collapses custom relay serve
     // Relay online with 0 connected phones reads Ready, not Phone online.
     assert.match(textOf(tree), /Ready/)
     assert.doesNotMatch(textOf(tree), /Phone online/)
+    calls.length = 0
 
-    // Failed phoneSet clears wantPair and keeps server editor open.
+    // Tailscale mode triggers probe automatically when probe is missing and renders HTTPS toggle.
+    phone = {
+      ...phone,
+      mode: 'tailscale',
+      tailscale: { useServe: true, servePort: 8443, localPort: 8789, publicUrl: '' },
+      server: 'wss://mac.tail123.ts.net:8443/v1/link',
+      webSupported: false,
+    }
+    tree = draw()
+    assert.deepEqual(calls, [['probe']])
+    assert.match(textOf(tree), /Tailscale HTTPS/)
+    assert.match(textOf(tree), /wss:\/\/mac\.tail123\.ts\.net:8443\/v1\/link/)
+
+    // SSH mode displays copyable ssh command and reverse tunnel toggle.
+    phone = {
+      ...phone,
+      mode: 'ssh',
+      ssh: {
+        managed: true,
+        target: 'alice@vps.example',
+        sshPort: 22,
+        identityFile: '',
+        remoteBind: '127.0.0.1',
+        remotePort: 8787,
+        localPort: 8789,
+        publicUrl: 'wss://bot.example/v1/link',
+        commands: {
+          localForward: 'ssh -N -L 8789:127.0.0.1:8789 desk',
+          reverseForward: 'ssh -N -R 127.0.0.1:8787:127.0.0.1:8789 alice@vps.example',
+        },
+      },
+      probe: { tailscale: { running: false }, ssh: { available: true } },
+    }
+    tree = draw()
+    assert.match(textOf(tree), /Reverse tunnel/)
+    assert.match(textOf(tree), /ssh -N -R 127\.0\.0\.1:8787:127\.0\.0\.1:8789 alice@vps\.example/)
+
+    // Failed phoneSet clears wantPair and keeps error visible.
     harness.unmount()
     const failingActions = {
       phoneSet: () => Promise.reject(new Error('host locked')),
@@ -1183,31 +1239,33 @@ test('PhonePage offers one-click Turn on & pair and collapses custom relay serve
       phonePairCancel: () => Promise.resolve(),
       phoneRemove: () => Promise.resolve(),
     }
-    phone = { on: false, status: 'off', server: '', phones: [], pairing: null }
+    phone = { mode: 'custom-relay', on: false, status: 'off', server: '', customServer: '', phones: [], pairing: null }
     const drawFail = () => harness.render(harness.React.createElement(PhonePage, {
       roster: { phone }, actions: failingActions, Section, Row,
     }))
     let failTree = drawFail()
-    findAll(failTree, n => n.type === 'button' && textOf(n) === 'Edit')[0].props.onClick()
-    failTree = drawFail()
     findAll(failTree, n => n.type === 'input' && n.props?.['aria-label'] === 'Server')[0].props.onChange({ target: { value: 'wss://bad.example' } })
     failTree = drawFail()
     findAll(failTree, n => n.type === 'button' && textOf(n) === 'Save')[0].props.onClick()
     await new Promise(resolve => setImmediate(resolve))
     failTree = drawFail()
-    assert.equal(findAll(failTree, n => n.type === 'input' && n.props?.['aria-label'] === 'Server').length, 1, 'failed save must keep server editor open')
+    assert.equal(findAll(failTree, n => n.type === 'input' && n.props?.['aria-label'] === 'Server').length, 1, 'failed save must keep server input visible')
+    assert.match(textOf(failTree), /host locked/)
 
     findAll(failTree, n => n.type === 'button' && textOf(n) === 'Turn on & pair')[0].props.onClick()
     await new Promise(resolve => setImmediate(resolve))
     failTree = drawFail()
     assert.ok(findAll(failTree, n => n.type === 'button' && textOf(n) === 'Turn on & pair').length === 1, 'failed phoneSet must clear wantPair')
 
-    // Browser pairing retains relay trust warning.
+    // Browser pairing retains relay trust warning in relay mode.
     harness.unmount()
     phone = {
+      mode: 'custom-relay',
       on: true,
       status: 'online',
       server: 'wss://relay.example/v1/link',
+      customServer: 'wss://relay.example/v1/link',
+      webSupported: true,
       phones: [{ id: 'p1', name: 'Pixel', connected: true, pairedAt: Date.now() }],
       pairing: { uri: 'dsbot://pair?t=1', browserUri: '#pair=1', expiresAt: Date.now() + 60_000 },
     }

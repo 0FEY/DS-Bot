@@ -133,10 +133,27 @@ function makeFakeAgent(sessionId, { zeroWakeNote = false, status = 'idle' } = {}
   const steers = []
   const notes = []
   const cancelled = []
+  const events = []
+  let eventSeq = 0
+  let msgSeq = 0
+  const queueLengths = { 'next-turn': 0, 'next-step': 0, note: 0 }
+  const recordSplice = (target, msg) => {
+    // Mirror real DSH ReactLoop.send() -> inbox.splice() so D2 event-log queries
+    // (`inspectDeliveryStatusFromEvents`) observe enqueued deliveries as `queued`
+    // rather than `not_found` if periodic reconcile fires under slow CI load (#3340).
+    const entry = msg?.id !== undefined ? msg : { ...msg, id: `fake-${sessionId}-${++msgSeq}` }
+    const start = queueLengths[target] ?? 0
+    queueLengths[target] = start + 1
+    events.push({
+      seq: ++eventSeq,
+      type: 'agent/inbox/spliced',
+      data: { target, start, removedCount: 0, inserted: [entry] },
+    })
+  }
   const agent = {
     id: sessionId,
     status,
-    session: { id: sessionId, snapshotEvents: () => [] },
+    session: { id: sessionId, snapshotEvents: () => [...events] },
     inbox: {
       nextStep: [],
       nextTurn: [],
@@ -152,8 +169,14 @@ function makeFakeAgent(sessionId, { zeroWakeNote = false, status = 'idle' } = {}
       },
     },
     capabilities: { zeroWakeNote },
-    followup(msg, opts) { followups.push({ msg, opts }) },
-    steer(msg, opts) { steers.push({ msg, opts }) },
+    followup(msg, opts) {
+      recordSplice('next-turn', msg)
+      followups.push({ msg, opts })
+    },
+    steer(msg, opts) {
+      recordSplice('next-step', msg)
+      steers.push({ msg, opts })
+    },
     cancel(reason) { cancelled.push(reason) },
     followups,
     steers,
@@ -161,7 +184,10 @@ function makeFakeAgent(sessionId, { zeroWakeNote = false, status = 'idle' } = {}
     cancelled,
   }
   if (zeroWakeNote) {
-    agent.appendNote = (msg, opts) => { notes.push({ msg, opts }) }
+    agent.appendNote = (msg, opts) => {
+      recordSplice('note', msg)
+      notes.push({ msg, opts })
+    }
   }
   return agent
 }
@@ -716,7 +742,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     }
   })
 
-  it('kickScheduler avoids CLI livelock and merges concurrent workId kicks without dropping later targets', async () => {
+  it('kickScheduler serializes same-session CLI works without livelock while concurrent CLI Bots share the same folder', async () => {
     const home = makeHome()
     const cliAgent1 = makeFakeAgent('sess-cli-1')
     const cliAgent2 = makeFakeAgent('sess-cli-2')
@@ -741,31 +767,34 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
         if (id === 'sess-cli-1') await slowFirstPromise
         return ctx.get('agents').get(id)
       },
-      localAgentCapability: (botId) => (botId === 'botCli'
-        ? { isLocalAgent: true, supportsSteer: false, serialPerSession: true, exclusiveWorkspace: true }
+      localAgentCapability: (botId) => (botId === 'botCli1' || botId === 'botCli2'
+        ? { isLocalAgent: true, supportsSteer: false, serialPerSession: true, exclusiveWorkspace: false }
         : { isLocalAgent: false, supportsSteer: true, serialPerSession: false, exclusiveWorkspace: false }),
     }
     installCoordDb(rt)
     installAdapter(rt)
 
-    const { work: wCli1 } = rt.coordDb.createWork({ botId: 'botCli', kind: 'task', sessionId: 'sess-cli-1', workspaceDir: '/repo', workspaceMode: 'read' })
-    const { work: wCli2 } = rt.coordDb.createWork({ botId: 'botCli', kind: 'task', sessionId: 'sess-cli-2', workspaceDir: '/repo', workspaceMode: 'read' })
-    const { work: wOther } = rt.coordDb.createWork({ botId: 'botOther', kind: 'task', sessionId: 'sess-other', workspaceDir: '/other' })
-    rt.coordDb.receiveMessage({ workId: wCli1.workId, kind: 'request', bodyPreview: 'CLI task 1', wake: true })
-    rt.coordDb.receiveMessage({ workId: wCli2.workId, kind: 'request', bodyPreview: 'CLI task 2', wake: true })
-    rt.coordDb.receiveMessage({ workId: wOther.workId, kind: 'request', bodyPreview: 'Other task', wake: true })
+    const { work: wCli1 } = rt.coordDb.createWork({ botId: 'botCli1', kind: 'task', sessionId: 'sess-cli-1', executionKind: 'local_cli', workspaceDir: '/repo', workspaceMode: 'write' })
+    const { work: wCli1Queued } = rt.coordDb.createWork({ botId: 'botCli1', kind: 'task', sessionId: 'sess-cli-1', executionKind: 'local_cli', workspaceDir: '/repo', workspaceMode: 'write' })
+    const { work: wCli2 } = rt.coordDb.createWork({ botId: 'botCli2', kind: 'task', sessionId: 'sess-cli-2', executionKind: 'local_cli', workspaceDir: '/repo', workspaceMode: 'write' })
+    const { work: wOther } = rt.coordDb.createWork({ botId: 'botOther', kind: 'task', sessionId: 'sess-other', workspaceDir: '/repo', workspaceMode: 'write' })
+    rt.coordDb.receiveMessage({ workId: wCli1.workId, kind: 'request', bodyPreview: 'CLI 1 task 1', wake: true })
+    rt.coordDb.receiveMessage({ workId: wCli1Queued.workId, kind: 'request', bodyPreview: 'CLI 1 task 2 (same session)', wake: true })
+    rt.coordDb.receiveMessage({ workId: wCli2.workId, kind: 'request', bodyPreview: 'CLI 2 task in shared repo', wake: true })
+    rt.coordDb.receiveMessage({ workId: wOther.workId, kind: 'request', bodyPreview: 'Hosted Bot task in shared repo', wake: true })
 
-    // Kick targeted wCli1 first, then while pumping concurrently kick all (must not lose wOther!).
+    // Kick targeted wCli1 first, then while pumping concurrently kick all (must not lose wCli2 or wOther!).
     const p1 = rt.kickScheduler({ workId: wCli1.workId })
     const p2 = rt.kickScheduler()
     resolveSlowFirst()
     await Promise.all([p1, p2])
 
-    // wCli1 dispatched, wCli2 deferred due to exclusiveWorkspace (not livelocked), wOther dispatched immediately!
+    // Same session (sess-cli-1) stays strictly 1:1 serialized, while the second CLI Bot and hosted Bot
+    // sharing `/repo` both dispatch concurrently with zero folder-lock blocking.
     assert.equal(cliAgent1.followups.length, 1)
-    assert.equal(cliAgent2.followups.length, 0)
+    assert.equal(rt.coordDb.getWork(wCli1Queued.workId).status, 'queued')
+    assert.equal(cliAgent2.followups.length, 1)
     assert.equal(otherAgent.followups.length, 1)
-    assert.equal(rt.coordDb.getWork(wCli2.workId).status, 'queued')
     ctx.dispose()
   })
 
@@ -1114,6 +1143,10 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     await rt.kickScheduler({ workId: w1.workId })
     rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-shared', turn: 2, source: sharedAgent.followups[1].msg.source })
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-shared', turn: 2, reasonKind: 'completed', text: 'Final verified answer' })
+    await new Promise(resolve => setImmediate(resolve))
+    // Regression (#3340): a periodic reconcile tick firing before the parent's turn starts
+    // (e.g. >10s Windows CI runner stall) must observe the queued delivery splice and never re-send.
+    rt.reconcileScheduler({ reason: 'periodic_reconcile', kick: true })
     await new Promise(resolve => setImmediate(resolve))
     await rt.kickScheduler()
 
@@ -1954,6 +1987,11 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     )
     assert.equal(agent.inbox.nextTurn.length, 0, 'both parked deliveries were admitted exactly once')
     assert.equal(rt.hasActiveWorkClaim('w-shared-2'), true, 'the second delivery now owns the Session claim')
+    const deliverySource = work => ({ coordWorkId: work.workId, coordClaimToken: work.claimToken, coordDeliveryKey: work.activeDeliveryKey })
+    rt.settleUnadmittedDelivery('sess-shared', 1, deliverySource(works[0]))
+    assert.equal(rt.hasActiveWorkClaim('w-shared-2'), true, 'a late cancellation cannot release the replacement Session claim')
+    rt.settleUnadmittedDelivery('sess-shared', 2, deliverySource(works[1]))
+    assert.equal(rt.coordDb.getWork('w-shared-2').status, 'stopped', 'the exact unadmitted work reaches its terminal outcome')
     ctx.dispose()
   })
 

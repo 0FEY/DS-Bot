@@ -739,12 +739,12 @@ test('a failure only the user can fix blocks its Bot with the facts, never the m
   rt.bots.b.appliedModel = 'deepseek-official/deepseek-v4-flash'
   fail(1, { code: 'AUTH', message: 'bad key sk-12***34', status: 401, requestId: 'r1' })
   const { at, ...facts } = rt.bots.b.blocked
-  assert.deepEqual(facts, { code: 'AUTH', status: 401, requestId: 'r1', provider: 'deepseek-official' })
+  assert.deepEqual(facts, { code: 'AUTH', status: 401, requestId: 'r1', provider: 'deepseek-official', sessionId: 'b' })
   assert.equal(typeof at, 'number')
   // The route of the request that failed names the provider.
   const account = { id: 'b', requestHeader: () => ({ config: { provider: 'deepseek-account', model: 'deepseek-v4-flash' } }) }
   fail(2, { code: 'ACCOUNT_TOKEN_INVALID', message: '' }, account)
-  assert.deepEqual(Object.keys(rt.bots.b.blocked), ['code', 'provider', 'at'])
+  assert.deepEqual(Object.keys(rt.bots.b.blocked), ['code', 'provider', 'sessionId', 'at'])
   assert.equal(rt.bots.b.blocked.provider, 'deepseek-account')
   // A failure a retry can fix, or a stopped turn, leaves the block as it is.
   fail(3, { code: 'SERVER', message: 'busy', status: 503 })

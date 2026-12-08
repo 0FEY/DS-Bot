@@ -4058,6 +4058,7 @@ export function install(rt) {
     if (typeof rpcId === 'string' && consumedRequests.has(rpcId)) return { ignored: true, origin: undefined }
     const savedRequest = weixinRequestOf(source, roomSid)
     if (savedRequest?.entry.consumedOn !== undefined) return { ignored: true, origin: undefined }
+    if (isContextOnlySource(source)) return { ignored: true, origin: undefined }
     if (typeof rpcId === 'string' && rpcId.startsWith('im:')) {
       admitImRpc(roomSid, rpcId, savedRequest)
       return { ignored: false, origin: captureImOrigin(roomSid) }

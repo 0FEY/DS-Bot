@@ -13,6 +13,7 @@ import { SelectMenu } from './select-menu.js'
 import { DAY_MS, HOUR, HOUR_MS, MODEL, OWNER, RANGES, compact, dayKey, hourMs, mondayOf, percent, spanRange, summarize, tokensOf } from './usage-data.js'
 import { memo } from './memo.js'
 import { DelayedLoading } from './delayed-loading.js'
+import { UsageQuotasCard } from './quota-strip.js'
 
 // Usage page: the host's ledger as hourly rows, summed here by hour, day, week, or
 // month, over a preset range or days picked on a calendar. The overview stacks the
@@ -797,6 +798,7 @@ export function UsagePage({ roster, actions, focusId }) {
   }
   if (view.rows.length === 0) {
     return h('div', { className: 'bt-us', 'data-tour': 'usage-tabs' },
+      h(UsageQuotasCard, { key: 'quotas' }),
       h('div', { className: 'bt-us-empty' },
         h(BotMark, { look: MAIN_LOOK, size: 56, live: true }),
         h('b', null, view.scanning ? t('Reading your chats…') : t('No usage yet.')),
@@ -880,6 +882,7 @@ export function UsagePage({ roster, actions, focusId }) {
     const usedModels = ranked(all.models)
     body = [
       h('div', { key: 'sheet', className: 'bt-us-sheet' },
+        h(UsageQuotasCard, { key: 'quotas' }),
         h(Stats, { key: 'stats', range, total: all.total, previous: all.previous }),
         h(Chart, { key: 'chart', range, columns, series, tipSeries, by, onBy: setBy, onPick: pick }),
         h('div', { key: 'pair', className: 'bt-us-pair' },
@@ -971,6 +974,14 @@ export const USAGE_CSS = `${PROVIDER_LOGO_CSS}
 .bt-us-card-btn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:none;color:var(--bt-ink-3);cursor:pointer;transition:background-color .12s ease,color .12s ease}
 .bt-us-card-btn:hover{background:var(--bt-hover);color:var(--bt-ink)}
 .bt-us-card-btn[aria-pressed=true]{background:color-mix(in srgb,var(--bt-accent) 14%,transparent);color:var(--bt-accent)}
+.bt-us-card-btn[data-spinning] svg{animation:bt-la-spin .8s linear infinite}
+.bt-us-quota-list{display:flex;flex-direction:column;gap:10px}
+.bt-us-quota-item{display:flex;flex-direction:column;gap:6px;padding-top:10px;border-top:.5px solid var(--bt-line)}
+.bt-us-quota-item:first-child{padding-top:0;border-top:0}
+.bt-us-quota-who{display:flex;align-items:center;gap:8px;min-width:0}
+.bt-us-quota-logo{width:20px;height:20px;border-radius:6px;flex:none}
+.bt-us-quota-name{font-size:13px;line-height:18px;font-weight:500;color:var(--bt-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-us-quota-sub{font-size:12px;line-height:16px;color:var(--bt-ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-us-card-btn:focus-visible,.bt-us-card-reset:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-us-card-reset{height:24px;padding:0 8px;border:0;border-radius:6px;background:none;color:var(--bt-ink-3);font:inherit;font-size:12px;line-height:24px;cursor:pointer;transition:background-color .12s ease,color .12s ease}
 .bt-us-card-reset:hover{background:var(--bt-hover);color:var(--bt-ink)}

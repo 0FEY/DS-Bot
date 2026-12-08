@@ -16,7 +16,7 @@ import { buildCompactDigest, buildReplayPack } from '../context-pack.js'
 import { truncateUtf8Bytes, utf8Bytes } from '../handoff-budget.js'
 import { GROUP_MEMORY_SOURCE, MEMORY_RECALL_SOURCE, MEMORY_UPDATE_SOURCE, OWN_HEADING, OWN_MEMORY_SOURCE } from '../memory-copy.js'
 import { textOf } from '../text.js'
-import { httpStatusOfError, isOutputConfigLimitMessage, isOverloadFailure, normalizeFailureCode } from '../overload.js'
+import { httpStatusOfError, INPUT_CONTENT_BLOCKED, isLocalAgentInputBlockCode, isOutputConfigLimitMessage, isOverloadFailure, normalizeFailureCode } from '../overload.js'
 import { engineOf, cliMode, localTeamCall, signInFor, sortEfforts } from './engines.js'
 import { PROBE_FORCE_KILL_AFTER_MS } from './discover.js'
 import { LoopbackMcp, toolSignature } from './mcp.js'
@@ -107,7 +107,7 @@ const LOCAL_BRIDGE_RULES = [
   '',
   '## Working inside DS Bot',
   '- The tools of the user\'s team reach you through the MCP server named "dsbot". If they are not listed up front, discover and activate them with your tool-search facilities (such as search_tool/use_tool) before assuming they are missing.',
-  '- Scheduled tasks, reminders and recurring automation for the user are created ONLY with the dsbot tools schedule_create / schedule_list / schedule_view / schedule_edit. Never use your own built-in scheduler, cron, reminder, tasks or automation tools for them: those run outside the user\'s team, and the user can neither see nor manage what they create.',
+  '- Scheduled tasks, reminders and recurring automation for the user are created ONLY with the dsbot tools schedule_create / schedule_list / schedule_view / schedule_edit, or group_schedule_create to post to the current group. Never use your own built-in scheduler, cron, reminder, tasks or automation tools for them: those run outside the user\'s team, and the user can neither see nor manage what they create.',
 ].join('\n')
 const withBridgeRules = text => (typeof text !== 'string' || text === '' ? text : `${text}${LOCAL_BRIDGE_RULES}`)
 
@@ -176,6 +176,7 @@ const EXIT_RETRIED = Symbol('exit retried')
 const EXIT_ORPHANED = Symbol('exit orphaned')
 const positiveInt = value => (Number.isSafeInteger(value) && value > 0 ? value : undefined)
 const nonNegativeInt = value => (Number.isSafeInteger(value) && value >= 0 ? value : undefined)
+const nonNegativeMs = value => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined)
 
 export class LocalAgentAdapter extends LlmAdapter {
   // deps: {rt, findExecutable, spawnEngine(kind,route,engine), record(sessionId),
@@ -222,6 +223,13 @@ export class LocalAgentAdapter extends LlmAdapter {
   }
   providerRetryPolicy() { return LOCAL_RETRY_POLICY }
   imageRequestPricing() { return undefined }
+
+  // Reuses an already-running engine peer for fast zero-spawn quota reads; never starts a CLI.
+  readLiveQuota(route, options) {
+    const driver = this.engines.get(route)
+    if (driver === undefined || typeof driver.readRateLimits !== 'function') return Promise.resolve(undefined)
+    return driver.readRateLimits(options)
+  }
 
   engine(route) {
     let driver = this.engines.get(route)
@@ -635,6 +643,16 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     const idleCloseMs = this.deps.idleCloseMs ?? IDLE_CLOSE_MS
     const activeToolCloseMs = Math.max(idleCloseMs, this.deps.activeToolCloseMs ?? ACTIVE_TOOL_CLOSE_MS)
+    // An engine whose CLI retries a dead model stream quietly (Antigravity waits
+    // out its own ten-minute timeout, then backs off and retries without an ACP
+    // update) gets turnIdleGraceMs past the idle deadline for a running prompt
+    // with no active tool; the idle session close and the active-tool deadline
+    // stay as they are. An injected idleCloseMs scales the whole timeline for a
+    // test, so the spec grace applies only at the production idle deadline unless
+    // the test injects turnIdleGraceMs itself.
+    const depGrace = nonNegativeMs(this.deps.turnIdleGraceMs)
+    const graceMs = depGrace ?? (this.deps.idleCloseMs === undefined ? nonNegativeMs(live.spec?.turnIdleGraceMs) ?? 0 : 0)
+    const turnIdleMs = idleCloseMs + graceMs
     let quietMs = 0
     let toolWasRunning = false
     const arm = (ms) => {
@@ -655,6 +673,10 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
         if (running && !toolRunning && toolWasRunning) {
           live.scheduleIdle()
+          return
+        }
+        if (running && !toolRunning && quietMs < turnIdleMs) {
+          arm(Math.min(idleCloseMs, turnIdleMs - quietMs))
           return
         }
         const error = running
@@ -2520,7 +2542,9 @@ export class LocalAgentAdapter extends LlmAdapter {
           live.autoRefused = []
           live.textAfterAutoRefusal = false
           live.readOnlyContinued = false
-          throw toLlmError(event.error, live)
+          const llmError = toLlmError(event.error, live)
+          if (llmError.code === 'LOCAL_AGENT_QUOTA') this.deps.onQuotaExhausted?.(live.route)
+          throw llmError
         }
         default: break
       }
@@ -3109,9 +3133,12 @@ export class LocalAgentAdapter extends LlmAdapter {
             ended = true
             if (!compaction) live.state = 'idle'
             break
-          case 'error':
+          case 'error': {
             live.state = 'idle'
-            throw toLlmError(event.error, live)
+            const llmError = toLlmError(event.error, live)
+            if (llmError.code === 'LOCAL_AGENT_QUOTA') this.deps.onQuotaExhausted?.(live.route)
+            throw llmError
+          }
           default: break
         }
       }
@@ -3384,7 +3411,7 @@ function toLlmError(error, live) {
   const upstream = [error?.data?.error, error?.data].filter(value => value !== null && typeof value === 'object' && !Array.isArray(value))
   const text = [...new Set([errorText(error), ...upstream.flatMap(value => [value.message, value.detail]).filter(nonEmptyString)])].join('\n')
   const upstreamCode = upstream.map(value => value?.code).find(nonEmptyString)
-  const status = [...upstream, error].map(value => value?.status).find(value => Number.isInteger(value) && value >= 100 && value <= 599)
+  const status = upstream.map(value => httpStatusOfError(value, '')).find(value => Number.isInteger(value) && value >= 100 && value <= 599)
     ?? httpStatusOfError(error, text)
   // Classify auth and explicit rate-limit/quota (including TPM "too many tokens per minute")
   // BEFORE context-window overflow so rate limits never trigger an unnecessary part switch.
@@ -3399,26 +3426,33 @@ function toLlmError(error, live) {
     ...(status === undefined ? {} : { status }),
     error: error?.data?.error ?? error?.error,
   })
+  const localFailure = normalizeFailureCode({
+    code: 'LOCAL_AGENT_ERROR', message: text, status,
+    data: error?.data,
+    providerCode: upstreamCode ?? error?.code, errorCode: error?.errorCode,
+    type: upstream.map(value => value.type).find(nonEmptyString) ?? error?.type,
+    error: error?.data?.error ?? error?.error,
+  })
+  const inputBlocked = !rateLimitOrQuota && !overflow && localFailure === INPUT_CONTENT_BLOCKED
   const code = error?.code === 'NO_ADAPTER' ? 'LOCAL_AGENT_MISSING'
-    : upstreamCode !== undefined ? repairCode(upstreamCode) ?? upstreamCode
-      : repairCode(error?.code) ?? (
+    : upstreamCode !== undefined ? repairCode(upstreamCode, inputBlocked) ?? upstreamCode
+      : repairCode(error?.code, inputBlocked) ?? (
         /not signed in|not logged in|login required|unauthorized|unauthenticated|re-?authenticate|token (?:has )?expired|authentication|auth failed/i.test(text) ? 'LOCAL_AGENT_SIGNIN'
           : rateLimitOrQuota ? 'LOCAL_AGENT_QUOTA'
             : overflow ? 'CONTEXT_WINDOW_EXCEEDED'
               : overload ? 'LOCAL_AGENT_BUSY'
                 : /exited|spawn|ENOENT/i.test(text) ? 'LOCAL_AGENT_EXIT'
                   : nonEmptyString(error?.code) ? error.code : 'LOCAL_AGENT_ERROR')
-  // A capacity overload the CLI reported as a generic failure is transient, like
-  // the adapter's own mid-turn LOCAL_AGENT_BUSY: normalize it at the source so the
-  // written turn/end never reads as a blocking LOCAL_AGENT_ERROR (#2555).
-  const normalized = code === 'LOCAL_AGENT_ERROR'
-    ? normalizeFailureCode({ code, message: text, ...(status === undefined ? {} : { status }), error: error?.data?.error ?? error?.error }) : code
+  const genericRequest = /^(?:invalid_request(?:_error)?|bad_request|http_400)$/i.test(code)
+  const normalized = code === 'LOCAL_AGENT_ERROR' && localFailure === 'LOCAL_AGENT_BUSY' ? localFailure
+    : inputBlocked && (code === 'LOCAL_AGENT_ERROR' || genericRequest) ? INPUT_CONTENT_BLOCKED : code
   const hint = normalized === 'LOCAL_AGENT_SIGNIN' ? ` Sign in with: ${signInFor(live?.spec, live?.engine?.bin) ?? `${live?.spec?.command ?? 'the CLI'} login`}.` : ''
   const rpcCode = normalized === 'LOCAL_AGENT_ERROR' && typeof error?.code === 'number' ? ` (JSON-RPC ${error.code})` : ''
   return new LlmError(`${text}${rpcCode}${hint}`, normalized, status === undefined ? {} : { status })
 }
 
-function repairCode(code) {
+function repairCode(code, inputBlocked) {
+  if (inputBlocked && isLocalAgentInputBlockCode(code)) return INPUT_CONTENT_BLOCKED
   switch (typeof code === 'string' ? code.toLowerCase().replace(/-/g, '_') : undefined) {
     case 'auth_failed':
     case 'unauthorized':

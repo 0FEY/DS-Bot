@@ -95,7 +95,7 @@ const entryCode = `
   export { applyFrame, addPage, emptyLog, transcriptOf, writingBlocks } from '../ds-bot/src/client/session-log.js'
   export { openSessionFollow } from './ui/src/api.js'
   export { createSlotRegistry, SlotErrorBoundary, TOOL_VIEW_SLOT, CHAT_NODE_SLOT } from './ui/src/slots.js'
-  export { buildSessionRows, makeToolArgs, splitReasoning, streamReasoningMs } from './ui/src/session-transcript.js'
+  export { buildSessionRows, isBareHandoffTurn, makeToolArgs, splitReasoning, streamReasoningMs } from './ui/src/session-transcript.js'
   export { ToolCallCard, argSummary, clipLongText, formatArgs, formatResult } from './ui/src/tool-card.js'
   export { SessionTranscript, advanceReplyWatermark, useSessionFollow } from './ui/src/session-chat.js'
   export { Chat } from './ui/src/chat.js'
@@ -257,7 +257,7 @@ const {
   applyFrame, addPage, emptyLog,
   openSessionFollow,
   createSlotRegistry, TOOL_VIEW_SLOT,
-  buildSessionRows, makeToolArgs, argSummary, clipLongText, ToolCallCard,
+  buildSessionRows, isBareHandoffTurn, makeToolArgs, argSummary, clipLongText, ToolCallCard,
   SessionTranscript, advanceReplyWatermark, useSessionFollow, Chat, createTeam,
 } = module.exports
 
@@ -2596,5 +2596,164 @@ test('useSessionFollow flushes buffered stream frames via fallback timer while h
     else sandbox.document.hidden = prevDocHidden
     sandbox.document.addEventListener = prevDocAdd
     sandbox.document.removeEventListener = prevDocRemove
+  }
+})
+
+test('#3204: a profile update note keeps its event row in the desktop transcript', () => {
+  const snapshot = {
+    type: 'snapshot',
+    header: { id: 's1', cwd: '/repo' },
+    cursor: 2,
+    hasMore: false,
+    records: ['update', 'note'].map((role, index) => ({
+      type: 'event',
+      event: {
+        type: 'user/message', seq: index + 1, time: 1000 + index,
+        data: { source: { kind: 'bot', role, silent: true }, content: [{ type: 'text', text: 'Hidden model context' }] },
+      },
+    })),
+  }
+  const { log } = applyFrame(emptyLog(), snapshot)
+  const rows = buildSessionRows(log, { roster: {}, sessionId: 's1' })
+  assert.equal(rows.filter(row => row.eventKind === 'update').length, 1)
+  assert.equal(rows.some(row => row.seq === 2), false)
+  assert.doesNotMatch(JSON.stringify(rows), /Hidden model context/)
+})
+
+test('bare handoff turns hide streaming and committed HANDOFF_ACK before roster.exchangeTurns arrives, and un-hide on real user input', () => {
+  let log = emptyLog()
+  log = applyFrame(log, {
+    type: 'snapshot',
+    header: { id: 'p2', cwd: '/repo' },
+    cursor: 2,
+    hasMore: false,
+    records: [
+      { type: 'event', event: { type: 'turn/start', seq: 1, time: 100, data: { turn: 1 } } },
+      { type: 'event', event: { type: 'user/message', seq: 2, time: 101, data: { turn: 1, source: { kind: 'bot', role: 'handoff', handoff: true }, content: [{ type: 'text', text: 'handoff package' }] } } },
+    ],
+  }).log
+  assert.equal(isBareHandoffTurn(log, 1), true)
+  assert.equal(isBareHandoffTurn(log, undefined), true)
+
+  // Streaming HANDOFF_ACK chunks must not render even when roster.exchangeTurns is empty.
+  log = applyFrame(log, {
+    type: 'assistant-stream',
+    frame: { type: 'start', attemptId: 'h1', turn: 1, step: 1, startedAfterSeq: 2, revision: 1 },
+  }).log
+  log = applyFrame(log, {
+    type: 'assistant-stream',
+    frame: { type: 'chunk', attemptId: 'h1', turn: 1, step: 1, revision: 2, index: 0, time: 102, chunk: { type: 'text-delta', index: 0, text: 'Noted. I have my handoff.' } },
+  }).log
+  assert.notEqual(log.writing, null, 'stream frame must populate log.writing so suppression is non-vacuous')
+  let rows = buildSessionRows(log, { roster: {}, sessionId: 'p2' })
+  assert.equal(rows.some(r => r.kind === 'assistant'), false, 'streaming HANDOFF_ACK stays hidden')
+  assert.equal(rows.some(r => r.kind === 'part-start'), true, 'part-start anchor stays visible')
+
+  // Bare handoff user/message logged before turn/start without data.turn binds onto the next turn/start.
+  const preStartLog = applyFrame(emptyLog(), {
+    type: 'snapshot',
+    header: { id: 'p3', cwd: '/repo' },
+    cursor: 2,
+    hasMore: false,
+    records: [
+      { type: 'event', event: { type: 'user/message', seq: 1, time: 200, data: { source: { kind: 'bot', role: 'handoff', handoff: true }, content: [{ type: 'text', text: 'handoff' }] } } },
+      { type: 'event', event: { type: 'turn/start', seq: 2, time: 201, data: { turn: 1 } } },
+    ],
+  }).log
+  assert.equal(isBareHandoffTurn(preStartLog, 1), true)
+
+  // Committed HANDOFF_ACK stays hidden too.
+  log = applyFrame(log, {
+    type: 'event',
+    event: { type: 'assistant/message', seq: 3, time: 103, data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'Noted. I have my handoff.' }] } } },
+  }).log
+  rows = buildSessionRows(log, { roster: {}, sessionId: 'p2' })
+  assert.equal(rows.some(r => r.kind === 'assistant'), false, 'committed HANDOFF_ACK stays hidden')
+
+  // A real user message arriving in the same turn immediately overrides bare-handoff suppression.
+  log = applyFrame(log, {
+    type: 'event',
+    event: { type: 'user/message', seq: 4, time: 104, data: { turn: 1, source: { kind: 'user' }, content: [{ type: 'text', text: 'Continue please' }] } },
+  }).log
+  assert.equal(isBareHandoffTurn(log, 1), false)
+  rows = buildSessionRows(log, { roster: {}, sessionId: 'p2' })
+  assert.equal(rows.some(r => r.kind === 'user' && r.text === 'Continue please'), true)
+})
+
+test('useSessionFollow same-Bot rollover holds old log/displaySessionId until new snapshot and preloaded earlier pages land', async () => {
+  const streams = new Map()
+  const openFollow = (opts, onEvent) => {
+    const ctrl = { emit: (ev, data) => onEvent(ev, data), closed: false }
+    streams.set(opts.sessionId, ctrl)
+    return { close: () => { ctrl.closed = true } }
+  }
+  const preloadCalls = []
+  let resolvePage1
+  let resolvePage2
+  const preloadEarlier = (sid, cursor) => {
+    preloadCalls.push([sid, cursor])
+    if (cursor === undefined) return new Promise((resolve) => { resolvePage1 = resolve })
+    return new Promise((resolve) => { resolvePage2 = resolve })
+  }
+
+  let latest
+  function Harness({ sessionId }) {
+    latest = useSessionFollow({
+      sessionId,
+      enabled: true,
+      ownerKey: 'bot-1',
+      preloadEarlier,
+      openFollow,
+    })
+    return null
+  }
+
+  const inst = mount(Harness, { sessionId: 'part-1' })
+  try {
+    inst.render({ sessionId: 'part-1' })
+    streams.get('part-1').emit('frame', {
+      type: 'snapshot',
+      header: { id: 'part-1', cwd: '/repo' },
+      cursor: 200,
+      hasMore: false,
+      records: [{ type: 'event', event: { type: 'user/message', seq: 200, time: 10, data: { turn: 1, source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] } } }],
+    })
+    inst.render({ sessionId: 'part-1' })
+    assert.equal(latest.displaySessionId, 'part-1')
+    assert.equal(latest.quietSeq, 200)
+    assert.equal(latest.log.events.length, 1)
+
+    // Roll over to part-2 for the same Bot: must hold part-1 log & displaySessionId with loading=false.
+    inst.render({ sessionId: 'part-2' })
+    assert.equal(latest.displaySessionId, 'part-1', 'holds previous displaySessionId during rollover')
+    assert.equal(latest.loading, false, 'never flashes loading=true during same-Bot rollover')
+    assert.equal(latest.log.events.length, 1, 'keeps previous segment events visible')
+
+    // Opening snapshot for part-2 arrives before earlier preload finishes -> still holds part-1.
+    streams.get('part-2').emit('frame', {
+      type: 'snapshot',
+      header: { id: 'part-2', cwd: '/repo' },
+      cursor: 0,
+      hasMore: false,
+      records: [],
+    })
+    inst.render({ sessionId: 'part-2' })
+    assert.equal(latest.displaySessionId, 'part-1', 'waits for earlier-page preload before flipping')
+
+    // Resolve both preloaded pages -> atomically flips to part-2.
+    resolvePage1({ items: [{ kind: 'user', text: 'hello' }], cursor: { part: 0 }, startedAt: 20 })
+    await tick()
+    resolvePage2({ items: [{ kind: 'bot', texts: ['welcome'] }], cursor: undefined, startedAt: 10 })
+    await tick()
+    await tick()
+    inst.render({ sessionId: 'part-2' })
+    assert.equal(latest.displaySessionId, 'part-2', 'flips atomically once snapshot + earlier pages are ready')
+    assert.equal(latest.quietSeq, 0, 'rollover resets quietSeq to the new segment cursor instead of leaking part-1 quietSeq')
+    assert.equal(latest.paging, false)
+    assert.equal(latest.pageFailed, false)
+    assert.equal(latest.historyReloaded, false)
+    assert.equal(preloadCalls.length, 2, 'preloads up to viewport budget across multiple earlier parts')
+  } finally {
+    inst.unmount()
   }
 })

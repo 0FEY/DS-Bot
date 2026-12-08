@@ -3,17 +3,20 @@ import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
+import { ES } from '../src/client/locales/es.js'
 
 // The tool cells and the card docks, bundled once and rendered with a minimal React:
 // components run as plain functions, effects are collected and run on demand.
 const { outputFiles } = await build({
   stdin: {
     contents: [
-      "export { ToolCell, TriggerCell, ChatRows, callTree, CellEmpty, Bubbles } from './src/client/cells.js'",
+      "export { ToolCell, TriggerCell, ProfileUpdateCell, ChatRows, callTree, CellEmpty, Bubbles } from './src/client/cells.js'",
       "export { stackReplies } from './src/shared/group-replies.js'",
       "export { QuestionDock, SettledQuestion } from './src/client/questions.js'",
       "export { SecretDock } from './src/client/secret-card.js'",
       "export { countCards } from './src/client/sources.js'",
+      "export { DetailsDrawer } from './src/client/details-drawer.js'",
+      "export { installLocale } from './src/client/i18n.js'",
       "export { ViewMenuList, WidgetView, WidgetDock, SettledView, AnsweredView, ClosedView } from './src/client/widget-cell.js'",
     ].join('\n'),
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
@@ -70,7 +73,8 @@ runInNewContext(outputFiles[0].text, {
     throw new Error(`Unexpected platform module ${name}`)
   },
 })
-const { ToolCell, TriggerCell, ChatRows, callTree, stackReplies, CellEmpty, Bubbles, QuestionDock, SettledQuestion, SecretDock, countCards, ViewMenuList, WidgetView, WidgetDock, SettledView, AnsweredView, ClosedView } = module.exports
+const { ToolCell, TriggerCell, ProfileUpdateCell, ChatRows, callTree, stackReplies, CellEmpty, Bubbles, QuestionDock, SettledQuestion, SecretDock, countCards, ViewMenuList, WidgetView, WidgetDock, SettledView, AnsweredView, ClosedView } = module.exports
+const { DetailsDrawer, installLocale } = module.exports
 
 // Runs the effects collected since the last render; returns the cleanups.
 const mount = () => {
@@ -877,7 +881,7 @@ test('a reply quoting a bracketed ellipsis is not mistaken for a prune marker', 
 })
 
 // #38: a PTC group round's replies vanished once the round ended.
-test('a PTC group relay shows its replies from the sub-call, live and after reload', async () => {
+test('a PTC group relay shows its replies from the sub-call, live and after reload', async (t) => {
   const replies = [{ botId: 'writer', text: 'Hello from Writer.' }, { botId: 'chief', text: 'Hello from Chief.' }]
   const finished = program([call('group_relay', 'call-1-1:ptc:1', { content: { replies } })])
   const reloaded = shown(finished, { sessionId: 'room' })
@@ -887,7 +891,8 @@ test('a PTC group relay shows its replies from the sub-call, live and after relo
 
   const progress = [{ callId: 'other', replies: [{ botId: 'chief', text: 'Not this round.' }] }, { callId: 'call-1-1:ptc:1', replies: replies.slice(0, 1), speaking: ['chief'] }]
   const asked = []
-  const actions = { roomProgress: async (id) => { asked.push(id); return progress } }
+  const opened = []
+  const actions = { roomProgress: async (id) => { asked.push(id); return progress }, openGroupActivity: (...args) => opened.push(args) }
   const running = program([call('group_relay', 'call-1-1:ptc:1', { running: true })], { running: true })
   const relay = find(ToolCell(props(running, { sessionId: 'room', actions })), node => node.type?.name === 'GroupReplies')
   effects = []
@@ -899,6 +904,39 @@ test('a PTC group relay shows its replies from the sub-call, live and after relo
   timers.clear()
   assert.deepEqual(asked, ['room'])
   assert.deepEqual(JSON.parse(JSON.stringify(sets)), [{ replies: replies.slice(0, 1), speaking: ['chief'] }])
+  const live = sets[0]
+  t.mock.method(react, 'useState', initial => [Array.isArray(initial?.speaking) ? live : typeof initial === 'function' ? initial() : initial, () => {}])
+  const { type: GroupReplies } = relay
+  const out = GroupReplies({ ...relay.props, useWork: select => select({ rooms: { room: [{ botId: chief.id, since: 42 }] } }) })
+  effects = []
+  const button = find(out, node => node.type === 'button' && node.props.className?.includes('bt-activity-open'))
+  assert.match(button.props['aria-label'], /Chief is typing.*group activity/)
+  button.props.onClick()
+  assert.deepEqual(opened, [['room', 'chief', 42, false]])
+  const switching = GroupReplies({ ...relay.props, useWork: select => select({ rooms: { room: [{ botId: chief.id, since: 43, switching: true }] } }) })
+  find(switching, node => node.type === 'button' && node.props.className?.includes('bt-activity-open')).props.onClick()
+  assert.deepEqual(opened.at(-1), ['room', 'chief', 43, true])
+
+  const uninstall = installLocale({
+    register() {},
+    bind: () => (key, params) => (ES[key] ?? key).replace(/\{(\w+)\}/g, (match, name) => params?.[name] ?? match),
+  })
+  t.after(uninstall)
+  const useWork = select => select({ rooms: { room: [{ botId: chief.id, since: 42 }] } })
+  const typing = find(GroupReplies({ ...relay.props, useWork }), node => node.props.className?.includes('bt-activity-open'))
+  const drawer = DetailsDrawer({
+    sessionId: 'room', roster: team(), actions, useWork,
+    useSessions: select => select({ byId: {} }), useSessionStatus: select => select(new Map()),
+    useActivity: select => select({}),
+  })
+  const overview = find(drawer, node => node.type?.name === 'GroupOverview')
+  const member = find(overview.type(overview.props), node => node.type?.name === 'MemberRow' && node.props.member.id === chief.id)
+  const memberButton = find(member.type(member.props), node => node.props.className === 'bt-member-open')
+  assert.deepEqual([typing.props.title, typing.props['aria-label'], memberButton.props.title], [
+    'Ver la actividad de grupo de Chief',
+    'Chief está escribiendo… · Ver la actividad de grupo de Chief',
+    'Ver la actividad de grupo de Chief',
+  ])
 })
 
 // #105: the secret and question cards of a PTC program showed nowhere.
@@ -1497,4 +1535,14 @@ test('a group post trigger and ChatRows earlier part pass openFile through to pr
   earlierCards[0].props.onClick()
   await Promise.resolve()
   assert.deepEqual(opened, ['/work/plan.pdf', '/work/old.pdf'])
+})
+
+test('#3204: only a profile update gets a visible event in the passive context cell', () => {
+  const render = role => expand(ProfileUpdateCell({
+    node: { data: { source: { kind: 'bot', role, silent: true }, content: text$('Private instructions') } },
+  }))
+  assert.match(text(render('update')), /Profile updated/)
+  assert.doesNotMatch(text(render('update')), /Private instructions/)
+  assert.ok(emptied(render('note')))
+  assert.ok(emptied(expand(ProfileUpdateCell({ node: {} }))))
 })
