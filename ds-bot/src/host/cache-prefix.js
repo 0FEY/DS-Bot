@@ -2,22 +2,31 @@
 // and tail calibration, and session-scoped system-prompt pinning.
 const prefixReusableCompactions = new WeakSet()
 
-// Most providers (Anthropic, OpenAI, Devin/vLLM gateways) expire warm KV prefixes
-// around 5 minutes of inactivity. Using 5 minutes as the warm-cache window keeps
-// warm prefixes untouched while letting cold sessions reclaim dead tool outputs
-// and images with zero extra cache-invalidation cost.
+// A prefix used within the last 5 minutes counts as warm on every route. Past
+// that, routes differ by orders of magnitude (some gateways drop a prefix after
+// 5 minutes, DeepSeek keeps it for hours), so a session only counts as cold once
+// its route was seen to drop an unchanged prefix after a gap that long. Treating
+// a warm prefix as cold would make cold-wakeup cleanup bust a cache that still hits.
 export const DEFAULT_WARM_CACHE_WINDOW_MS = 5 * 60_000
 export const DEFAULT_WARM_CACHE_MIN_PROMPT_TOKENS = 8_000
 export const DEFAULT_PRUNE_MIN_SAVINGS_RATIO = 0.75
 export const DEFAULT_PRUNE_MIN_HEADROOM_RATIO = 0.15
 export const DEFAULT_PRUNE_MAX_HEADROOM_TOKENS = 24_000
-export const DEFAULT_MAX_RETAIN_TOKENS = 16_000
 export const DEFAULT_MIN_RETAIN_TOKENS = 2_000
 export const DEFAULT_TRANSIENT_ABSENCE_STEPS = 2
 
 const USAGE_SCAN_LIMIT = 400
 const MIN_CALIBRATION_REAL_DELTA = 12_000
 const MIN_CALIBRATION_HEURISTIC_DELTA = 4_000
+
+// Retention evidence: a request that read at least half of the previous prompt from
+// cache shows the prefix survived the gap; one that read under a tenth of it with no
+// history or header change in between shows the prefix expired.
+const RETENTION_SURVIVED_RATIO = 0.5
+const RETENTION_EXPIRED_RATIO = 0.1
+const RETENTION_FIRST_SCAN_LIMIT = 2_000
+const RETENTION_ROUTES_MAX = 256
+const RETENTION_EXPIRED_SAMPLES_MAX = 32
 
 export function markPrefixReusableCompaction(options) {
   if (options !== null && typeof options === 'object') prefixReusableCompactions.add(options)
@@ -41,6 +50,28 @@ export function carryPrefixReusableCompaction(from, to) {
 
 const nonNegativeInt = value => (Number.isFinite(value) && value > 0 ? Math.floor(value) : 0)
 
+// Prompt usage of one assistant/message, or undefined when it carries none.
+function promptUsageOf(event) {
+  const usage = event?.data?.usage
+  if (usage === undefined || usage === null || typeof usage !== 'object') return undefined
+  const inputTokens = nonNegativeInt(usage.inputTokens)
+  const cacheReadTokens = nonNegativeInt(usage.cacheReadTokens)
+  const cacheWriteTokens = nonNegativeInt(usage.cacheWriteTokens)
+  const outputTokens = nonNegativeInt(usage.outputTokens)
+  const promptTokens = inputTokens + cacheReadTokens + cacheWriteTokens
+  if (promptTokens <= 0) return undefined
+  return { inputTokens, cacheReadTokens, cacheWriteTokens, promptTokens, outputTokens }
+}
+
+// The provider and model that answered an assistant/message (DSH records them on
+// the message source). Prefix retention is a property of this route.
+function routeOf(event) {
+  const source = event?.data?.message?.source
+  const provider = typeof source?.provider === 'string' ? source.provider : ''
+  const model = typeof source?.model === 'string' ? source.model : ''
+  return `${provider}\n${model}`
+}
+
 // Reads the latest assistant/message with provider usage metadata from a Session.
 export function lastSessionUsage(session) {
   if (typeof session?.eventAt !== 'function' || !Number.isInteger(session.seq) || session.seq <= 0) return undefined
@@ -49,29 +80,126 @@ export function lastSessionUsage(session) {
   for (let seq = session.seq - 1; seq >= floor; seq -= 1) {
     const event = session.eventAt(seq)
     if (event?.type !== 'assistant/message') continue
-    const usage = event.data?.usage
-    if (usage === undefined || usage === null || typeof usage !== 'object') continue
-    const inputTokens = nonNegativeInt(usage.inputTokens)
-    const cacheReadTokens = nonNegativeInt(usage.cacheReadTokens)
-    const cacheWriteTokens = nonNegativeInt(usage.cacheWriteTokens)
-    const outputTokens = nonNegativeInt(usage.outputTokens)
-    const promptTokens = inputTokens + cacheReadTokens + cacheWriteTokens
-    if (promptTokens <= 0) continue
+    const usage = promptUsageOf(event)
+    if (usage === undefined) continue
     return {
       seq,
       time: Number.isFinite(event.time) ? event.time : undefined,
-      inputTokens,
-      cacheReadTokens,
-      cacheWriteTokens,
-      promptTokens,
-      outputTokens,
+      route: routeOf(event),
+      ...usage,
     }
   }
   return undefined
 }
 
-// True when the session recently received a provider response with a substantial
-// prompt prefix that is likely still resident in the provider's KV cache.
+// Per route: the longest gap after which a prefix was still read from cache, and
+// the gaps (each at least the warm floor) after which an unchanged prefix came back
+// uncached. Expiries at or below the longest survival are noise (a replica miss)
+// and are dropped, so the evidence converges on the route's real retention.
+const retentionByRoute = new Map()
+const retentionScans = new WeakMap()
+
+function recordRetention(route, gapMs, survived) {
+  let entry = retentionByRoute.get(route)
+  if (entry === undefined) {
+    if (retentionByRoute.size >= RETENTION_ROUTES_MAX) retentionByRoute.delete(retentionByRoute.keys().next().value)
+    entry = { survivedMs: 0, expiredMs: [] }
+    retentionByRoute.set(route, entry)
+  }
+  if (survived) {
+    if (gapMs <= entry.survivedMs) return
+    entry.survivedMs = gapMs
+    entry.expiredMs = entry.expiredMs.filter(gap => gap > gapMs)
+    return
+  }
+  if (gapMs <= entry.survivedMs || entry.expiredMs.includes(gapMs)) return
+  entry.expiredMs.push(gapMs)
+  entry.expiredMs.sort((a, b) => a - b)
+  if (entry.expiredMs.length > RETENTION_EXPIRED_SAMPLES_MAX) entry.expiredMs.length = RETENTION_EXPIRED_SAMPLES_MAX
+}
+
+// Request headers are compared by content: a header that differs from the previous
+// one (new tools, model, or parameters) can bust the prefix on its own.
+function headerKeyOf(event) {
+  const header = event?.data?.header
+  if (header === undefined) return undefined
+  try {
+    return JSON.stringify(header)
+  } catch {
+    return undefined
+  }
+}
+
+// Reads retention evidence from a Session's log once per event: for each pair of
+// consecutive same-route assistant/messages, the gap runs from the earlier answer
+// to the last input written before the later request.
+function ingestRetention(session, { warmWindowMs, minPromptTokens }) {
+  if (typeof session?.eventAt !== 'function' || !Number.isInteger(session.seq)) return
+  const baseSeq = Number.isInteger(session.baseSeq) && session.baseSeq >= 0 ? session.baseSeq : 0
+  let state = retentionScans.get(session)
+  if (state === undefined || state.next < baseSeq || state.next > session.seq) {
+    state = {
+      next: Math.max(baseSeq, session.seq - RETENTION_FIRST_SCAN_LIMIT),
+      prev: undefined,
+      inputTime: undefined,
+      changed: false,
+      header: undefined,
+    }
+    retentionScans.set(session, state)
+  }
+  for (let seq = state.next; seq < session.seq; seq += 1) {
+    let event
+    try {
+      event = session.eventAt(seq)
+    } catch {
+      event = undefined
+    }
+    if (event === undefined || event === null) continue
+    if (event.type === 'assistant/message') {
+      const usage = promptUsageOf(event)
+      const route = routeOf(event)
+      const prev = state.prev
+      if (
+        usage !== undefined
+        && prev !== undefined
+        && prev.route === route
+        && prev.promptTokens >= minPromptTokens
+        && Number.isFinite(state.inputTime)
+      ) {
+        const gap = state.inputTime - prev.time
+        if (gap >= 0) {
+          if (usage.cacheReadTokens >= prev.promptTokens * RETENTION_SURVIVED_RATIO) {
+            recordRetention(route, gap, true)
+          } else if (!state.changed && gap >= warmWindowMs && usage.cacheReadTokens < prev.promptTokens * RETENTION_EXPIRED_RATIO) {
+            recordRetention(route, gap, false)
+          }
+        }
+      }
+      state.prev = usage !== undefined && Number.isFinite(event.time)
+        ? { route, time: event.time, promptTokens: usage.promptTokens }
+        : undefined
+      state.inputTime = undefined
+      state.changed = false
+      continue
+    }
+    if (event.type === 'assistant/attempt' || event.type === 'llm/retry-started') continue
+    if (event.type === 'request/header') {
+      const key = headerKeyOf(event)
+      const comparable = key !== undefined && state.header !== undefined
+      if (comparable ? key !== state.header : event.data?.reason !== 'initial') state.changed = true
+      if (key !== undefined) state.header = key
+    } else if (isHistoryMutationEvent(event) || event.type === 'request/context' || event.type === 'model/selection') {
+      state.changed = true
+    }
+    if (Number.isFinite(event.time)) state.inputTime = Math.max(state.inputTime ?? event.time, event.time)
+  }
+  state.next = session.seq
+}
+
+// True when the session's last provider response had a substantial prompt prefix
+// that is likely still resident in the provider's KV cache: always within the warm
+// floor, and past it until the route has been seen to drop a prefix after a gap at
+// least this long (and never to keep one that long).
 export function isSessionPrefixWarm(session, {
   now = Date.now(),
   warmWindowMs = DEFAULT_WARM_CACHE_WINDOW_MS,
@@ -81,7 +209,12 @@ export function isSessionPrefixWarm(session, {
   if (latest === undefined || latest.time === undefined) return false
   if (latest.promptTokens < minPromptTokens) return false
   const elapsed = now - latest.time
-  return elapsed >= 0 && elapsed < warmWindowMs
+  if (elapsed < 0) return false
+  if (elapsed < warmWindowMs) return true
+  ingestRetention(session, { warmWindowMs, minPromptTokens })
+  const entry = retentionByRoute.get(latest.route)
+  if (entry === undefined || entry.expiredMs.length === 0 || elapsed <= entry.survivedMs) return true
+  return elapsed < entry.expiredMs[0]
 }
 
 // Read-only dry-run measuring both reclaimed tokens and the cached suffix that
@@ -270,23 +403,25 @@ function measureDensityScale(session, { meter, fallbackMessageTokens } = {}) {
   return Math.max(0.4, Math.min(1, deltaHeuristic / deltaReal))
 }
 
-// Calibrates the verbatim-tail retention budget target for mid-turn compaction so
-// large-window models and dense CJK/JSON tool outputs do not leave 70k-85k uncached
-// tokens behind after every checkpoint (actual retention may exceed this budget
-// slightly when preserving an atomic tool-call/result pair).
+// Verbatim-tail retention budget for mid-turn compaction: ~16% of the usable window,
+// capped below the check line, so the recent tail scales with the model's window.
+// The budget is in provider tokens; dense CJK/JSON content that the local meter
+// undercounts is converted via usage deltas so the real tail matches it (actual
+// retention may exceed it slightly when preserving an atomic tool-call/result pair).
 export function calibratedRetainTokens({
   usable,
   check,
   session,
   meter,
   fallbackMessageTokens,
-  maxRetainTokens = DEFAULT_MAX_RETAIN_TOKENS,
+  maxRetainTokens = Infinity,
   minRetainTokens = DEFAULT_MIN_RETAIN_TOKENS,
 } = {}) {
-  const usableBudget = Number.isFinite(usable) && usable > 0 ? Math.floor(usable * 0.16) : maxRetainTokens
-  const checkBudget = Number.isFinite(check) && check > 0 ? Math.floor(check * 0.2) : maxRetainTokens
-  const targetReal = Math.min(usableBudget, checkBudget, maxRetainTokens)
-  if (targetReal <= 0) return 0
+  const budgets = [maxRetainTokens]
+  if (Number.isFinite(usable) && usable > 0) budgets.push(Math.floor(usable * 0.16))
+  if (Number.isFinite(check) && check > 0) budgets.push(Math.floor(check * 0.35))
+  const targetReal = Math.min(...budgets)
+  if (!Number.isFinite(targetReal) || targetReal <= 0) return 0
   const scale = measureDensityScale(session, { meter, fallbackMessageTokens })
   if (scale < 1) {
     return Math.max(Math.min(minRetainTokens, targetReal), Math.floor(targetReal * scale))

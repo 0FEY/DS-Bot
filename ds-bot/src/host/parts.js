@@ -2339,8 +2339,8 @@ export function install(rt) {
   }
 
   // Condenses the part through its own backend. `inTurn`: before a step of a running
-  // turn past the hard line, retains a bounded recent verbatim tail (calibrated to real
-  // provider token density and capped at 16k tokens) via compactRegion and only falls back to
+  // turn past the hard line, retains a recent verbatim tail (~16% of the usable window,
+  // capped below the check line, calibrated to real provider token density) via compactRegion and only falls back to
   // context-overflow when still at or above the hard line; otherwise runs as an idle
   // maintenance pass targeting below the check line, whose checkpoint carries recent
   // verbatim exchanges and tool activity. True when the part ended up below its target

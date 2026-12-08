@@ -719,15 +719,31 @@ test('createSystemPromptPinner keeps node-0 byte-identical across mid-session pl
   assert.equal(postCompact.sections.find(s => s.name === 'mcp:github'), undefined)
 })
 
+// Teaches the retention evidence that `provider` dropped an unchanged prefix after
+// `expiredGapMs`, the way a real Session log shows it.
+function seedExpiredRoute(provider, expiredGapMs, model = 'm') {
+  const t0 = 1_600_000_000_000
+  const source = { provider, model }
+  const events = [
+    { seq: 0, type: 'assistant/message', time: t0, data: { message: { source }, usage: { inputTokens: 100_000 } } },
+    { seq: 1, type: 'user/message', time: t0 + expiredGapMs, data: {} },
+    { seq: 2, type: 'assistant/message', time: t0 + expiredGapMs + 5_000, data: { message: { source }, usage: { inputTokens: 100_500 } } },
+  ]
+  const session = { seq: events.length, eventAt: seq => events[seq] }
+  isSessionPrefixWarm(session, { now: t0 + expiredGapMs + 5_000 + 60 * 60_000 })
+}
+
 test('cache-aware pruning gate blocks warm mid-prefix thrashing and allows cold-cache or high-ROI tail pruning', () => {
   const now = 1_700_000_000_000
+  const source = { provider: 'gate-short-ttl', model: 'm' }
+  seedExpiredRoute(source.provider, 6 * 60_000)
   const warmSession = {
     seq: 2,
-    eventAt: seq => (seq === 1 ? { type: 'assistant/message', time: now - 30_000, data: { usage: { inputTokens: 800, cacheReadTokens: 185_000 } } } : undefined),
+    eventAt: seq => (seq === 1 ? { type: 'assistant/message', time: now - 30_000, data: { message: { source }, usage: { inputTokens: 800, cacheReadTokens: 185_000 } } } : undefined),
   }
   const coldSession = {
     seq: 2,
-    eventAt: seq => (seq === 1 ? { type: 'assistant/message', time: now - 10 * 60_000, data: { usage: { inputTokens: 800, cacheReadTokens: 185_000 } } } : undefined),
+    eventAt: seq => (seq === 1 ? { type: 'assistant/message', time: now - 10 * 60_000, data: { message: { source }, usage: { inputTokens: 800, cacheReadTokens: 185_000 } } } : undefined),
   }
   assert.equal(isSessionPrefixWarm(warmSession, { now }), true)
   assert.equal(isSessionPrefixWarm(coldSession, { now }), false)
@@ -785,7 +801,112 @@ test('cache-aware pruning gate blocks warm mid-prefix thrashing and allows cold-
   assert.equal(impact.invalidatedSuffix, 21_000)
 })
 
-test('calibratedRetainTokens caps large-window retained tail and scales via usage deltas without overhead distortion', () => {
+test('isSessionPrefixWarm keeps long-retention routes warm and turns cold only on evidence of an expired unchanged prefix', () => {
+  const MIN = 60_000
+  const t0 = 1_650_000_000_000
+  // Builds a Session log from [type, minutesAfterT0, extra] rows; assistant rows carry usage.
+  const sessionOf = (provider, rows, model = 'm') => {
+    const source = { provider, model }
+    const events = rows.map(([type, minutes, extra = {}], seq) => ({
+      seq,
+      type,
+      time: t0 + Math.round(minutes * MIN),
+      data: type === 'assistant/message' ? { message: { source }, ...extra } : extra,
+      ...(extra.surfaceOp ? { surfaceOp: extra.surfaceOp } : {}),
+    }))
+    return { seq: events.length, eventAt: seq => events[seq] }
+  }
+  const answer = (minutes, inputTokens, cacheReadTokens = 0) => ['assistant/message', minutes, { usage: { inputTokens, cacheReadTokens } }]
+  const at = (session, minutes) => isSessionPrefixWarm(session, { now: t0 + Math.round(minutes * MIN) })
+
+  // No evidence yet (e.g. a DeepSeek route with an hours-long cache): past the 5-minute
+  // floor the prefix stays warm, so cold-wakeup cleanup never busts a cache that still hits.
+  const unknown = sessionOf('retention-unknown', [answer(0, 120_000)])
+  assert.equal(at(unknown, 4), true)
+  assert.equal(at(unknown, 30), true)
+  assert.equal(at(unknown, 180), true)
+
+  // A route seen keeping a prefix for 90 minutes and dropping it after 200 minutes
+  // stays warm up to the observed expiry and turns cold past it.
+  const longTtl = sessionOf('retention-long', [
+    answer(0, 100_000),
+    ['user/message', 90],
+    answer(90.1, 1_000, 99_500),
+    ['user/message', 290.1],
+    answer(290.2, 100_600),
+  ])
+  assert.equal(at(longTtl, 290.2 + 80), true)
+  assert.equal(at(longTtl, 290.2 + 150), true)
+  assert.equal(at(longTtl, 290.2 + 210), false)
+
+  // A short-TTL route seen dropping an unchanged prefix after 6 minutes: warm below the
+  // floor and below the observed expiry, cold at or past it.
+  const shortTtl = sessionOf('retention-short', [
+    answer(0, 100_000),
+    ['turn/start', 6],
+    ['user/message', 6],
+    answer(6.1, 100_400),
+  ])
+  assert.equal(at(shortTtl, 6.1 + 4), true)
+  assert.equal(at(shortTtl, 6.1 + 5.5), true)
+  assert.equal(at(shortTtl, 6.1 + 7), false)
+  // Evidence belongs to its route only.
+  const otherRoute = sessionOf('retention-short-other', [answer(0, 100_000)])
+  assert.equal(at(otherRoute, 20), true)
+
+  // Later survival past an earlier expiry marks that expiry as noise (e.g. a replica miss).
+  const noisy = sessionOf('retention-noisy', [
+    answer(0, 100_000),
+    ['user/message', 10],
+    answer(10.1, 100_400),
+    ['user/message', 130.1],
+    answer(130.2, 900, 100_000),
+  ])
+  assert.equal(at(noisy, 130.2 + 60), true)
+
+  // A miss after the history or request header changed says nothing about retention.
+  const compacted = sessionOf('retention-compacted', [
+    answer(0, 100_000),
+    ['compaction/summary', 8],
+    ['user/message', 8],
+    answer(8.1, 30_000),
+  ])
+  assert.equal(at(compacted, 8.1 + 20), true)
+  const header = (minutes, reason, tools) => ['request/header', minutes, { reason, header: { config: { model: 'm' }, tools } }]
+  const retooled = sessionOf('retention-retooled', [
+    header(0, 'initial', ['a']),
+    answer(0.1, 100_000),
+    header(9, 'resume', ['a', 'b']),
+    answer(9.1, 100_400),
+  ])
+  assert.equal(at(retooled, 9.1 + 20), true)
+  const sameHeader = sessionOf('retention-same-header', [
+    header(0, 'initial', ['a']),
+    answer(0.1, 100_000),
+    header(9, 'resume', ['a']),
+    answer(9.1, 100_400),
+  ])
+  assert.equal(at(sameHeader, 9.1 + 20), false)
+
+  // The log is read once: a later answer extends the same Session's evidence.
+  const growing = [
+    ['assistant/message', 0, { usage: { inputTokens: 100_000 } }],
+  ]
+  const source = { provider: 'retention-growing', model: 'm' }
+  const live = {
+    get seq() { return growing.length },
+    eventAt: seq => {
+      const [type, minutes, data = {}] = growing[seq] ?? []
+      if (type === undefined) return undefined
+      return { seq, type, time: t0 + Math.round(minutes * MIN), data: type === 'assistant/message' ? { message: { source }, ...data } : data }
+    },
+  }
+  assert.equal(at(live, 20), true)
+  growing.push(['user/message', 20], ['assistant/message', 20.1, { usage: { inputTokens: 100_300 } }])
+  assert.equal(at(live, 20.1 + 25), false)
+})
+
+test('calibratedRetainTokens keeps the retained tail proportional to the window and scales via usage deltas without overhead distortion', () => {
   const meter = { estimateMessage: m => Math.ceil((m.content?.[0]?.text?.length ?? 0) / 4) }
 
   // 1) Accurate 1:1 meter with large fixed system+tools overhead (55k):
@@ -807,13 +928,13 @@ test('calibratedRetainTokens caps large-window retained tail and scales via usag
     session: accurateSession,
     meter,
   })
-  assert.equal(accurateRetain, 16_000, 'fixed system+tools overhead must not shrink accurate retainTokens below the 16k cap')
+  assert.equal(accurateRetain, Math.floor(196_608 * 0.16), 'fixed system+tools overhead must not shrink an accurate 16% tail')
 
   // Small/medium windows (100k) keep the ~16% verbatim tail without over-shrinking.
   assert.equal(calibratedRetainTokens({ usable: 96_000, check: 76_800 }), Math.floor(96_000 * 0.16))
 
   // 2) Dense tokenizer (2x real tokens per heuristic token):
-  //    deltaReal = 135k - 55k = 80k, deltaHeuristic = 40k -> scale = 0.5 -> ~7,864 heuristic tokens (~15.7k real).
+  //    deltaReal = 135k - 55k = 80k, deltaHeuristic = 40k -> scale = 0.5 -> ~15.7k heuristic tokens (~31.4k real).
   const denseEvents = [
     { seq: 0, type: 'assistant/message', time: Date.now() - 60_000, data: { message: { role: 'assistant', content: [{ type: 'text', text: '' }] }, usage: { inputTokens: 55_000 } } },
     { seq: 1, type: 'tool/result', data: { message: { role: 'tool', content: [{ type: 'text', text: '中'.repeat(160_000) }] } } },
@@ -831,11 +952,17 @@ test('calibratedRetainTokens caps large-window retained tail and scales via usag
     session: denseSession,
     meter,
   })
-  assert.ok(scaled <= 8_500 && scaled >= 7_500, `expected 2x dense retainTokens around 7.8k, got ${scaled}`)
+  assert.equal(scaled, Math.floor(Math.floor(196_608 * 0.16) * 0.5), `expected 2x dense retainTokens at half the 16% tail, got ${scaled}`)
 
-  // 3) Without usage drift, large windows still cap at 16k rather than 31k+.
-  const capped = calibratedRetainTokens({ usable: 400_000, check: 320_000 })
-  assert.equal(capped, 16_000)
+  // 3) The tail grows with the window instead of a fixed cap (1M-class models keep ~16%).
+  assert.equal(calibratedRetainTokens({ usable: 400_000, check: 320_000 }), 64_000)
+  assert.equal(calibratedRetainTokens({ usable: 984_000, check: 787_200 }), Math.floor(984_000 * 0.16))
+  // An explicit low check line caps the tail at 35% of it, as before.
+  assert.equal(calibratedRetainTokens({ usable: 400_000, check: 100_000 }), 35_000)
+  // An explicit caller cap still applies.
+  assert.equal(calibratedRetainTokens({ usable: 400_000, check: 320_000, maxRetainTokens: 20_000 }), 20_000)
+  // Without a measurable window there is no tail budget.
+  assert.equal(calibratedRetainTokens({}), 0)
 })
 
 test('images idle offload preserves warm KV prefix below high warm thresholds and offloads once cold', async t => {
@@ -848,6 +975,7 @@ test('images idle offload preserves warm KV prefix below high warm thresholds an
   }
   const now = Date.now()
   let lastUsageTime = now - 20_000 // warm (20s ago)
+  let source = { provider: 'img-unknown-ttl', model: 'm' }
   const makeImageEvent = seq => ({
     seq,
     type: 'user/message',
@@ -866,7 +994,7 @@ test('images idle offload preserves warm KV prefix below high warm thresholds an
       seq: 5,
       type: 'assistant/message',
       get time() { return lastUsageTime },
-      data: { usage: { inputTokens: 500, cacheReadTokens: 120_000 } },
+      data: { get message() { return { source } }, usage: { inputTokens: 500, cacheReadTokens: 120_000 } },
     },
     { seq: 6, type: 'turn/end', data: { reason: { kind: 'stop' } } },
   ]
@@ -899,8 +1027,17 @@ test('images idle offload preserves warm KV prefix below high warm thresholds an
   await new Promise(resolve => setTimeout(resolve, 40))
   assert.equal(appended.length, 0, 'warm session must not offload images at 50% pressure / 5 images')
 
-  // Cold cache (idle 10m): offload now runs cleanly with zero extra cache miss.
+  // Idle 10m on a route never seen dropping a prefix (e.g. DeepSeek keeps it for hours):
+  // still warm, so the offload must not bust a cache that would still hit.
   lastUsageTime = now - 10 * 60_000
+  await ctx.emit('agent/status', { agent, status: 'idle' })
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(appended.length, 0, 'an unknown-retention route stays warm past 5 minutes')
+
+  // Cold cache (idle 10m on a route seen dropping prefixes after 6m): offload now runs
+  // cleanly with zero extra cache miss.
+  seedExpiredRoute('img-short-ttl', 6 * 60_000)
+  source = { provider: 'img-short-ttl', model: 'm' }
   await ctx.emit('agent/status', { agent, status: 'idle' })
   await new Promise(resolve => setTimeout(resolve, 40))
   assert.equal(appended.length, 1, 'cold session should offload images once cache has expired')
@@ -1028,10 +1165,11 @@ test('calibratedRetainTokens ignores usage spans crossed or followed by real DSH
     eventAt: seq => headerEvents[seq],
     deriveEventMessage: ev => ev.data.message,
   }
-  assert.equal(calibratedRetainTokens({ usable: 196_608, check: 157_286, session: headerSession, meter }), 16_000)
+  const fullTail = Math.floor(196_608 * 0.16)
+  assert.equal(calibratedRetainTokens({ usable: 196_608, check: 157_286, session: headerSession, meter }), fullTail)
 
   // 2) Real DSH `compaction/prune` (`surfaceOp: { op: 'replace' }`) occurring AFTER the latest usage
-  //    record shrinks the surface messages below what `lastPrompt` measured -> MUST fall back to 16k!
+  //    record shrinks the surface messages below what `lastPrompt` measured -> MUST keep the full budget!
   const postPruneEvents = [
     { seq: 0, type: 'assistant/message', time: Date.now() - 60_000, data: { message: { role: 'assistant', content: [{ type: 'text', text: '' }] }, usage: { inputTokens: 55_000 } } },
     { seq: 1, type: 'tool/result', data: { message: { role: 'tool', content: [{ type: 'text', text: 'X'.repeat(160_000) }] } } },
@@ -1046,7 +1184,7 @@ test('calibratedRetainTokens ignores usage spans crossed or followed by real DSH
   }
   assert.equal(
     calibratedRetainTokens({ usable: 196_608, check: 157_286, session: postPruneSession, meter }),
-    16_000,
-    'post-usage compaction/prune must invalidate density calibration and keep 16k budget',
+    fullTail,
+    'post-usage compaction/prune must invalidate density calibration and keep the full budget',
   )
 })
