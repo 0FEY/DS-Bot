@@ -2020,7 +2020,7 @@ test('real DSH SessionPool distinguishes archived sessions (archived: true), ret
   await rt.save()
 
   const snapshotDir = mkdtempSync(join(tmpdir(), 'dsb-cold-arch-recover-'))
-  t.after(() => rmSync(snapshotDir, { recursive: true, force: true }))
+  tempDirs.push(snapshotDir)
   cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
   const snapshotHome = join(snapshotDir, 'bot-home')
   cpSync(home, snapshotHome, { recursive: true, filter: excludeHomeLock })
