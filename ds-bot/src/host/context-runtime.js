@@ -790,18 +790,29 @@ export function install(rt) {
         && applicableLearnedReserve < nextWindow
         && learnedEffectiveInput !== undefined
         && learnedEffectiveInput < currentEffectiveInput
-      if (tightenWindow || tightenReserve) {
+      const effectiveReserve = tightenReserve
+        ? applicableLearnedReserve
+        : (nextWindow !== undefined && currentReserve >= nextWindow ? 0 : currentReserve)
+      const stewardUsable = nextWindow !== undefined
+        ? Math.max(nextWindow - effectiveReserve, Math.floor(nextWindow / 2))
+        : Infinity
+      const rawInputCeiling = applicableLearnedReserve !== undefined
+        && Number.isInteger(learned.inputCeiling) && learned.inputCeiling > 0
+        ? learned.inputCeiling
+        : undefined
+      const tightenInputCeiling = rawInputCeiling !== undefined
+        && nextWindow !== undefined
+        && rawInputCeiling < stewardUsable
+        && rawInputCeiling < nextWindow
+      if (tightenWindow || tightenReserve || tightenInputCeiling) {
         const nextReserve = tightenReserve
           ? applicableLearnedReserve
           : (nextWindow !== undefined && currentReserve >= nextWindow ? 0 : resolved.reserve)
-        const learnedInputCeiling = tightenReserve && Number.isInteger(learned.inputCeiling) && learned.inputCeiling > 0
-          ? learned.inputCeiling
-          : undefined
         return {
           ...resolved,
           window: nextWindow,
           reserve: nextReserve,
-          ...(learnedInputCeiling !== undefined ? { inputCeiling: learnedInputCeiling } : {}),
+          ...(tightenInputCeiling ? { inputCeiling: rawInputCeiling } : {}),
           source: 'learned',
         }
       }

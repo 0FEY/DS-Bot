@@ -1709,6 +1709,52 @@ test('linesForSession clamps usable/hard/check to learned input ceiling when lea
   assert.ok(lines.check < lines.hard && lines.hard <= 72_000, `expected check (${lines.check}) < hard (${lines.hard}) <= 72,000`)
 })
 
+test('linesForSession propagates learned inputCeiling even when declared defaultMaxTokens already matches learned reserve', async () => {
+  // Case 1: declared window 200k + declared defaultMaxTokens 128k (DSH default) -> steward would lift usable to 100k without inputCeiling.
+  const ctx1 = fakeContext()
+  ctx1.llm = {
+    resolveModelInfo: async () => ({ context: { contextWindow: 200_000 }, defaultMaxTokens: 128_000 }),
+  }
+  const cr1 = installContextRuntime({ ctx: ctx1, config: { checkRatio: 0.86 }, state: {} })
+  const route1 = { provider: 'gateway', model: 'declared-128k-reserve' }
+  const session1 = { id: 's-decl-200k', requestHeader: () => ({ config: route1 }) }
+
+  cr1.learnWindowCeiling(route1, {
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: 'This model configuration accepts at most 200000 combined input and output tokens. However, your request has 80000 input tokens and asks for 128000 output tokens.',
+    lastInputTokens: 80_000,
+  })
+  const lines1 = await cr1.linesForSession(session1)
+  assert.equal(lines1.source, 'learned')
+  assert.equal(lines1.window, 200_000)
+  assert.equal(lines1.usable, 72_000)
+  assert.equal(lines1.hard, 68_400)
+  assert.ok(lines1.check < lines1.hard && lines1.hard <= 72_000, `expected check (${lines1.check}) < hard (${lines1.hard}) <= 72,000`)
+
+  // Case 2: declared 1M + declared defaultMaxTokens 384k, upstream tightens combined limit to 500k + 384k reserve -> usable must clamp to 116k (not 250k).
+  const ctx2 = fakeContext()
+  ctx2.llm = {
+    resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 }, defaultMaxTokens: 384_000 }),
+  }
+  const cr2 = installContextRuntime({ ctx: ctx2, config: { checkRatio: 0.86 }, state: {} })
+  const route2 = { provider: 'gateway', model: 'declared-384k-reserve' }
+  const session2 = { id: 's-decl-500k', requestHeader: () => ({ config: route2 }) }
+
+  cr2.learnWindowCeiling(route2, {
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: 'This model configuration accepts at most 500000 combined input and output tokens. However, your request has 150000 input tokens and asks for 384000 output tokens.',
+    lastInputTokens: 150_000,
+  })
+  const lines2 = await cr2.linesForSession(session2)
+  assert.equal(lines2.source, 'learned')
+  assert.equal(lines2.window, 500_000)
+  assert.equal(lines2.usable, 116_000)
+  assert.equal(lines2.hard, Math.floor(116_000 * 0.95))
+  assert.ok(lines2.check < lines2.hard && lines2.hard <= 116_000, `expected check (${lines2.check}) < hard (${lines2.hard}) <= 116,000`)
+})
+
 test('multi-provider combined overflow parsing supports Anthropic, OpenAI/OpenRouter/DeepSeek, and vLLM/SGLang without misclassifying standalone max_tokens errors', () => {
   // Anthropic real error: must extract 200,000 (not 140,000) and reserve 65,536.
   const anthropic = 'input length and `max_tokens` exceed context limit: 140000 + 65536 > 200000, decrease input length or `max_tokens` and try again'
