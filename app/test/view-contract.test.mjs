@@ -43,7 +43,7 @@ const DSH_SLOT_HOOK_REASONS = {
   useDeveloperTools: 'Injected by DSH’s SettingsShell slot runtime, not by the team face.',
   useDocument: 'Injected by DSH’s SettingsShell slot runtime, not by the team face.',
   useInput: 'Injected by DSH’s composer slot runtime (DraftKeeper/PasteGuard/ComposerPlus plugin path).',
-  useProjection: 'Injected by DSH’s session slot runtime (DraftKeeper/QueueTail plugin path).',
+  useProjection: 'Injected by DSH’s session slot runtime (DraftKeeper/QueueDock plugin path).',
   useReleaseChange: 'Injected by DSH’s SettingsShell slot runtime, not by the team face.',
   useSession: 'Supplied per-session via team.sessionHook(sessionId) on desktop and by DSH slot injection in plugin mode.',
   useStore: 'Injected by DSH’s header navigation slot in plugin mode.',
