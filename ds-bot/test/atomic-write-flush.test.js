@@ -349,8 +349,8 @@ test('files.js syncFile and syncDir flush handles, tolerate unsupported dir fsyn
     assert.ok(spy.events.some(e => e.op === 'open' && e.path === dir && e.flags === 'r'))
     assert.ok(spy.events.some(e => e.op === 'sync:done' && e.path === dir))
 
-    // syncDir ignores genuine unsupported-fsync codes on POSIX, but propagates permission and I/O errors.
-    for (const code of ['EINVAL', 'EBADF', 'EROFS', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']) {
+    // syncDir ignores genuine unsupported-fsync codes on POSIX, but propagates real errors (including EROFS/EBADF).
+    for (const code of ['EINVAL', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']) {
       spy.setOnSync(({ path }) => {
         if (path === dir) throw Object.assign(new Error(`unsupported ${code}`), { code })
       })
@@ -358,7 +358,7 @@ test('files.js syncFile and syncDir flush handles, tolerate unsupported dir fsyn
     }
     spy.setOnSync(null)
 
-    for (const code of ['EACCES', 'EPERM', 'EIO']) {
+    for (const code of ['EACCES', 'EPERM', 'EIO', 'EROFS', 'EBADF']) {
       spy.setOnSync(({ path }) => {
         if (path === dir) throw Object.assign(new Error(`sync error ${code}`), { code })
       })

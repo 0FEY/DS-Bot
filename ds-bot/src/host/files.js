@@ -1,4 +1,4 @@
-import { renameSync, writeFileSync } from 'node:fs'
+import { closeSync, fsyncSync, openSync, renameSync, writeFileSync } from 'node:fs'
 import { open, rename, writeFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 
@@ -76,7 +76,12 @@ export async function syncFile(filePath) {
   }
 }
 
-const DIR_SYNC_UNSUPPORTED = new Set(['EINVAL', 'EBADF', 'EROFS', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'])
+// Only codes that genuinely mean "this platform/filesystem cannot fsync a
+// directory" degrade quietly. `EROFS` is NOT one of them: when it surfaces here
+// the volume turned read-only with the flush still owed, so durability is lost
+// and the caller must know. `EBADF` is not either: it means the descriptor is
+// invalid, a bug in the caller, never a platform limitation.
+const DIR_SYNC_UNSUPPORTED = new Set(['EINVAL', 'EISDIR', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'])
 
 /**
  * Flushes directory-entry metadata for `dirPath` so recent creates, renames,
@@ -84,9 +89,10 @@ const DIR_SYNC_UNSUPPORTED = new Set(['EINVAL', 'EBADF', 'EROFS', 'ENOTSUP', 'EO
  *
  * Platform durability limit: on POSIX (macOS, Linux), opening a directory
  * read-only and calling `fsync(2)` persists directory entries. Genuine
- * unsupported-fsync codes (`EINVAL`, `EBADF`, `EROFS`, `ENOTSUP`, `EOPNOTSUPP`,
+ * unsupported-fsync codes (`EINVAL`, `EISDIR`, `ENOTSUP`, `EOPNOTSUPP`,
  * `ENOSYS`) are tolerated while real permission and I/O errors (`EACCES`,
- * `EPERM`, `EIO`, `ENOENT`, etc.) propagate. On Windows, Node's `fs.open`
+ * `EPERM`, `EIO`, `ENOENT`, ...) and durability-losing or caller-bug codes
+ * (`EROFS`, `EBADF`) propagate. On Windows, Node's `fs.open`
  * cannot open directories with `O_RDONLY` for `FlushFileBuffers` (failing with
  * `EISDIR`/`EPERM`/`EACCES`), so `syncDir` returns early as a no-op and
  * durability on Windows is limited to file-data flushes (`writeFileFlushed`,
@@ -112,6 +118,36 @@ export async function syncDir(dirPath) {
   }
 }
 
+/**
+ * Synchronous counterpart of `syncDir`, for writers that publish with `linkSync`/
+ * `renameSync` on the JS thread. Same POSIX semantics: real permission and I/O
+ * errors (`EACCES`, `EPERM`, `EIO`, `ENOENT`, ...) propagate so the caller knows
+ * its publication is not crash-durable — `EROFS` (the volume can no longer
+ * accept the owed flush) and `EBADF` (invalid descriptor, a caller bug) included —
+ * while platforms that cannot fsync a directory (`EINVAL`, `EISDIR`, `ENOTSUP`,
+ * `EOPNOTSUPP`, `ENOSYS`) degrade to the file-data flush alone. No-op on Windows,
+ * exactly like `syncDir`.
+ */
+export function syncDirSync(dirPath) {
+  assertFilePath(dirPath, 'syncDirSync')
+  if (process.platform === 'win32') return
+  let fd
+  try {
+    fd = openSync(dirPath, 'r')
+  } catch (error) {
+    if (DIR_SYNC_UNSUPPORTED.has(error?.code)) return
+    throw error
+  }
+  try {
+    fsyncSync(fd)
+  } catch (error) {
+    if (DIR_SYNC_UNSUPPORTED.has(error?.code)) return
+    throw error
+  } finally {
+    if (fd !== undefined) try { closeSync(fd) } catch {}
+  }
+}
+
 // On Windows a file cannot be replaced while another program has it open: another DSH
 // reading the team's state, the search indexer, a virus scanner, a sync client. Those
 // readers let go within moments.
@@ -122,28 +158,46 @@ const SYNC_WAIT = new Int32Array(new SharedArrayBuffer(4))
 
 /**
  * Moves `temp` over `path`, trying again for a moment while Windows reports `path` busy.
- * `check` runs before each new try and throws to stop, as when the lock that allows the
- * write was lost in the meantime. When `sync: true`, `check()`, `renameSync()`, and
- * `onReplaced()` run back-to-back on the JS thread with zero microtask or libuv threadpool
- * yield between them so no same-process lock loss/reclaim or state mutation can interleave
- * before rename(2) or between rename(2) and the in-memory commit.
+ * `check` runs before every attempt (including the first) and throws to stop, as when the
+ * lock that allows the write was lost in the meantime. `onReplaced` runs immediately
+ * after rename succeeds and is never retried as Windows contention.
+ *
+ * When `sync: true`, `check()`, `renameSync()`, and `onReplaced()` run back-to-back on
+ * the JS thread with zero microtask or libuv threadpool yield between them so no
+ * same-process lock loss/reclaim or state mutation can interleave before rename(2) or
+ * between rename(2) and the in-memory commit. On filesystems that support neither
+ * hardlinks nor `RENAME_NOREPLACE`, callers relying on this fallback for exclusive
+ * creation pair a single-host write lease + `.import.lock` with a zero-yield `check()`
+ * that re-validates both the lease and strict target absence (`ENOENT`) immediately
+ * before `renameSync()`.
  */
 export async function replaceFile(temp, path, check = () => {}, { sync = false, onReplaced } = {}) {
   for (let attempt = 1; ; attempt += 1) {
-    try {
-      if (sync) {
-        check()
-        const result = renameSync(temp, path)
-        onReplaced?.()
-        return result
+    check()
+    if (sync) {
+      let result
+      try {
+        result = renameSync(temp, path)
+      } catch (error) {
+        if (process.platform !== 'win32' || attempt >= TRIES || !BUSY.has(error?.code)) throw error
+        // Real filesystem contention must clear even while tests freeze application timers.
+        await delay(WAIT_MS * attempt)
+        continue
       }
-      return await rename(temp, path)
+      onReplaced?.()
+      return result
+    }
+    let result
+    try {
+      result = await rename(temp, path)
     } catch (error) {
       if (process.platform !== 'win32' || attempt >= TRIES || !BUSY.has(error?.code)) throw error
       // Real filesystem contention must clear even while tests freeze application timers.
       await delay(WAIT_MS * attempt)
-      check()
+      continue
     }
+    onReplaced?.()
+    return result
   }
 }
 

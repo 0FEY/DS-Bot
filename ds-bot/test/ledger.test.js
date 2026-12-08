@@ -346,9 +346,11 @@ test('an append failing ahead of mergeRecords is not resurrected by the merge', 
   await rt.ledger.flush('pair-a-b')
 
   let failWrites = true
-  const restore = patch('appendFile', original => async (path, ...args) => {
-    if (failWrites && String(path) === file('pair-a-b')) throw new Error('injected write failure')
-    return original(path, ...args)
+  const restore = patch('open', original => async (path, flags, ...args) => {
+    if (failWrites && String(path) === file('pair-a-b') && (flags === 'r+' || flags === 'wx+')) {
+      throw new Error('injected write failure')
+    }
+    return original(path, flags, ...args)
   })
   try {
     rt.ledger.append('pair-a-b', { seq: 2, id: 'bad', text: 'lost' })
@@ -377,9 +379,11 @@ test('an append failing behind mergeRecords rolls back out of the committed memo
   await rt.ledger.flush('pair-a-b')
 
   let failWrites = true
-  const restore = patch('appendFile', original => async (path, ...args) => {
-    if (failWrites && String(path) === file('pair-a-b')) throw new Error('injected write failure')
-    return original(path, ...args)
+  const restore = patch('open', original => async (path, flags, ...args) => {
+    if (failWrites && String(path) === file('pair-a-b') && (flags === 'r+' || flags === 'wx+')) {
+      throw new Error('injected write failure')
+    }
+    return original(path, flags, ...args)
   })
   try {
     const merged = rt.ledger.mergeRecords('pair-a-b', [], record => ({ ...record, marked: true }))
