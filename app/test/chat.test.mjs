@@ -224,7 +224,7 @@ const view = (prefs, ready = true, question, { ui = {}, uiActions = {}, waitForS
   const listeners = new Set()
   const sent = []
   const answered = []
-  const roster = { ready, prefs, byId: { b1: { id: 'b1', name: 'Bot' } }, roomsById: {}, questions: question ? { b1: question } : {} }
+  const roster = { ready, prefs, byId: { b1: { id: 'b1', name: 'Bot' } }, roomsById: {}, exchangeTurns: {}, questions: question ? { b1: question } : {} }
   const team = {
     actions: {
       ...uiActions,
@@ -251,6 +251,7 @@ const view = (prefs, ready = true, question, { ui = {}, uiActions = {}, waitForS
   return {
     sent,
     answered,
+    setBot: patch => { roster.byId.b1 = { ...roster.byId.b1, ...patch } },
     emit: (event, data) => { for (const listener of listeners) listener(event, data) },
     pushFrame: (frame, id = 'b1') => sse.get(id)?.push('frame', frame),
     tree: () => instance.render(),
@@ -282,6 +283,37 @@ test('the transcript end skips an approval already drawn under its tool call', (
     assert.equal(fallback().length, 0, 'the inline card is the only copy')
   } finally {
     instance.unmount()
+  }
+})
+
+test('Bot chat Retry waits for a same-code credential block from another session to clear', async () => {
+  const resumed = []
+  const { tree, pushFrame, unmount, setBot } = view({}, true, undefined, {
+    uiActions: { resume: async (botId, target) => resumed.push([botId, target]) },
+  })
+  const retry = () => all(tree(), node => node.type === 'button' && node.props.className === 'dsb-continue-btn')[0]
+  try {
+    textarea(tree()).props.onChange({ target: { value: '' } })
+    setBot({ blocked: { code: 'AUTH', sessionId: 'b1' } })
+    pushFrame({ type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 1, hasMore: false,
+      records: [{ event: { type: 'turn/error', seq: 1, time: 100, data: { turn: 1, code: 'AUTH' } } }],
+    })
+    await tick()
+    tree()
+    assert.equal(retry(), undefined)
+    setBot({ blocked: { code: 'AUTH', roomId: 'desk', sessionId: 'desk-b1' } })
+    tree()
+    assert.equal(retry(), undefined)
+
+    setBot({ blocked: undefined })
+    tree()
+    const button = retry()
+    assert.ok(button)
+    button.props.onClick()
+    await tick()
+    assert.deepEqual(plain(resumed), [['b1', { sessionId: 'b1' }]])
+  } finally {
+    unmount()
   }
 })
 

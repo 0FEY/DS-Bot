@@ -2,7 +2,7 @@ import { createElement as h, Fragment, memo, startTransition, useCallback, useEf
 import { call } from '../../../ds-bot/src/client/api.js'
 import { ChatRows, Shimmer } from '../../../ds-bot/src/client/cells.js'
 import { isHiddenTurn } from '../../../ds-bot/src/client/text.js'
-import { retryShown } from '../../../ds-bot/src/client/turn-error.js'
+import { retryShownForFailure } from '../../../ds-bot/src/client/turn-error.js'
 import { DeepView } from '../../../ds-bot/src/client/ui/deep-view.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { ArrowDownIcon } from '../../../ds-bot/src/client/icons.js'
@@ -516,8 +516,7 @@ function latestRetryableFailure(events, { bot, roster, sessionId, isAgent }) {
         return { turn: merged.turn, code, paused: PAUSED_FAILURE_CODES.has(code) }
       }
       if (!bot || isHiddenTurn(roster, sessionId, merged.turn)) return null
-      const blocked = bot.blocked?.code === code ? bot.blocked : undefined
-      if (!retryShown(code, blocked)) return null
+      if (!retryShownForFailure(bot, code, sessionId)) return null
       return { turn: merged.turn, code, paused: PAUSED_FAILURE_CODES.has(code) }
     }
   }
