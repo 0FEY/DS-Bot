@@ -193,9 +193,22 @@ function CliGroupSignIn({ command }) {
 // Expandable CLI groups inside the unified ModelMenu's Local agents tab.
 export function LocalAgentMenuList({ agents, known, scanning, refresh, rosterModels, current, currentEngine, query = '', opening = 0, readingRoute = '', onExpand, onPick, actions, onClose }) {
   const [state, setState] = useState({ opening, manual: NO_MANUAL })
+  const expandedRef = useRef('')
   const merged = mergeLocalAgents(agents, rosterModels, currentEngine)
   const trimmed = typeof query === 'string' ? query.trim() : ''
   const filtering = trimmed.length > 0
+  const groups = merged.length > 0 ? filterLocalAgents(merged, rosterModels, trimmed) : []
+  const manual = state.opening === opening ? state.manual : NO_MANUAL
+  const autoExpandedRoute = !filtering && !currentEngine && groups.length === 1 && manual[groups[0].agent.route] === undefined
+    ? groups[0].agent.route
+    : undefined
+  useEffect(() => {
+    if (!autoExpandedRoute) return
+    const key = `${opening}:${autoExpandedRoute}`
+    if (expandedRef.current === key) return
+    expandedRef.current = key
+    onExpand?.(autoExpandedRoute)
+  }, [opening, autoExpandedRoute])
   if (!known && merged.length === 0) {
     return h('div', { className: 'bt-model-none', role: 'status' }, t('Looking for agent CLIs…'))
   }
@@ -206,22 +219,9 @@ export function LocalAgentMenuList({ agents, known, scanning, refresh, rosterMod
         h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: scanning, onClick: refresh }, t('Refresh')),
         actions?.openSettings ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => { onClose?.(); actions.openSettings('local-agents') } }, t('Local agents')) : null))
   }
-  const groups = filterLocalAgents(merged, rosterModels, trimmed)
   if (groups.length === 0) {
     return h('div', { className: 'bt-model-none', role: 'status' }, t('No matching local agents.'))
   }
-  const manual = state.opening === opening ? state.manual : NO_MANUAL
-  const autoExpandedRoute = !filtering && !currentEngine && groups.length === 1 && manual[groups[0].agent.route] === undefined
-    ? groups[0].agent.route
-    : undefined
-  const expandedRef = useRef('')
-  useEffect(() => {
-    if (!autoExpandedRoute) return
-    const key = `${opening}:${autoExpandedRoute}`
-    if (expandedRef.current === key) return
-    expandedRef.current = key
-    onExpand?.(autoExpandedRoute)
-  }, [opening, autoExpandedRoute])
   const toggle = (route, open) => {
     const next = !open
     setState(previous => ({

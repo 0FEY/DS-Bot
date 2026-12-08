@@ -50019,9 +50019,20 @@ function CliGroupSignIn({ command }) {
 }
 function LocalAgentMenuList({ agents, known, scanning, refresh, rosterModels, current: current2, currentEngine, query = "", opening = 0, readingRoute = "", onExpand, onPick, actions, onClose }) {
   const [state, setState] = (0, import_react34.useState)({ opening, manual: NO_MANUAL });
+  const expandedRef = (0, import_react34.useRef)("");
   const merged = mergeLocalAgents(agents, rosterModels, currentEngine);
   const trimmed2 = typeof query === "string" ? query.trim() : "";
   const filtering = trimmed2.length > 0;
+  const groups = merged.length > 0 ? filterLocalAgents(merged, rosterModels, trimmed2) : [];
+  const manual = state.opening === opening ? state.manual : NO_MANUAL;
+  const autoExpandedRoute = !filtering && !currentEngine && groups.length === 1 && manual[groups[0].agent.route] === void 0 ? groups[0].agent.route : void 0;
+  (0, import_react34.useEffect)(() => {
+    if (!autoExpandedRoute) return;
+    const key = `${opening}:${autoExpandedRoute}`;
+    if (expandedRef.current === key) return;
+    expandedRef.current = key;
+    onExpand?.(autoExpandedRoute);
+  }, [opening, autoExpandedRoute]);
   if (!known && merged.length === 0) {
     return (0, import_react34.createElement)("div", { className: "bt-model-none", role: "status" }, t("Looking for agent CLIs…"));
   }
@@ -50041,20 +50052,9 @@ function LocalAgentMenuList({ agents, known, scanning, refresh, rosterModels, cu
       )
     );
   }
-  const groups = filterLocalAgents(merged, rosterModels, trimmed2);
   if (groups.length === 0) {
     return (0, import_react34.createElement)("div", { className: "bt-model-none", role: "status" }, t("No matching local agents."));
   }
-  const manual = state.opening === opening ? state.manual : NO_MANUAL;
-  const autoExpandedRoute = !filtering && !currentEngine && groups.length === 1 && manual[groups[0].agent.route] === void 0 ? groups[0].agent.route : void 0;
-  const expandedRef = (0, import_react34.useRef)("");
-  (0, import_react34.useEffect)(() => {
-    if (!autoExpandedRoute) return;
-    const key = `${opening}:${autoExpandedRoute}`;
-    if (expandedRef.current === key) return;
-    expandedRef.current = key;
-    onExpand?.(autoExpandedRoute);
-  }, [opening, autoExpandedRoute]);
   const toggle = (route, open) => {
     const next = !open;
     setState((previous) => ({
@@ -58043,6 +58043,10 @@ function peekEarlierPages(sessionId) {
   }
   return entry.entries;
 }
+function consumeEarlierPages(sessionId) {
+  if (!sessionId) return;
+  cache.delete(sessionId);
+}
 function primeEarlierPage(sessionId, page) {
   if (!sessionId || !page) return;
   primeEarlierPages(sessionId, [{ page, cursorUsed: void 0 }]);
@@ -59879,12 +59883,14 @@ function EarlierParts({ sessionId, roster, actions, openFile, useUi, renderUserA
     busy.current = false;
     if (consumedPrimeKeyRef.current === key) {
       consumedPrimeKeyRef.current = "";
+      consumeEarlierPages(sessionId);
       return () => {
         generation.current += 1;
       };
     }
     const primed = !closedChangedSameSession ? peekEarlierPages(sessionId) : null;
     if (primed) {
+      consumeEarlierPages(sessionId);
       setView(viewFromPrimed(sessionId, primed, partIndexFor));
       return () => {
         generation.current += 1;

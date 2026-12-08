@@ -28,7 +28,7 @@ import { metaToolTextName } from '../shared/meta-tools.js'
 import { FOLD_AT, FOLD_HUGE, stripLongNote, useFold } from './fold.js'
 import { useSessionMentions } from './session-mentions.js'
 import { ReplyGuide } from './reading.js'
-import { peekEarlierPage, peekEarlierPages, primeEarlierPage, primeEarlierPages } from './earlier-cache.js'
+import { consumeEarlierPages, peekEarlierPage, peekEarlierPages, primeEarlierPage, primeEarlierPages } from './earlier-cache.js'
 import { noHover, useViewport, viewBottom } from './motion.js'
 import { BtwCardView } from './btw.js'
 import { partIndexOf, withBtwRows } from './btw-model.js'
@@ -1039,10 +1039,12 @@ export function EarlierParts({ sessionId, roster, actions, openFile, useUi, rend
     busy.current = false
     if (consumedPrimeKeyRef.current === key) {
       consumedPrimeKeyRef.current = ''
+      consumeEarlierPages(sessionId)
       return () => { generation.current += 1 }
     }
     const primed = !closedChangedSameSession ? peekEarlierPages(sessionId) : null
     if (primed) {
+      consumeEarlierPages(sessionId)
       setView(viewFromPrimed(sessionId, primed, partIndexFor))
       return () => { generation.current += 1 }
     }

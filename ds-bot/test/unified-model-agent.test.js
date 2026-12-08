@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
-import { peekEarlierPage, peekEarlierPages, primeEarlierPages } from '../src/client/earlier-cache.js'
+import { consumeEarlierPages, peekEarlierPage, peekEarlierPages, primeEarlierPages } from '../src/client/earlier-cache.js'
 
 let instance = null
 const slot = () => instance.slots[instance.cursor++] ??= {}
@@ -334,7 +334,7 @@ test('CLI Bot switches same-CLI models directly and stages confirmation when ret
   view.unmount()
 })
 
-test('earlier-cache stores multi-page preloads for same-Bot rollovers and bounds entries', () => {
+test('earlier-cache stores multi-page preloads for same-Bot rollovers, consumes one-shot, and bounds entries', () => {
   primeEarlierPages('s-roll-1', [
     { page: { items: [{ kind: 'user', text: 'p1' }], cursor: { part: 0 }, startedAt: 200 }, cursorUsed: undefined },
     { page: { items: [{ kind: 'bot', texts: ['p0'] }], cursor: undefined, startedAt: 100 }, cursorUsed: { part: 0 } },
@@ -342,9 +342,51 @@ test('earlier-cache stores multi-page preloads for same-Bot rollovers and bounds
   const entries = peekEarlierPages('s-roll-1')
   assert.equal(entries?.length, 2)
   assert.equal(peekEarlierPage('s-roll-1')?.startedAt, 200)
+  consumeEarlierPages('s-roll-1')
+  assert.equal(peekEarlierPages('s-roll-1'), null, 'consumeEarlierPages removes one-shot preloaded snapshot')
+  primeEarlierPages('s-roll-2', [{ page: { items: [], cursor: undefined }, cursorUsed: undefined }])
   for (let i = 0; i < 10; i += 1) {
     primeEarlierPages(`s-evict-${i}`, [{ page: { items: [], cursor: undefined }, cursorUsed: undefined }])
   }
-  assert.equal(peekEarlierPages('s-roll-1'), null, 'LRU evicts oldest preloaded rollover entries')
+  assert.equal(peekEarlierPages('s-roll-2'), null, 'LRU evicts oldest preloaded rollover entries')
   assert.ok(peekEarlierPages('s-evict-9'))
+})
+
+test('LocalAgentMenuList keeps hook order stable across loading, empty, auto-expanded single CLI, and no-match search', () => {
+  const expanded = []
+  const baseProps = {
+    rosterModels: [],
+    current: 'ds/chat',
+    currentEngine: undefined,
+    query: '',
+    opening: 1,
+    readingRoute: '',
+    onExpand: route => expanded.push(route),
+    onPick: () => {},
+    refresh: () => {},
+  }
+  const view = mount(LocalAgentMenuList, { ...baseProps, agents: [], known: false, scanning: true })
+  view.rerender({ ...baseProps, agents: [], known: true, scanning: false })
+  view.rerender({
+    ...baseProps,
+    agents: [{ route: 'local-codex-cli', name: 'Codex CLI', signedIn: true }],
+    known: true,
+    scanning: false,
+  })
+  assert.deepEqual(expanded, ['local-codex-cli'], 'auto-expanded single CLI group probes its models')
+  view.rerender({
+    ...baseProps,
+    agents: [{ route: 'local-codex-cli', name: 'Codex CLI', signedIn: true }],
+    known: true,
+    scanning: false,
+    query: 'non-existent-cli',
+  })
+  view.rerender({
+    ...baseProps,
+    agents: [{ route: 'local-codex-cli', name: 'Codex CLI', signedIn: true }],
+    known: true,
+    scanning: false,
+    query: '',
+  })
+  view.unmount()
 })

@@ -24,6 +24,11 @@ export function peekEarlierPages(sessionId) {
   return entry.entries
 }
 
+export function consumeEarlierPages(sessionId) {
+  if (!sessionId) return
+  cache.delete(sessionId)
+}
+
 export function primeEarlierPage(sessionId, page) {
   if (!sessionId || !page) return
   primeEarlierPages(sessionId, [{ page, cursorUsed: undefined }])

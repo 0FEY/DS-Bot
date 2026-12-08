@@ -774,14 +774,19 @@ export function install(rt) {
         const collectTexts = entry.texts.length === 0
         const folder = rt.sessionFolder?.(agent.session)
         let opened = false
+        let bareHandoffSource
         for (const ev of activeEvents.slice(1)) {
           if (ev?.type === 'user/message') {
             const source = ev.data?.source
             if (source?.kind === SOURCE_KIND && (source.role === 'task-handoff' || source.silent === true || source.role === 'note' || source.role === 'cancelled' || source.role === 'stopped')) continue
             entry.hadUserMessage = true
             const bare = info => info?.handoff === true && info.resume !== true
-            if (!bare(source) && (source?.kind === 'user' || source?.kind === REPLY_KIND || source?.kind === 'schedule' || source?.kind === SOURCE_KIND)) {
+            if (bare(source)) {
+              if (!opened) bareHandoffSource = source
+            } else if (source?.kind === 'user' || source?.kind === REPLY_KIND || source?.kind === 'schedule' || source?.kind === SOURCE_KIND) {
               entry.opened = true
+              entry.answers = true
+              bareHandoffSource = undefined
               if (!opened) {
                 opened = true
                 if (source?.kind === SOURCE_KIND) {
@@ -823,6 +828,9 @@ export function install(rt) {
             if (said !== '' && said !== HANDOFF_ACK) entry.texts.push(absoluteLinks(said, folder))
           }
         }
+        if (!opened && bareHandoffSource !== undefined && entry.info === undefined) {
+          entry.info = bareHandoffSource
+        }
       } else {
         entry.turn = RECOVERED_TURN
         entry.opened = true
@@ -843,7 +851,7 @@ export function install(rt) {
           }
         }
       }
-      setActivity(sessionId, 'thinking')
+      if (!isQuietHandoff(entry)) setActivity(sessionId, 'thinking')
     }
     // Adopt subagents after their parent turns are hydrated so workId ownership links accurately.
     for (const { parentId, childId } of runningSubagents) {
@@ -1266,7 +1274,7 @@ export function install(rt) {
     const owner = rt.groupOwners.get(sessionId)
     const botId = owner?.botId ?? rt.chatOwners.get(sessionId)
     if (botId === undefined) return false
-    for (const job of rt.switchJobs()) {
+    for (const job of rt.switchJobs?.() ?? []) {
       if (isQuietEngineSwitch(job) && job.botId === botId && (job.roomId ?? undefined) === (owner?.roomId ?? undefined)) {
         return true
       }
@@ -1291,7 +1299,7 @@ export function install(rt) {
       const botId = owner?.botId ?? rt.chatOwners.get(id)
       if (botId !== undefined) merged[botId] ??= 'working'
     }
-    for (const job of rt.switchJobs()) {
+    for (const job of rt.switchJobs?.() ?? []) {
       if (isQuietEngineSwitch(job)) continue
       if (job.roomId === undefined) merged[job.botId] = 'thinking'
       else merged[job.botId ?? job.roomId] ??= 'thinking'
@@ -1342,7 +1350,7 @@ export function install(rt) {
       if (botId === undefined || bots[botId] !== undefined) continue
       bots[botId] = { ...sub, ...(owner ? { roomId: owner.roomId } : {}) }
     }
-    for (const job of rt.switchJobs()) {
+    for (const job of rt.switchJobs?.() ?? []) {
       if (job.botId === undefined || isQuietEngineSwitch(job)) continue
       const work = { since: job.since, switching: true, ...(job.folder === true ? { folder: true } : {}), ...(job.engine === true ? { engine: true } : {}), ...(job.roomId ? { roomId: job.roomId } : {}) }
       if (job.roomId === undefined) bots[job.botId] = work
@@ -1379,7 +1387,7 @@ export function install(rt) {
     for (const item of rt.activeRoomTasks?.() ?? []) {
       add(item.roomId, item.botId, { since: item.task.startedAt, tool: 'task', ...(item.task.title ? { note: item.task.title.slice(0, 120) } : {}) })
     }
-    for (const job of rt.switchJobs()) {
+    for (const job of rt.switchJobs?.() ?? []) {
       if (job.roomId !== undefined && !isQuietEngineSwitch(job)) add(job.roomId, job.botId, { since: job.since, switching: true, ...(job.folder === true ? { folder: true } : {}), ...(job.engine === true ? { engine: true } : {}), ...(job.botId === undefined ? { self: true } : {}) })
     }
     return rooms
