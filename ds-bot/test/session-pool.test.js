@@ -1954,7 +1954,7 @@ test('real DSH cold startup: heldBack automatically hands off to the new foregro
   assert.equal(calls(), 1, 'forwarded input must reach the model strictly once')
 })
 
-test('real DSH SessionPool distinguishes archived sessions (archived: true), retries transient disposal, and cold-recovers archived held input', async (t) => {
+test('real DSH SessionPool distinguishes archived sessions (archived: true), retries transient disposal, and cold-recovers archived held input', { timeout: 45_000 }, async (t) => {
   const { root, rt, teamDir, baseDir, home, seenPrompts } = await createRealDshHost(t, {
     idleUnloadMs: 60_000,
     beforeMount: host => host.provide('schedule', { catalog: async () => [], list: async () => [] }),
@@ -1963,7 +1963,7 @@ test('real DSH SessionPool distinguishes archived sessions (archived: true), ret
 
   const { sessionId: archivedSid } = await rt.createManagedSession({ cwd: teamDir })
   await root.workspaceRegistry.archiveSession(archivedSid, { stopActivity: true })
-  await settle(() => root.agents.get(archivedSid) === undefined, 5_000, 'archived session unloaded')
+  await settle(() => root.agents.get(archivedSid) === undefined, SETTLE_MS, 'archived session unloaded')
 
   await assert.rejects(
     rt.resolveAgent(archivedSid),
@@ -1992,7 +1992,7 @@ test('real DSH SessionPool distinguishes archived sessions (archived: true), ret
   try {
     await releaseEntered.promise
     assert.equal(rt.isSessionDisposing(racingSid), true)
-    resolvePromise = rt.resolveAgent(racingSid, { activationTimeoutMs: 5_000 })
+    resolvePromise = rt.resolveAgent(racingSid, { activationTimeoutMs: SETTLE_MS })
   } finally {
     rt.awaitSessionRelease = origAwaitRelease
     releaseGate.resolve()
@@ -2032,10 +2032,14 @@ test('real DSH SessionPool distinguishes archived sessions (archived: true), ret
     beforeMount: async host => {
       // Schedule attachment can start heldBack as soon as the runtime mounts.
       await host.workspaceRegistry.archiveSession(oldPartId)
-      using archived = await host.sessionQuery.observeSession(oldPartId, { projectionMode: 'all' })
-      assert.equal(archived.source, 'prepared')
-      const queued = archived.projections?.values?.inbox?.['next-turn'] ?? []
-      assert.deepEqual(queued.map(msg => msg.source?.transferId), ['tr-real-arch-1'], 'persisted inbox remains on disk after cold archive')
+      const archived = await host.sessionQuery.observeSession(oldPartId, { projectionMode: 'all' })
+      try {
+        assert.equal(archived.source, 'prepared')
+        const queued = archived.projections?.values?.inbox?.['next-turn'] ?? []
+        assert.deepEqual(queued.map(msg => msg.source?.transferId), ['tr-real-arch-1'], 'persisted inbox remains on disk after cold archive')
+      } finally {
+        archived?.[Symbol.dispose]?.()
+      }
       host.provide('schedule', { catalog: async () => [], list: async () => [] })
     },
   })
@@ -2049,7 +2053,7 @@ test('real DSH SessionPool distinguishes archived sessions (archived: true), ret
     ) || [...newAgent.inbox.nextTurn, ...newAgent.inbox.nextStep].some(
       msg => msg?.source?.transferId === 'tr-real-arch-1',
     ),
-    5_000,
+    SETTLE_MS,
     'queued input from archived source must be cold-read and forwarded to successor',
   )
   assert.ok(reopened.root.agents.get(oldPartId) === undefined, 'handoff must leave the archived source cold')
