@@ -7,7 +7,10 @@ import { lookOf, BotMark } from './mark.js'
 import { ModelMenu, modelOf } from './model-menu.js'
 import { AgentPresetMenu, useAgentPresets } from './agent-preset-menu.js'
 import { presetHint, presetState, presetUpdate } from './agent-preset.js'
-import { RunModeCard } from './agent-cards.js'
+import { EngineSwitchConfirm } from './agent-cards.js'
+import { botEngineOf } from './agent-routes.js'
+import { engineSwitchPatch } from './bot-draft.js'
+import { Collapse } from './ui/popover.js'
 import { WorkingFolders } from './folder-menu.js'
 import { BotSchedules } from './schedules.js'
 import { BotCapabilitiesCard } from './capability-settings.js'
@@ -37,6 +40,50 @@ function modelHint(bot, roster) {
   if (!shown.served && (roster.models ?? []).length > 0) return t('This model is not available now. Pick another one.')
   if (bot.appliedModel && bot.appliedModel === bot.model) return ''
   return t('Applies from the next message.')
+}
+
+// Unified Model & local-agent card in Bot settings: same-engine picks apply immediately;
+// cross-engine picks open an inline confirmation directly beneath the row.
+export function RunModeCard({ bot, roster, actions, run, Card: CardBox = Card, disabled = false, hint }) {
+  const [staged, setStaged] = useState(null)
+  const [confirming, setConfirming] = useState(false)
+  const confirmGenRef = useRef(0)
+  const currentEngine = botEngineOf(bot)
+  const engineName = currentEngine === undefined
+    ? t('Built-in engine')
+    : ((roster?.models ?? []).find(model => model.provider === currentEngine)?.providerName ?? currentEngine)
+  useEffect(() => {
+    confirmGenRef.current += 1
+    setStaged(null)
+    setConfirming(false)
+    return () => { confirmGenRef.current += 1 }
+  }, [bot.id, currentEngine])
+  const confirm = () => {
+    if (!staged || confirming || disabled) return
+    const mine = ++confirmGenRef.current
+    setConfirming(true)
+    void Promise.resolve()
+      .then(() => run(actions.updateBot(bot.id, engineSwitchPatch(bot, staged.target))))
+      .catch(() => false)
+      .then((done) => { if (confirmGenRef.current === mine && done !== false) setStaged(null) })
+      .finally(() => { if (confirmGenRef.current === mine) setConfirming(false) })
+  }
+  const open = staged !== null
+  return h(CardBox, { title: t('Model') },
+    h('div', { className: 'bt-set-row bt-bs-row' },
+      h('span', { className: 'bt-set-copy' },
+        h('span', { className: 'bt-bs-label' }, engineName),
+        hint ? h('span', { className: 'bt-set-hint' }, hint) : null),
+      h(ModelMenu, {
+        bot, roster, actions, run, disabled: disabled || confirming, allowEngineSwitch: true,
+        onStageEngineSwitch: next => { if (!confirming) setStaged(next ?? null) },
+      })),
+    h(Collapse, { open },
+      open ? h('div', { className: 'bt-runmode' },
+        h(EngineSwitchConfirm, {
+          bot, roster, target: staged.target, agent: staged.agent, busy: confirming,
+          onConfirm: confirm, onCancel: () => setStaged(null),
+        })) : null))
 }
 
 // The selection ring of a picker cell follows the shape: a 1px line 3px outside it.
@@ -204,11 +251,8 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
     h(Card, { title: t('Profile') },
       h(Row, { label: t('Name') }, h(InlineText, { label: t('Name'), value: bot.name, placeholder: 'Bob', required: true, maxLength: 40, disabled: readOnly, onSave: name => save({ name }) })),
       h(Row, { label: t('Label'), hint: t('Optional. Shown under the name.') }, h(InlineText, { label: t('Label'), value: bot.role, placeholder: t('Research, admin…'), maxLength: 24, disabled: readOnly, onSave: role => save({ role }) }))),
-    h(RunModeCard, { bot, roster, actions, run, Card, disabled: readOnly },
-      h('div', { className: 'bt-set-row bt-bs-row' },
-        h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Model')), modelNote ? h('span', { className: 'bt-set-hint' }, modelNote) : null),
-        h(ModelMenu, { bot, roster, actions, run, disabled: readOnly }))),
-    !bot.engine ? h(Card, { title: t('Agent preset') },
+    h(RunModeCard, { bot, roster, actions, run, Card, disabled: readOnly, hint: modelNote }),
+    !botEngineOf(bot) ? h(Card, { title: t('Agent preset') },
       h('div', { className: 'bt-set-row bt-bs-row' },
         h('span', { className: 'bt-set-copy' },
           h('span', { className: 'bt-bs-label' }, t('Agent preset')),
