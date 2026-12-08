@@ -636,6 +636,46 @@ test('secrets.js deterministic barriers: own in-flight rename skips false reload
   assert.equal(envAfterReacquire.DSH_SECRET_REVOKED_KEY, undefined, 'revoked key must not leak after failed in-flight write and lock reacquisition')
   assert.equal(rt2.secretsView().some(item => item.name === 'REVOKED_KEY'), false)
   assert.equal(rt2.secretsView().some(item => item.name === 'KEPT_KEY'), true)
+
+  // Case 4: Another host revokes KEPT_KEY and this host reloads that revocation via onStoreSync()
+  // WHILE an in-flight secret-set on KEPT_KEY is still running and subsequently fails. The failed
+  // write's rollback must NOT resurrect KEPT_KEY into memory over the newer disk reload.
+  let triggerSyncAndFail = false
+  let assertCount4 = 0
+  const origAssert2 = rt2.assertTeamWriteLease
+  rt2.assertTeamWriteLease = () => {
+    assertCount4 += 1
+    if (triggerSyncAndFail && assertCount4 === 3) {
+      triggerSyncAndFail = false
+      readOnly2 = 'Another host'
+      const tmp = `${secretsPath2}.rev4.${Date.now()}.tmp`
+      writeFileSync(tmp, JSON.stringify({
+        version: 1,
+        secrets: [
+          { name: 'SURVIVOR_KEY', value: 'survivor-value-7777', purpose: 'surv', scope: 'all', createdAt: 5, updatedAt: 5 },
+        ],
+      }, null, 2))
+      fs.renameSync(tmp, secretsPath2)
+      rt2.onStoreSync()
+      throw Object.assign(new Error('lease lost after reload'), { code: 'ELOCKLOST' })
+    }
+    return origAssert2()
+  }
+  triggerSyncAndFail = true
+  failOnAssertCall = 0
+  await assert.rejects(
+    rt2.secretEndpoint('secret-set', { name: 'KEPT_KEY', value: 'attempted-update-9999' }),
+    /lease lost after reload/,
+  )
+  assert.equal(rt2.secretsView().some(item => item.name === 'KEPT_KEY'), false, 'rollback must not resurrect externally revoked KEPT_KEY')
+  assert.equal(rt2.secretsView().some(item => item.name === 'SURVIVOR_KEY'), true)
+  readOnly2 = undefined
+  const envAfterRollback = shellEnv2.resolve({
+    agent: { id: 'a' },
+    arguments: { command: 'echo $DSH_SECRET_KEPT_KEY $DSH_SECRET_SURVIVOR_KEY' },
+  })
+  assert.equal(envAfterRollback.DSH_SECRET_KEPT_KEY, undefined)
+  assert.equal(envAfterRollback.DSH_SECRET_SURVIVOR_KEY, 'survivor-value-7777')
 })
 
 test('channel.js forwards AbortSignal to computerEndpoint and bounds staged images with cleanup on dispose', async (t) => {

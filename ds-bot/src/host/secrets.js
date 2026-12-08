@@ -534,6 +534,7 @@ export function install(rt) {
   let seenStamp = ''
   let inFlightCommitIdentity = ''
   let syncPending = false
+  let reloadGeneration = 0
   const statOf = (target) => {
     try {
       const { dev, ino, ctimeMs, mtimeMs, size } = statSync(target)
@@ -677,6 +678,7 @@ export function install(rt) {
   // Synchronous on purpose: a shell resolves its environment without an await, so the
   // map must be full before the first resolve after a start reads it.
   const readSecretsSync = ({ declare = true } = {}) => {
+    reloadGeneration += 1
     loadedReadOnly = readOnlyNow()
     syncPending = false
     let contents
@@ -1288,16 +1290,21 @@ export function install(rt) {
     if (typeof previous?.value === 'string' && previous.value.length >= MIN_VALUE) {
       writingPreviousPlaintext = { name, value: previous.value }
     }
+    const attempted = secrets.get(name)
+    const genBefore = reloadGeneration
     try {
       rebuildRedactor()
       await persist()
     } catch (error) {
-      groupTombstones = priorTombstones
-      const attempted = secrets.get(name)
       if (attempted !== previous && attempted?.kind === 'external') retireSecretValue(attempted)
       else if (attempted?.value !== previous?.value) trackEphemeralPlaintext(attempted?.value, name)
-      if (previous === undefined) secrets.delete(name)
-      else secrets.set(name, previous)
+      // Only restore pre-write memory if no newer disk state was loaded while persist() was in flight;
+      // otherwise rollback would resurrect a key another host already revoked.
+      if (reloadGeneration === genBefore) {
+        groupTombstones = priorTombstones
+        if (previous === undefined) secrets.delete(name)
+        else secrets.set(name, previous)
+      }
       throw error
     } finally {
       writingPreviousPlaintext = undefined
@@ -1546,6 +1553,7 @@ export function install(rt) {
       store.locked = false
       store.reason = null
       let persisted = false
+      const genBefore = reloadGeneration
       try {
         await persist()
         persisted = true
@@ -1554,8 +1562,10 @@ export function install(rt) {
         if (persisted) {
           await secretRefs.rekeyRefs({ fromPassphrase: passphrase, toPassphrase: null }).catch(() => {})
         }
-        Object.assign(store, previous)
-        if (persisted) await persist().catch(() => {})
+        if (reloadGeneration === genBefore) {
+          Object.assign(store, previous)
+          if (persisted) await persist().catch(() => {})
+        }
         throw error
       }
       changed()
@@ -1583,6 +1593,7 @@ export function install(rt) {
       // decrypted so concurrent consumeRef calls never hit SECRET_STORE_LOCKED.
       store.passphrase = passphrase
       let persisted = false
+      const genBefore = reloadGeneration
       try {
         await persist()
         persisted = true
@@ -1591,11 +1602,13 @@ export function install(rt) {
         if (persisted) {
           await secretRefs.rekeyRefs({ fromPassphrase: null, toPassphrase: passphrase }).catch(() => {})
         }
-        Object.assign(store, previous)
-        groupTombstones = priorTombstones
-        secrets.clear()
-        for (const secret of before) secrets.set(secret.name, secret)
-        if (persisted) await persist().catch(() => {})
+        if (reloadGeneration === genBefore) {
+          Object.assign(store, previous)
+          groupTombstones = priorTombstones
+          secrets.clear()
+          for (const secret of before) secrets.set(secret.name, secret)
+          if (persisted) await persist().catch(() => {})
+        }
         changed()
         throw error
       }
@@ -1872,11 +1885,12 @@ export function install(rt) {
 
   async function replaceGroupTombstones(transform) {
     const before = groupTombstones
+    const genBefore = reloadGeneration
     groupTombstones = before.map(transform).filter(entry => entry.bots.length > 0 || entry.rooms?.length > 0)
     try {
       await persist()
     } catch (error) {
-      groupTombstones = before
+      if (reloadGeneration === genBefore) groupTombstones = before
       throw error
     }
   }
