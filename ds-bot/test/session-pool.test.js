@@ -2029,12 +2029,16 @@ test('real DSH SessionPool distinguishes archived sessions (archived: true), ret
   const reopened = await createRealDshHost(t, {
     existingHome: snapshotHome,
     existingRootDir: snapshotDir,
-    beforeMount: host => host.provide('schedule', { catalog: async () => [], list: async () => [] }),
+    beforeMount: async host => {
+      // Schedule attachment can start heldBack as soon as the runtime mounts.
+      await host.workspaceRegistry.archiveSession(oldPartId)
+      using archived = await host.sessionQuery.observeSession(oldPartId, { projectionMode: 'all' })
+      assert.equal(archived.source, 'prepared')
+      const queued = archived.projections?.values?.inbox?.['next-turn'] ?? []
+      assert.deepEqual(queued.map(msg => msg.source?.transferId), ['tr-real-arch-1'], 'persisted inbox remains on disk after cold archive')
+      host.provide('schedule', { catalog: async () => [], list: async () => [] })
+    },
   })
-  await reopened.root.workspaceRegistry.archiveSession(oldPartId)
-  assert.equal(reopened.root.agents.get(oldPartId), undefined)
-  const archivedCold = await reopened.rt.readSessionInbox(oldPartId, { allowHydration: false })
-  assert.equal(archivedCold?.nextTurn?.length, 1, 'persisted inbox remains on disk after cold archive')
 
   await reopened.rt.heldBack()
   assert.equal(reopened.rt.state.switching[oldPartId], undefined, 'archived source switching record must settle after cold forward')
@@ -2048,4 +2052,5 @@ test('real DSH SessionPool distinguishes archived sessions (archived: true), ret
     5_000,
     'queued input from archived source must be cold-read and forwarded to successor',
   )
+  assert.ok(reopened.root.agents.get(oldPartId) === undefined, 'handoff must leave the archived source cold')
 })
