@@ -76,6 +76,22 @@ export const isLocalRoute = ref => badgeOf(String(ref ?? '').split('/')[0]) !== 
 
 export const routeOf = ref => String(ref ?? '').split('/')[0]
 
+// The engine route a model ref runs on: the CLI route for a local agent, or undefined
+// for DS Bot's built-in model loop.
+export const engineOfRef = ref => (isLocalRoute(ref) ? routeOf(ref) : undefined)
+
+export function botEngineOf(bot) {
+  if (typeof bot?.engine === 'string' && bot.engine !== '' && bot.engine !== 'dsh') return bot.engine
+  return engineOfRef(bot?.model ?? bot?.appliedModel)
+}
+
+// True when picking `targetRef` moves `bot` between built-in models and a local CLI,
+// or from one local CLI to another.
+export function isEngineSwitch(bot, targetRef) {
+  if (!targetRef) return false
+  return botEngineOf(bot) !== engineOfRef(targetRef)
+}
+
 // The models a pick can go to from `ref`: a local agent lists only its own, and
 // everything else lists DS Bot's models. What a Bot runs on changes in its settings.
 export function modelsFor(models, ref) {
