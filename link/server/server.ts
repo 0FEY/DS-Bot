@@ -51,7 +51,8 @@ function validateSocketPath(socketPath: string): void {
   try {
     parsedPathname = new URL(`ws+unix://${expectedPathname}`).pathname
   } catch { /* fall through to validation error */ }
-  if (!isAbsolute(socketPath) || socketPath.includes(':') || parsedPathname !== expectedPathname) {
+  const unencodedPath = /^[A-Za-z0-9\-._~!$&'()*+,;=@/]+$/.test(socketPath)
+  if (!isAbsolute(socketPath) || socketPath.includes(':') || !unencodedPath || parsedPathname !== expectedPathname) {
     throw new Error(`Invalid Unix socket path "${socketPath}": must be absolute, contain no ":", and require no URL percent-encoding.`)
   }
 }
