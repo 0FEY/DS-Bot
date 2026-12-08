@@ -42,9 +42,17 @@ const roomRule = () => {
   return room.rule
 }
 
-const margin = (side, width, style) => {
+const writeMargin = (side, width, style) => {
   if (width === null) style.removeProperty(`margin-${side}`)
   else style.setProperty(`margin-${side}`, `${width}px`, 'important')
+  if (side === 'left') {
+    if (width === null) style.removeProperty('--bt-chat-left')
+    else style.setProperty('--bt-chat-left', `${width}px`)
+  }
+}
+
+const margin = (side, width, style) => {
+  writeMargin(side, width, style)
   // A host skin can give the grid item width:100%. That width plus our margins
   // exceeds its track. Own the width until both margin overrides are released,
   // including an explicit zero used while our column is hidden.
@@ -63,6 +71,7 @@ export const chatRoom = {
     if (typeof document === 'undefined') return
     document.documentElement.style.setProperty('--bt-left-inset', `${Math.max(0, Math.round(width))}px`)
   },
+  setColumnLeft(column, width) { writeMargin('left', width, column.style) },
   /** While on, a margin change lands at once instead of gliding. */
   hold(on) {
     cancelAnimationFrame(roomHold)

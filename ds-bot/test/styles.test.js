@@ -212,6 +212,14 @@ test('the tools toolbar keeps its own stacking context for the hover bridge', ()
   assert.match(css, /\.bt-tools::after\{[^}]*z-index:-1/)
 })
 
+test('message hover bridges stay within the active gutter and the flat gap', () => {
+  const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
+  assert.match(css, /\.bt-msg:is\(:hover,:has\(\+\.bt-utime:hover\)\):not\(\.bt-exchange \*\)>\.bt-msg-line:has\(>\.bt-tools\)::after\{[^}]*inset:0 auto 0 100%;width:82px/)
+  assert.match(css, /\.bt-astack>\.bt-msg:has\(\+\.bt-utime:hover\)>\.bt-msg-line>\.bt-tools\{opacity:1;visibility:visible\}/)
+  assert.match(css, /\.bt-tools::after\{[^}]*inset:-2px 0 auto;height:2px;z-index:-1/)
+  assert.match(css, /@media \(hover:hover\)\{[^}]*body\[data-bt-layout=flat\] \.bt-tools::after\{content:""\}/)
+})
+
 test('the flat toolbar hangs below reactions instead of covering them', () => {
   const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
   assert.match(css, /body\[data-bt-layout=flat\] \.bt-msg\{position:relative\}/)
@@ -274,6 +282,19 @@ test('the panel strip and strip-less drawer top rows carry the shell window drag
   assert.match(pane, /className: 'bt-ptabs'[^}]*'data-window-drag': true/)
   assert.match(drawer, /className: 'bt-drawer-top'[^}]*'data-window-drag': !hasStrip \|\| undefined/)
   assert.match(drawer, /className: 'bt-subhead'[^}]*'data-window-drag': !hasStrip \|\| undefined/)
+})
+
+test('DSH Go drawer reserves the host chrome around Settings, the sidebar and the chat header', async () => {
+  const { module } = bench([])
+  const { botOwnCss, SHELL_CSS } = module.exports
+  const { DSH_SHELL_CSS, DSH_CONVERSATION_CSS } = await import('../src/client/styles-dsh.js')
+  for (const css of [SHELL_CSS, botOwnCss(SHELL_CSS)]) {
+    assert.match(css, /:root\[data-dsh-app-layout="drawer"\] \.bt-settings-layer\{top:max\(var\(--bt-chrome-top,0px\),var\(--dsh-app-inset-top,0px\),env\(safe-area-inset-top,0px\)\);bottom:max\(var\(--dsh-app-inset-bottom,0px\),env\(safe-area-inset-bottom,0px\)\)\}/)
+    assert.match(css, /:root\[data-dsh-app-layout="drawer"\] \.bt-settings\{width:100%;height:100%\}/)
+    assert.match(css, /:root\[data-dsh-app-layout="drawer"\] \.bt-ov-search\{flex-shrink:0\}/)
+  }
+  assert.match(DSH_SHELL_CSS, /:root\[data-dsh-app-layout="drawer"\] \.bt-leftcol\{--bt-lc-clear:max\(var\(--dsh-app-inset-top,0px\),env\(safe-area-inset-top,0px\)\)\}/)
+  assert.match(DSH_CONVERSATION_CSS, /:root\[data-dsh-app-layout="drawer"\] header\[class\*="_header"\]:has\(\.bt-head\)\{padding-left:max\(0px,calc\(var\(--dsh-app-lead,0px\) - var\(--bt-chat-left,0px\)\)\)!important\}/)
 })
 
 test('dsh-mobile conversation header is opaque and catches hits without altering desktop', async () => {

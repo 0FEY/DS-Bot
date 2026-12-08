@@ -69,6 +69,51 @@ export function expandCapabilityNames(capabilities, library) {
   return expanded
 }
 
+// Saved items shadow a built-in of the same name, so an older saved capability keeps working;
+// a built-in pack then leaves that name out instead of loading the saved item in its place.
+export function mergeCapabilityLibrary(savedItems) {
+  const saved = savedItems ?? {}
+  const merged = { ...BUILTIN_CAPABILITIES, ...saved }
+  for (const item of Object.values(BUILTIN_CAPABILITIES)) {
+    if (item.kind !== 'pack' || Object.hasOwn(saved, item.name) || !item.items.some(child => Object.hasOwn(saved, child))) continue
+    merged[item.name] = { ...item, items: item.items.filter(child => !Object.hasOwn(saved, child)) }
+  }
+  return merged
+}
+
+// The edit-permission rules as pure functions so `editCheck` inside `install` and the
+// learning review share one source of truth and cannot drift: when a skill's update
+// proposal passes review but the write here refuses it, the approval card can never be
+// settled and blocks every later pass for that Bot (#3294).
+// Whether Bots other than `botId` use the capability: attached directly, or through a
+// pack they hold that references it. `library` is the merged built-in and saved map.
+export const capabilityUsedByOthers = ({ bots, library }, name, botId) => Object.values(bots ?? {}).some(bot => bot.id !== botId
+  && [...(bot.capabilities ?? []), ...(bot.packs ?? [])].some((attached) => {
+    const item = own(library, attached)
+    return attached === name || (item?.kind === 'pack' && (item.items ?? []).includes(name))
+  }))
+// Why `botId` cannot change or delete `item`: 'missing' when absent, 'builtin' for
+// read-only built-ins, 'creator' when only its creator or a Main Bot may, or 'shared'
+// when another Bot uses it, so only a Main Bot may. undefined means edit is allowed.
+export const capabilityEditBlocker = ({ isMain, bots, library }, item, botId) => {
+  if (!item) return 'missing'
+  if (item.builtin === true) return 'builtin'
+  if (isMain(botId)) return undefined
+  if (typeof botId !== 'string' || botId === '' || item.createdBy !== botId) return 'creator'
+  if (capabilityUsedByOthers({ bots, library }, item.name, botId)) return 'shared'
+  return undefined
+}
+// The same permission `editCheck` + `builtinOnly` enforce at write time, as a pure
+// check the learning review asks before proposing an update a Bot could never approve (#3294).
+export const canBotEditCapability = ({ isMain, bots, savedItems }, name, botId) => {
+  const key = String(name ?? '')
+  const saved = savedItems ?? {}
+  if (Object.hasOwn(BUILTIN_CAPABILITIES, key) && !Object.hasOwn(saved, key)) return false
+  const item = own(saved, key)
+  if (item === undefined) return false
+  return capabilityEditBlocker({ isMain, bots, library: mergeCapabilityLibrary(saved) }, item, botId) === undefined
+}
+
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 const strings = value => {
   if (value === undefined) return []
@@ -102,17 +147,7 @@ export function install(rt) {
   let loadingSecrets = 0
   let stopped = false
 
-  // Saved items shadow a built-in of the same name, so an older saved capability keeps working;
-  // a built-in pack then leaves that name out instead of loading the saved item in its place.
-  const library = () => {
-    const saved = state.capabilities?.items ?? {}
-    const merged = { ...BUILTIN_CAPABILITIES, ...saved }
-    for (const item of Object.values(BUILTIN_CAPABILITIES)) {
-      if (item.kind !== 'pack' || Object.hasOwn(saved, item.name) || !item.items.some(child => Object.hasOwn(saved, child))) continue
-      merged[item.name] = { ...item, items: item.items.filter(child => !Object.hasOwn(saved, child)) }
-    }
-    return merged
-  }
+  const library = () => mergeCapabilityLibrary(state.capabilities?.items)
   const builtinOnly = name => Object.hasOwn(BUILTIN_CAPABILITIES, name) && !Object.hasOwn(state.capabilities?.items ?? {}, name)
   const catalogOnlyIn = names => [...names].filter(builtinOnly)
   // One mutation at a time: every writer snapshots state, awaits a save and
@@ -169,16 +204,13 @@ export function install(rt) {
     const readOnly = rt.readOnly()
     if (readOnly !== undefined) throw new Error(readOnly)
   }
-  const allowedToEdit = (item, botId) => rt.isMain(botId) || item.createdBy === botId
-  const usedByOthers = (name, botId) => Object.values(state.bots).some(bot => bot.id !== botId
-    && [...(bot.capabilities ?? []), ...(bot.packs ?? [])].some((attached) => {
-      const item = own(library(), attached)
-      return attached === name || (item?.kind === 'pack' && (item.items ?? []).includes(name))
-    }))
+  const usedByOthers = (name, botId) => capabilityUsedByOthers({ bots: state.bots, library: library() }, name, botId)
+  const editBlocker = (item, botId) => capabilityEditBlocker({ isMain: id => rt.isMain(id), bots: state.bots, library: library() }, item, botId)
   // A creator that is not a Main Bot could otherwise rewrite what a Main Bot runs.
   const editCheck = (item, botId, verb) => {
-    if (!allowedToEdit(item, botId)) throw new Error(`Only ${item.createdBy ? 'its creator or a Main Bot' : 'a Main Bot'} can ${verb} ${item.name}.`)
-    if (!rt.isMain(botId) && usedByOthers(item.name, botId)) throw new Error(`Another Bot uses ${item.name}, so only a Main Bot can ${verb} it.`)
+    const blocker = editBlocker(item, botId)
+    if (blocker === 'creator') throw new Error(`Only ${item.createdBy ? 'its creator or a Main Bot' : 'a Main Bot'} can ${verb} ${item.name}.`)
+    if (blocker === 'shared') throw new Error(`Another Bot uses ${item.name}, so only a Main Bot can ${verb} it.`)
   }
   const buildItemInput = (body, { botId, ui }) => {
     const name = validateCapabilityName(body.name)

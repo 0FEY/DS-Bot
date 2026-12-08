@@ -867,7 +867,9 @@ export function install(rt) {
     }
     const src = message?.source
     if (src?.kind === SOURCE_KIND && src.role === 'post') {
-      rt.roomRelayDiscarded?.(src, agent?.id ?? agent?.session?.id)
+      if (!rt.isMovingInboxMessage?.(message.id)) {
+        rt.roomRelayDiscarded?.(src, agent?.id ?? agent?.session?.id)
+      }
       return
     }
     if (src?.kind === SOURCE_KIND && src.role === 'room' && typeof src.exchangeId === 'string' && src.exchangeId !== '' && !rt.isMovingInboxMessage?.(message.id)) {

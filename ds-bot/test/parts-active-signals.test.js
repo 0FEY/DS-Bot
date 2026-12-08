@@ -707,3 +707,21 @@ test('deferred idle switch after non-empty checkpoint above check line survives 
   assert.equal(stewardCalls, 1, 'steward runs once live activity clears without waiting for C/4 growth')
   assert.equal(switchesStarted, 1, 'deferred idle switch proceeds immediately after wait resolves')
 })
+
+test('steward LLM error preserves failure.code and failure.status for diagnostics and telemetry', async () => {
+  const host = buildActiveSignalsHost({ tokens: 38_000 })
+  const warnings = []
+  host.rt.warn = (...args) => warnings.push(args)
+  host.rt.assembleLlm = async () => ({
+    finish: { kind: 'error', failure: { code: 'RATE_LIMIT', status: 429, message: 'Too many requests' } },
+    blocks: () => [],
+  })
+
+  await host.triggerIdle()
+  const stewardWarn = warnings.find(args => typeof args[0] === 'string' && args[0].includes('steward'))
+  assert.ok(stewardWarn, 'expected steward failure warning')
+  const err = stewardWarn.find(arg => arg instanceof Error)
+  assert.ok(err, 'expected Error argument in steward warning')
+  assert.equal(err.code, 'RATE_LIMIT')
+  assert.equal(err.status, 429)
+})

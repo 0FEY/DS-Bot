@@ -7,11 +7,20 @@ import { test } from 'node:test'
 import { isComputerHandoff } from '../../../ds-bot/src/shared/mark-states.js'
 import type { Bot, TeamState } from '../connection.ts'
 import { runningActivityOf, workPhrase } from '../ui/phrases.ts'
-import { botMarkState, botPreviewKind, botRunning, hasUnreadBotReply, isTopBlockInView, mergeTeamState, ownWorkOf, shouldCelebrateSettle, workMarkState } from './mark-state.ts'
+import { botMarkState, botPreviewKind, botRunning, directChatBlock, hasUnreadBotReply, isTopBlockInView, mergeTeamState, ownWorkOf, shouldCelebrateSettle, workMarkState } from './mark-state.ts'
 
 const reviewer = { id: 'reviewer', name: 'Reviewer', sessionId: 'reviewer-p2' } as Bot
 const team = (extra: Record<string, unknown>) => ({ bots: [reviewer], ...extra }) as unknown as TeamState
 const approval = (extra: Record<string, unknown>) => ({ id: 'a1', sessionId: 'reviewer-p2', botId: 'reviewer', tool: 'run_command', reason: 'rm', ...extra })
+
+test('a group-origin block does not mark the private Bot chat as failed', () => {
+  const group = { ...reviewer, blocked: { code: 'AUTH', roomId: 'desk', sessionId: 'desk-reviewer' } }
+  const direct = { ...reviewer, blocked: { code: 'AUTH' } }
+  assert.equal(directChatBlock(group), undefined)
+  assert.equal(directChatBlock(direct), direct.blocked)
+  assert.equal(botMarkState(team({}), group), 'idle')
+  assert.equal(botMarkState(team({}), direct), 'failed')
+})
 
 test('a running Bot shows what the computer says it does', () => {
   for (const word of ['thinking', 'searching', 'working', 'sending']) {

@@ -9,6 +9,49 @@ Design doc: [docs/plans/2026-11-30-cloud-auth.md](../docs/plans/2026-11-30-cloud
 - Signs users in with **Google** (`openid email profile`), **GitHub** (`read:user user:email`, separate from the GitHub connector app), or **Zhihu** (pluggable OAuth 2.0 adapter with nullable email).
 - Uses PKCE (`S256`) and one-time authorization codes for desktop loopback (`http://127.0.0.1:<port>/callback`), mobile deep links (`dsbot://auth/callback`), and allowlisted web remote origins.
 - Issues short-lived **Ed25519 (`EdDSA`) JWT** access tokens verified locally by `link/server` via `/.well-known/jwks.json`, plus rotating refresh tokens stored hashed in D1 with replay-family revocation.
+- Exposes a standard **OAuth 2.0 / OIDC Identity Provider** so external services can offer "Sign in with DS Bot":
+  - `GET /.well-known/openid-configuration` (and `/.well-known/oauth-authorization-server`)
+  - `GET /oauth2/authorize` & `POST /oauth2/authorize` (sign-in chooser + consent page, CSRF- and clickjacking-protected)
+  - `POST /oauth2/token` (`authorization_code` grant with `client_secret_basic`, `client_secret_post`, or public `none` + mandatory PKCE `S256`)
+  - `GET /oauth2/userinfo` & `POST /oauth2/userinfo` (returns `sub` plus scope-filtered `name`, `picture`, `email`, `email_verified`)
+
+## Registering an OAuth 2.0 / OIDC Client
+
+Clients can be registered either via the `OAUTH_CLIENTS_JSON` Worker secret (quickest) or in the D1 `oauth_clients` table (DB rows take precedence, and setting `disabled_at` in D1 revokes a client immediately).
+
+1. Generate a high-entropy `client_secret` and its SHA-256 hash:
+
+   ```sh
+   node -e 'import("node:crypto").then(c => { const s = "dsb_sec_" + c.randomBytes(24).toString("base64url"); console.log({ client_secret: s, client_secret_hash: "sha256:" + c.createHash("sha256").update(s).digest("hex") }) })'
+   ```
+
+2. Store the client config in `OAUTH_CLIENTS_JSON` (never commit secrets):
+
+   ```sh
+   wrangler secret put OAUTH_CLIENTS_JSON
+   ```
+
+   Example JSON payload:
+
+   ```json
+   [
+     {
+       "client_id": "partner-app",
+       "client_secret_hash": "sha256:<64-hex-digest>",
+       "name": "Partner App",
+       "redirect_uris": ["https://partner.example/api/v1/auth/oauth/dsbot/callback"],
+       "allowed_scopes": ["openid", "profile", "email"],
+       "token_endpoint_auth_method": "client_secret",
+       "auto_approve": false
+     }
+   ]
+   ```
+
+   Supported `token_endpoint_auth_method` values: `"client_secret"` (accepts either HTTP Basic or POST body), `"client_secret_basic"`, `"client_secret_post"`, or `"none"` (public client, requires PKCE `S256`).
+
+   > **Security note**: Keep `"auto_approve": false` for all external/third-party clients. Only enable `"auto_approve": true` for trusted first-party clients, as it skips the consent screen for any signed-in user visiting an authorization link. Always set `AUTH_ISSUER` explicitly in production (do not rely on the request host fallback). OAuth access tokens (`at+jwt`) are stateless JWTs valid for 1 hour until expiry; disabling a client in D1 `oauth_clients` revokes its `/oauth2/userinfo` access immediately.
+
+3. Hand the partner the `client_id`, plain `client_secret`, and discovery URL (`https://auth.dsbot.app/.well-known/openid-configuration`). Partners MUST key accounts on the immutable `sub` claim (not `email`, which may be absent for providers such as Zhihu).
 
 ## Test
 
@@ -41,5 +84,6 @@ npm test
 
 5. Deploy with `wrangler deploy`.
 6. **Production rate-limiting contract (required)**: In addition to the Worker's built-in per-isolate write quota (`AUTH_RATE_LIMIT_MAX`, default `120` requests/min per IP per write group), configure Cloudflare edge Rate Limiting rules for `auth.dsbot.app`:
-   - `GET /v1/oauth/*/start` and `GET /oauth/*/callback`: e.g. 30 requests / minute per IP.
-   - `POST /v1/token` and `POST /v1/logout`: e.g. 60 requests / minute per IP.
+   - `GET /v1/oauth/*/start`, `GET /oauth2/login/*`, and `GET /oauth/*/callback`: e.g. 30 requests / minute per IP.
+   - `GET /oauth2/authorize` and `POST /oauth2/authorize`: e.g. 30 requests / minute per IP.
+   - `POST /v1/token`, `POST /oauth2/token`, and `POST /v1/logout`: e.g. 60 requests / minute per IP.

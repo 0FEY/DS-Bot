@@ -133,6 +133,7 @@ const EAGER_CSS_SPECS = [
   ['feedback.js', ['FEEDBACK_CSS']],
   ['privacy-page.js', ['PRIVACY_CSS']],
   ['member-status.js', ['MEMBER_CSS']],
+  ['group-activity.js', ['GROUP_ACTIVITY_CSS']],
   ['approval-card.js', ['APPROVAL_CARD_CSS']],
 ]
 

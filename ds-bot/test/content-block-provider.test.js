@@ -5,8 +5,84 @@ import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm'
 import * as PiAi from '@deepseek-ai/dsh-llm-pi-ai'
-import { isContentModerationFailure } from '../src/host/overload.js'
+import { isContentModerationFailure, normalizeFailureCode } from '../src/host/overload.js'
 import { turnFailure } from '../src/host/turns.js'
+
+const claudeApiError = "API Error: Opus 4.6 can't help with this. Start a new session to continue."
+const claudePolicyUrl = 'https://www.anthropic.com/legal/aup'
+
+for (const [name, message] of [
+  ['Claude Code refusal with a policy link on a following line', [claudeApiError, '', `Send feedback with /feedback or learn more: ${claudePolicyUrl}`].join('\n')],
+  ['Claude Code refusal with an inline policy link', `${claudeApiError} Learn more: ${claudePolicyUrl}`],
+  ['older Claude Code refusal', `Claude Code is unable to respond to this request, which appears to violate our Usage Policy (${claudePolicyUrl}).`],
+  ['older refusal with a content or safety policy variant', 'Unable to respond to this request, which appears to violate the Safety Policy.'],
+  ['input rejected due to a policy violation', 'Input blocked due to a violation of our usage policy.'],
+  ['request refused due to a policy violation without an article', 'This request was refused due to violation of the acceptable use policy.'],
+]) {
+  test(`local CLI classifies ${name} as a content block`, () => {
+    const error = { code: 'LOCAL_AGENT_ERROR', message }
+    assert.equal(turnFailure(error).code, 'INPUT_CONTENT_BLOCKED')
+    assert.equal(isContentModerationFailure(error), true)
+  })
+}
+
+test('local CLI policy refusals report input blocks without matching ordinary CLI errors', () => {
+  const local = error => ({ code: 'LOCAL_AGENT_ERROR', ...error })
+  for (const error of [
+    { message: 'This content was flagged for possible safety risk.' },
+    { message: 'API Error: Your request was rejected as a result of our safety system.' },
+    { message: 'Input refused due to the content moderation policy.' },
+    { message: 'This request violates our acceptable use policy.' },
+    { message: '该输入因内容安全策略被拒绝。' },
+    { providerCode: 'usage_policy_violation' },
+    { errorCode: 'content_filter' },
+    { type: 'safety_violation' },
+    { error: { type: 'moderation_blocked' } },
+    { message: 'HTTP 400: {"error":{"code":"data_inspection_failed"}}' },
+  ]) {
+    assert.equal(turnFailure(local(error)).code, 'INPUT_CONTENT_BLOCKED', JSON.stringify(error))
+    assert.equal(isContentModerationFailure(local(error)), true)
+  }
+  for (const error of [
+    { message: 'Process crashed with a runtime exception' },
+    { message: "API Error: helper can't help with this." },
+    { message: claudeApiError },
+    { message: `${claudeApiError} Learn more: https://www.anthropic.com/legal/aup-preview` },
+    { message: `Process crashed with a runtime exception\nAssertionError: expected '${claudeApiError} ${claudePolicyUrl}'\n    at test (example.js:12:4)` },
+    { message: 'Input blocked due to a violation of the sandbox policy.' },
+    { message: 'Claude Code is unable to respond to this request, which appears to violate the approval policy.' },
+    { message: 'Permission denied by sandbox policy: EACCES' },
+    { message: 'Request rejected by security policy' },
+    { message: 'Blocked by approval policy' },
+    { message: 'Unsupported parameter content_filter', status: 400 },
+    { message: 'Unknown flag --safety-policy' },
+    { message: 'AssertionError: expected "This request was blocked by the safety system."' },
+    { message: 'Context length exceeded. The request was rejected by the content filter.' },
+    ...[401, 402, 403, 413, 429, 500].map(status => ({ status, message: 'This request was blocked by the safety system.' })),
+  ]) {
+    assert.equal(normalizeFailureCode(local(error)), 'LOCAL_AGENT_ERROR', JSON.stringify(error))
+    assert.equal(isContentModerationFailure(local(error)), false)
+  }
+  for (const status of [503, 529]) {
+    assert.equal(normalizeFailureCode(local({ status, providerCode: 'safety_violation' })), 'LOCAL_AGENT_BUSY')
+  }
+  for (const code of ['INVALID_REQUEST', 'LOCAL_AGENT_BUSY', 'TIMEOUT']) {
+    assert.equal(normalizeFailureCode({ code, message: 'This request was blocked by the safety system.' }), code)
+  }
+})
+
+test('local CLI ignores quoted refusal lines inside a multiline failure', () => {
+  const refusal = 'Your prompt was blocked by the safety system.'
+  for (const message of [
+    `The command failed. Last output:\n${refusal}\nProcess exited with code 1.`,
+    `Error:\n${refusal}`,
+  ]) {
+    const error = { code: 'LOCAL_AGENT_ERROR', message }
+    assert.equal(normalizeFailureCode(error), 'LOCAL_AGENT_ERROR')
+    assert.equal(isContentModerationFailure(error), false)
+  }
+  assert.equal(normalizeFailureCode({ code: 'LOCAL_AGENT_ERROR', message: `Internal error\r\n${refusal}` }), 'INPUT_CONTENT_BLOCKED')
+})
 
 test('the pinned OpenAI-compatible adapter exposes a content inspection block, not a generic repairable 400', async t => {
   const gateway = createServer(async (request, response) => {

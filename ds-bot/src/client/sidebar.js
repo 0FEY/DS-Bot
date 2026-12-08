@@ -777,7 +777,7 @@ export function TeamSidebar(props) {
       activePanes: [],
       snapPx,
       clearInline(restorePanes) {
-        for (const col of state.activeCols) col.style.removeProperty('margin-left')
+        for (const col of state.activeCols) chatRoom.setColumnLeft(col, null)
         state.activeCols = []
         for (const pane of state.activePanes) {
           if (restorePanes && pane.isConnected) pane.style.left = `${state.finalPushed}px`
@@ -827,7 +827,7 @@ export function TeamSidebar(props) {
           col.style.transform = `translate3d(${Math.min(0, slide - width)}px,0,0)`
         }
         if (state.activeCols.length > 0) {
-          for (const center of state.activeCols) center.style.setProperty('margin-left', `${margin}px`, 'important')
+          for (const center of state.activeCols) chatRoom.setColumnLeft(center, margin)
         } else if (typeof document !== 'undefined') {
           chatRoom.setLeft(margin)
         }
@@ -995,7 +995,7 @@ export function TeamSidebar(props) {
       column.style.setProperty('--bt-lc-w', `${width}px`)
       const occupied = at.left === 'open' ? width : RAIL_WIDTH
       const push = Math.max(0, occupied - collapsedWidthRef.current)
-      for (const col of columns) col.style.setProperty('margin-left', `${push}px`, 'important')
+      for (const col of columns) chatRoom.setColumnLeft(col, push)
       for (const pane of panes) pane.style.left = `${occupied}px`
     }
     // A snap crossing arms the spring for the switch's glide; the timer takes it
@@ -1051,7 +1051,7 @@ export function TeamSidebar(props) {
         if (commitLanded && column.isConnected && !column.hasAttribute('data-leaving') && modeRef.current !== 'hidden' && dragState.landedPushed !== null) {
           chatRoom.setLeft(Math.max(0, dragState.landedPushed - collapsedWidthRef.current))
         }
-        for (const col of columns) { col.style.removeProperty('margin-left'); col.style.removeProperty('transition') }
+        for (const col of columns) { chatRoom.setColumnLeft(col, null); col.style.removeProperty('transition') }
         column.style.removeProperty('--bt-lc-w')
         delete column.dataset.folding
         chatRoom.hold(false)

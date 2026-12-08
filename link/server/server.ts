@@ -51,7 +51,8 @@ function validateSocketPath(socketPath: string): void {
   try {
     parsedPathname = new URL(`ws+unix://${expectedPathname}`).pathname
   } catch { /* fall through to validation error */ }
-  if (!isAbsolute(socketPath) || socketPath.includes(':') || parsedPathname !== expectedPathname) {
+  const unencodedPath = /^[A-Za-z0-9\-._~!$&'()*+,;=@/]+$/.test(socketPath)
+  if (!isAbsolute(socketPath) || socketPath.includes(':') || !unencodedPath || parsedPathname !== expectedPathname) {
     throw new Error(`Invalid Unix socket path "${socketPath}": must be absolute, contain no ":", and require no URL percent-encoding.`)
   }
 }
@@ -148,8 +149,27 @@ export async function startRelayServer(options: RelayServerOptions = {}): Promis
     res.writeHead(404).end()
   })
   server.on('upgrade', (req, socket, head) => {
-    if (new URL(req.url ?? '/', 'http://local').pathname !== LINK_PATH) {
-      socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
+    // Rejection replies are written to a raw TCP socket outside the HTTP server's
+    // response machinery: a peer that already went away must not surface as an
+    // uncaught 'error' event, and a malformed request-target must not crash the process.
+    const closeWith = (response: string): void => {
+      if (socket.destroyed) return
+      socket.once('error', () => {})
+      try {
+        socket.end(response)
+      } catch {
+        socket.destroy()
+      }
+    }
+    let pathname: string
+    try {
+      pathname = new URL(req.url ?? '/', 'http://local').pathname
+    } catch {
+      closeWith('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+      return
+    }
+    if (pathname !== LINK_PATH) {
+      closeWith('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
       return
     }
     gateway.handleUpgrade(req, socket, head)

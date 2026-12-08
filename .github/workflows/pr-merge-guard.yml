@@ -59,35 +59,164 @@ jobs:
             }
 
             const currentVersion = JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version;
-            const { evaluatePrMergeGuard } = await import(pathToFileURL(guardPath).href);
-            const openMilestones = await github.paginate(github.rest.issues.listMilestones, {
-              owner,
-              repo,
-              state: 'open',
-              per_page: 100,
-            });
+            const {
+              COMPOSER_SLOT_ALLOWLIST_FILE,
+              UI_ARCH_DEBT_FILE,
+              UI_GUARD_ENFORCEMENT_FILES,
+              UI_SLOT_APPROVED_LABEL,
+              collectPrTouchedPaths,
+              evaluatePrMergeGuard,
+            } = await import(pathToFileURL(guardPath).href);
 
-            async function publishStatus(prNumber, sha, verdict) {
+            async function verifyMaintainerUiSlotLabel(pr) {
+              const hasLabel = (pr.labels || []).some(
+                (l) => String(l?.name || '').toLowerCase() === UI_SLOT_APPROVED_LABEL,
+              );
+              if (!hasLabel) return false;
+              const events = await github.paginate(github.rest.issues.listEvents, {
+                owner,
+                repo,
+                issue_number: pr.number,
+                per_page: 100,
+              });
+              let lastActor = null;
+              for (const ev of events) {
+                if (ev.event === 'labeled' && String(ev.label?.name || '').toLowerCase() === UI_SLOT_APPROVED_LABEL) {
+                  lastActor = ev.actor?.login || null;
+                }
+              }
+              if (!lastActor) return false;
+              if (lastActor.toLowerCase() === owner.toLowerCase()) return true;
+              const { data: perm } = await github.rest.repos.getCollaboratorPermissionLevel({
+                owner,
+                repo,
+                username: lastActor,
+              });
+              const role = String(perm?.role_name || '').toLowerCase();
+              return perm?.permission === 'admin' || role === 'admin' || role === 'maintain';
+            }
+
+            async function fetchOpenMilestones() {
+              return github.paginate(github.rest.issues.listMilestones, {
+                owner,
+                repo,
+                state: 'open',
+                per_page: 100,
+              });
+            }
+
+            async function readRepoJson(targetOwner, targetRepo, filePath, ref) {
+              try {
+                const { data } = await github.rest.repos.getContent({
+                  owner: targetOwner,
+                  repo: targetRepo,
+                  path: filePath,
+                  ref,
+                });
+                if (!data || Array.isArray(data) || !data.content) return { value: null, error: false };
+                return { value: JSON.parse(Buffer.from(data.content, 'base64').toString('utf8')), error: false };
+              } catch (err) {
+                if (err?.status === 404) return { value: null, error: false };
+                return { value: null, error: true };
+              }
+            }
+
+            async function inspectPrUiGuard(pr) {
+              const prFiles = await github.paginate(github.rest.pulls.listFiles, {
+                owner,
+                repo,
+                pull_number: pr.number,
+                per_page: 100,
+              });
+              const changedFiles = collectPrTouchedPaths(prFiles);
+              const truncatedFileList = Number.isInteger(pr.changed_files) && prFiles.length < pr.changed_files;
+              const allowlistTouched = changedFiles.includes(COMPOSER_SLOT_ALLOWLIST_FILE);
+              const debtTouched = changedFiles.includes(UI_ARCH_DEBT_FILE);
+              const enforcementTouched = UI_GUARD_ENFORCEMENT_FILES.some((f) => changedFiles.includes(f));
+              if (!truncatedFileList && !allowlistTouched && !debtTouched && !enforcementTouched) return null;
+
+              const headOwner = pr.head?.repo?.owner?.login || owner;
+              const headRepo = pr.head?.repo?.name || repo;
+              const headRef = pr.head?.sha;
+              let baseRef = pr.base?.sha || pr.base?.ref || 'dev';
+              if ((allowlistTouched || debtTouched) && headRef && pr.base?.sha) {
+                try {
+                  const basehead = headOwner.toLowerCase() === owner.toLowerCase()
+                    ? `${pr.base.sha}...${headRef}`
+                    : `${pr.base.sha}...${headOwner}:${headRef}`;
+                  const { data: cmp } = await github.rest.repos.compareCommitsWithBasehead({
+                    owner,
+                    repo,
+                    basehead,
+                    per_page: 1,
+                  });
+                  if (cmp?.merge_base_commit?.sha) baseRef = cmp.merge_base_commit.sha;
+                } catch {
+                  // Fall back to pr.base.sha if compare fails.
+                }
+              }
+
+              const baseAllow = allowlistTouched
+                ? await readRepoJson(owner, repo, COMPOSER_SLOT_ALLOWLIST_FILE, baseRef)
+                : { value: null, error: false };
+              const headAllow = allowlistTouched && headRef
+                ? await readRepoJson(headOwner, headRepo, COMPOSER_SLOT_ALLOWLIST_FILE, headRef)
+                : { value: null, error: false };
+
+              const baseD = debtTouched
+                ? await readRepoJson(owner, repo, UI_ARCH_DEBT_FILE, baseRef)
+                : { value: null, error: false };
+              const headD = debtTouched && headRef
+                ? await readRepoJson(headOwner, headRepo, UI_ARCH_DEBT_FILE, headRef)
+                : { value: null, error: false };
+
+              const uiSlotApprovedVerified = await verifyMaintainerUiSlotLabel(pr);
+
+              return {
+                changedFiles,
+                truncatedFileList,
+                allowlistTouched,
+                baseAllowlist: baseAllow.value,
+                baseAllowlistError: baseAllow.error,
+                headAllowlist: headAllow.error ? null : headAllow.value,
+                debtTouched,
+                baseDebt: baseD.value,
+                baseDebtError: baseD.error,
+                headDebt: headD.error ? null : headD.value,
+                uiSlotApprovedVerified,
+              };
+            }
+
+            async function publishStatus(prNumber, sha, verdict, { strict = true } = {}) {
               if (!sha) return;
               const description = verdict.ok
                 ? verdict.summary.slice(0, 140)
                 : `${verdict.reasons.map((r) => r.code).join(', ')}: ${verdict.summary}`.slice(0, 140);
-              try {
-                await github.rest.repos.createCommitStatus({
-                  owner,
-                  repo,
-                  sha,
-                  state: verdict.ok ? 'success' : 'failure',
-                  context: 'PR merge guard',
-                  description,
-                  target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
-                });
-              } catch (err) {
-                core.warning(`PR #${prNumber}: could not publish commit status (${err?.message || err}).`);
+              let lastErr = null;
+              for (let attempt = 1; attempt <= 3; attempt += 1) {
+                try {
+                  await github.rest.repos.createCommitStatus({
+                    owner,
+                    repo,
+                    sha,
+                    state: verdict.ok ? 'success' : 'failure',
+                    context: 'PR merge guard',
+                    description,
+                    target_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+                  });
+                  return;
+                } catch (err) {
+                  lastErr = err;
+                  if (attempt < 3) await new Promise((r) => setTimeout(r, 500 * attempt));
+                }
               }
+              const msg = `PR #${prNumber}: failed to publish commit status after 3 attempts (${lastErr?.message || lastErr})`;
+              if (strict) throw new Error(msg);
+              core.warning(msg);
             }
 
             if (context.eventName === 'milestone') {
+              const openMilestones = await fetchOpenMilestones();
               const openDevPrs = await github.paginate(github.rest.pulls.list, {
                 owner,
                 repo,
@@ -99,21 +228,56 @@ jobs:
                 `### Milestone event (\`${context.payload.action}\`: \`${context.payload.milestone?.title || ''}\`) — refreshed ${openDevPrs.length} open \`dev\` PR(s)`,
                 `- **Current \`dev\` version**: \`v${currentVersion}\``,
               ];
+              let failedCount = 0;
               for (const pr of openDevPrs) {
-                const verdict = evaluatePrMergeGuard({
-                  baseRef: String(pr.base?.ref || 'dev'),
-                  labels: Array.isArray(pr.labels) ? pr.labels : [],
-                  prMilestoneTitle: pr.milestone?.title ?? null,
-                  currentVersion,
-                  milestones: openMilestones,
-                });
-                await publishStatus(pr.number, pr.head?.sha, verdict);
-                summaryLines.push(
-                  `- PR #${pr.number} (\`${pr.milestone?.title || 'no milestone'}\`): ${verdict.ok ? 'PASS' : `BLOCKED (${verdict.reasons.map((r) => r.code).join(', ')})`}`,
-                );
+                try {
+                  // Avoid N*listFiles rate-limit burn across 100+ open PRs: only inspect PR files
+                  // if the PR has no prior "PR merge guard" status or was previously blocked by a ui-* code.
+                  let uiGuard = null;
+                  let existingStatus = null;
+                  if (pr.head?.sha) {
+                    const { data: combined } = await github.rest.repos.getCombinedStatusForRef({
+                      owner,
+                      repo,
+                      ref: pr.head.sha,
+                    });
+                    existingStatus = (combined.statuses || []).find((s) => s.context === 'PR merge guard') || null;
+                  }
+                  const needsUiRecheck = !existingStatus
+                    || (existingStatus.state !== 'success' && /\bui-/.test(String(existingStatus.description || '')));
+                  if (needsUiRecheck) {
+                    const { data: fullPr } = await github.rest.pulls.get({ owner, repo, pull_number: pr.number });
+                    uiGuard = await inspectPrUiGuard(fullPr);
+                  }
+                  const verdict = evaluatePrMergeGuard({
+                    baseRef: String(pr.base?.ref || 'dev'),
+                    labels: Array.isArray(pr.labels) ? pr.labels : [],
+                    prMilestoneTitle: pr.milestone?.title ?? null,
+                    currentVersion,
+                    milestones: openMilestones,
+                    uiGuard,
+                  });
+                  await publishStatus(pr.number, pr.head?.sha, verdict, { strict: false });
+                  summaryLines.push(
+                    `- PR #${pr.number} (\`${pr.milestone?.title || 'no milestone'}\`): ${verdict.ok ? 'PASS' : `BLOCKED (${verdict.reasons.map((r) => r.code).join(', ')})`}`,
+                  );
+                } catch (err) {
+                  failedCount += 1;
+                  const errVerdict = {
+                    ok: false,
+                    reasons: [{ code: 'ui-guard-error', message: `PR merge guard refresh error: ${err?.message || err}` }],
+                    summary: `PR merge guard refresh error: ${err?.message || err}`,
+                  };
+                  await publishStatus(pr.number, pr.head?.sha, errVerdict, { strict: false });
+                  summaryLines.push(`- PR #${pr.number}: ERROR (${err?.message || err})`);
+                }
               }
               if (process.env.GITHUB_STEP_SUMMARY) {
                 fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summaryLines.join('\n')}\n`);
+              }
+              if (failedCount > 0) {
+                core.setFailed(`PR merge guard refresh failed for ${failedCount} open dev PR(s).`);
+                return;
               }
               core.info(`Refreshed PR merge guard status for ${openDevPrs.length} open dev PR(s).`);
               return;
@@ -122,29 +286,46 @@ jobs:
             const prNumber = context.payload.pull_request?.number;
             if (!prNumber) return;
 
-            const { data: livePr } = await github.rest.pulls.get({
-              owner,
-              repo,
-              pull_number: prNumber,
-            });
-            if (!livePr || livePr.state !== 'open') {
-              core.info(`PR #${prNumber} is no longer open; skipping merge guard.`);
-              return;
+            const fallbackSha = context.payload.pull_request?.head?.sha || '';
+            let livePr = null;
+            let verdict;
+            try {
+              const [openMilestones, prRes] = await Promise.all([
+                fetchOpenMilestones(),
+                github.rest.pulls.get({ owner, repo, pull_number: prNumber }),
+              ]);
+              livePr = prRes.data;
+              if (!livePr || livePr.state !== 'open') {
+                core.info(`PR #${prNumber} is no longer open; skipping merge guard.`);
+                return;
+              }
+
+              const uiGuard = await inspectPrUiGuard(livePr);
+              verdict = evaluatePrMergeGuard({
+                baseRef: String(livePr.base?.ref || ''),
+                labels: Array.isArray(livePr.labels) ? livePr.labels : [],
+                prMilestoneTitle: livePr.milestone?.title ?? null,
+                currentVersion,
+                milestones: openMilestones,
+                uiGuard,
+              });
+            } catch (err) {
+              const msg = `PR merge guard failed closed due to evaluation error: ${err?.message || err}`;
+              verdict = {
+                ok: false,
+                activeMilestone: null,
+                prMilestone: livePr?.milestone?.title ?? context.payload.pull_request?.milestone?.title ?? null,
+                reasons: [{ code: 'ui-guard-error', message: msg }],
+                summary: msg,
+              };
             }
 
-            const verdict = evaluatePrMergeGuard({
-              baseRef: String(livePr.base?.ref || ''),
-              labels: Array.isArray(livePr.labels) ? livePr.labels : [],
-              prMilestoneTitle: livePr.milestone?.title ?? null,
-              currentVersion,
-              milestones: openMilestones,
-            });
-
-            await publishStatus(prNumber, livePr.head?.sha, verdict);
+            const targetSha = livePr?.head?.sha || fallbackSha;
+            await publishStatus(prNumber, targetSha, verdict, { strict: true });
 
             const summaryLines = [
               `### PR #${prNumber} merge guard`,
-              `- **Base branch**: \`${livePr.base?.ref || ''}\``,
+              `- **Base branch**: \`${livePr?.base?.ref || context.payload.pull_request?.base?.ref || ''}\``,
               `- **Current \`dev\` version**: \`v${currentVersion}\``,
               `- **Active \`dev\` Milestone**: ${verdict.activeMilestone ? `\`${verdict.activeMilestone}\`` : '_none_'}`,
               `- **PR Milestone**: ${verdict.prMilestone ? `\`${verdict.prMilestone}\`` : '_none_'}`,
