@@ -18,7 +18,7 @@ const { outputFiles } = await build({
       export { SettingsDialog, settingsOwnsKeyboard } from './src/client/settings.js'
       export { acquireInert, ESCAPE_PRIORITY, releaseInert, useEscape, useInert, useModalFocusTrap } from './src/client/overlay-hooks.js'
       export { TOUR_SEEN_KEY } from './src/client/settings-tour.js'
-      export { ShortcutsDialog } from '../app/ui/src/shortcuts.js'
+      export { ShortcutsDialog } from '../app/ui/src/shortcuts-dialog.js'
     `,
     resolveDir: join(repoRoot, 'ds-bot'),
   },
