@@ -477,8 +477,9 @@ function filesFromClipboard(clipboardData) {
 
 // What the Bot views' voice/quote/paste helpers ask of a composer:
 // where the caret is, text insertion at caret, and focusing the textarea.
-function useInput(field, textRef, setText, setCaret, onEdit) {
+function useInput(field, textRef, setText, setCaret, onEdit, insertQuote) {
   return useMemo(() => ({
+    insertQuote,
     captureInsertion: () => (field.current ? { start: field.current.selectionStart, end: field.current.selectionEnd } : null),
     insertText: (value, at) => {
       const current = textRef.current ?? ''
@@ -500,7 +501,7 @@ function useInput(field, textRef, setText, setCaret, onEdit) {
       else restore()
       return true
     },
-  }), [field, textRef, setText, setCaret, onEdit])
+  }), [field, textRef, setText, setCaret, onEdit, insertQuote])
 }
 
 const draftQuotesByChat = new Map()
@@ -1014,7 +1015,6 @@ export const Composer = memo(function Composer({
     const pending = draftSends.get(chatKeyRef.current)
     if (pending) pending.textEdited = true
   }, [])
-  const inputActions = useInput(field, textRef, setText, setCaret, noteTextEdit)
   const syncSavedQuotes = useCallback((targetKey, list, { forceMemory = false } = {}) => {
     if (!targetKey) return
     const scopeId = draftScopeIdRef.current
@@ -1067,32 +1067,34 @@ export const Composer = memo(function Composer({
     persistCurrentQuotes(next)
     setQuotes(next)
   }, [persistCurrentQuotes])
+  const insertQuote = useCallback((raw, annotation = '') => {
+    const excerpt = String(raw ?? '').trim()
+    if (excerpt === '') return false
+    const note = String(annotation ?? '').trim()
+    draftEditSeqRef.current += 1
+    textEditSeqRef.current += 1
+    const entry = { id: nextQuoteId(), quote: excerpt, note }
+    const next = [...(quotesRef.current ?? []), entry]
+    quotesRef.current = next
+    persistCurrentQuotes(next)
+    setQuotes(next)
+    const focusComposer = () => {
+      const node = field.current
+      if (!node) return
+      node.focus?.()
+      const pos = (textRef.current ?? '').length
+      node.setSelectionRange?.(pos, pos)
+    }
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusComposer)
+    else focusComposer()
+    return true
+  }, [persistCurrentQuotes])
+  const inputActions = useInput(field, textRef, setText, setCaret, noteTextEdit, insertQuote)
   useEffect(() => {
     if (!insertQuoteRef) return undefined
-    insertQuoteRef.current = (raw, annotation = '') => {
-      const excerpt = String(raw ?? '').trim()
-      if (excerpt === '') return false
-      const note = String(annotation ?? '').trim()
-      draftEditSeqRef.current += 1
-      textEditSeqRef.current += 1
-      const entry = { id: nextQuoteId(), quote: excerpt, note }
-      const next = [...(quotesRef.current ?? []), entry]
-      quotesRef.current = next
-      persistCurrentQuotes(next)
-      setQuotes(next)
-      const focusComposer = () => {
-        const node = field.current
-        if (!node) return
-        node.focus?.()
-        const pos = (textRef.current ?? '').length
-        node.setSelectionRange?.(pos, pos)
-      }
-      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusComposer)
-      else focusComposer()
-      return true
-    }
+    insertQuoteRef.current = insertQuote
     return () => { insertQuoteRef.current = undefined }
-  }, [insertQuoteRef, persistCurrentQuotes])
+  }, [insertQuoteRef, insertQuote])
   useEffect(() => {
     if (!insertTextRef) return undefined
     insertTextRef.current = (value) => {

@@ -1397,6 +1397,8 @@ export function install(rt) {
     // A member who leaves and comes back starts from a fresh look at the log.
     const noteCleanups = []
     for (const member of removed) {
+      const bot = rt.botOf(member)
+      if (bot?.blocked?.roomId === room.id) delete bot.blocked
       if (room.seen) delete room.seen[member]
       rt.forgetSessionChanges?.(room.sessions?.[member])
       for (const segment of room.segments?.[member] ?? []) rt.forgetSessionChanges?.(segment.sessionId)
@@ -1578,6 +1580,9 @@ export function install(rt) {
       // current Session id, so the raw argument can be a Session id whose `delete` and
       // ledger drop would silently miss the room.
       delete state.rooms[room.id]
+      for (const bot of Object.values(state.bots)) {
+        if (bot.blocked?.roomId === room.id) delete bot.blocked
+      }
       for (const map of sessionStateMaps()) {
         for (const sid of sids) delete map[sid]
       }
@@ -1585,6 +1590,7 @@ export function install(rt) {
     const stageDelete = (currentSids) => {
       committedSids = currentSids
       const savedRoom = Object.hasOwn(state.rooms, room.id) ? state.rooms[room.id] : undefined
+      const savedBlocks = Object.values(state.bots).filter(bot => bot.blocked?.roomId === room.id).map(bot => [bot, bot.blocked])
       const savedEntries = []
       for (const map of sessionStateMaps()) {
         for (const sid of committedSids) {
@@ -1613,6 +1619,9 @@ export function install(rt) {
       removeRoomFromState(committedSids)
       return () => {
         if (savedRoom !== undefined) state.rooms[room.id] = savedRoom
+        for (const [bot, blocked] of savedBlocks) {
+          if (bot.blocked === undefined) bot.blocked = blocked
+        }
         for (const [map, sid, value] of savedEntries) map[sid] = value
         for (const [request, status, settledAt, hadAnswerPending, answerPending] of savedRequests) {
           request.status = status

@@ -6,9 +6,9 @@
 // declined changes are remembered so the same idea does not come back.
 import { createHash, randomUUID } from 'node:crypto'
 import { copyFileSync, existsSync, readFileSync } from 'node:fs'
-import { access, mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { replaceFile } from './files.js'
+import { replaceFile, writeFileFlushed } from './files.js'
 import { looksLikeKey, looksSecret, writtenIn } from './memory.js'
 import { canBotEditCapability, validateCapabilityName } from './capabilities.js'
 import { BUILTIN_CAPABILITIES } from './catalog-skills.js'
@@ -400,8 +400,13 @@ export function install(rt) {
     writing = writing.then(async () => {
       await mkdir(dirname(path), { recursive: true })
       const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
-      await writeFile(temp, text, 'utf8')
-      await replaceFile(temp, path)
+      try {
+        await writeFileFlushed(temp, text, 'utf8')
+        await replaceFile(temp, path)
+      } catch (error) {
+        await unlink(temp).catch(() => {})
+        throw error
+      }
     }).catch(error => rt.warn('ds-bot: saving the learning state failed: %s', error?.message ?? error))
     return writing
   }
@@ -842,7 +847,7 @@ export function install(rt) {
       checkCurrent(await readCurrent())
       const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
       try {
-        await writeFile(temp, proposal.content, 'utf8')
+        await writeFileFlushed(temp, proposal.content, 'utf8')
         checkCurrent(await readCurrent())
         await replaceFile(temp, path)
       } finally {

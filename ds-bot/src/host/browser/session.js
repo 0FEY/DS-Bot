@@ -2,9 +2,9 @@
 // share this directory, so a new conversation part keeps the login. Another Bot never
 // opens it: profiles are not copied across the team.
 import { randomBytes, randomUUID } from 'node:crypto'
-import { mkdir, open, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, open, readFile, realpath, stat, unlink } from 'node:fs/promises'
 import { basename, extname, isAbsolute, join, relative as relativePath } from 'node:path'
-import { replaceFile } from '../files.js'
+import { replaceFile, writeFileFlushed } from '../files.js'
 import { gateScope } from './gate.js'
 import { runIsolatedScript } from './script-runner.js'
 
@@ -14,7 +14,7 @@ import { runIsolatedScript } from './script-runner.js'
 async function writeCookiesFile(cookieFile, cookies) {
   const partial = `${cookieFile}.${process.pid}.${randomBytes(6).toString('hex')}.partial`
   try {
-    await writeFile(partial, JSON.stringify(cookies), { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+    await writeFileFlushed(partial, JSON.stringify(cookies), { encoding: 'utf8', flag: 'wx', mode: 0o600 })
     await replaceFile(partial, cookieFile)
   } catch (error) {
     await unlink(partial).catch(() => {})

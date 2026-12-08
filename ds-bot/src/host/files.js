@@ -1,6 +1,116 @@
-import { renameSync } from 'node:fs'
-import { rename } from 'node:fs/promises'
+import { renameSync, writeFileSync } from 'node:fs'
+import { open, rename, writeFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
+
+function assertFilePath(filePath, fnName) {
+  if (typeof filePath !== 'string' && !(filePath instanceof URL) && !Buffer.isBuffer(filePath)) {
+    throw new TypeError(`${fnName} requires a path string, Buffer, or URL`)
+  }
+}
+
+function normalizeFlushOptions(options) {
+  if (options === undefined || options === null) return { flush: true }
+  if (typeof options === 'string') return { encoding: options, flush: true }
+  if (typeof options === 'object') return { ...options, flush: true }
+  if (typeof options === 'function') {
+    throw new TypeError('The "options" argument must be of type object or string. Received function')
+  }
+  // Preserve Node's native ERR_INVALID_ARG_TYPE for invalid primitive options.
+  return options
+}
+
+/**
+ * Writes `data` to `path` and flushes the file's content/metadata to disk
+ * (`fsync` / `FlushFileBuffers`) before closing. Pair with `replaceFile` so a
+ * crash or power loss after rename cannot leave a zero-length file behind (#2238).
+ *
+ * This flushes file contents only; it does not flush parent directory entries.
+ * Callers that need crash-consistent create/rename/unlink visibility (such as
+ * WAL barriers or exclusive link publication) must also call `syncDir` on the
+ * containing directory.
+ */
+export async function writeFileFlushed(path, data, options) {
+  assertFilePath(path, 'writeFileFlushed')
+  const opts = normalizeFlushOptions(options)
+  return await writeFile(path, data, opts)
+}
+
+/**
+ * Synchronously writes `data` to `path` and flushes the file's content/metadata
+ * to disk before closing. Strings are converted to a Buffer first because Node
+ * 22/24's UTF-8 string fast path (`binding.writeFileUtf8`) skips `fsyncSync` even
+ * when `flush: true`.
+ *
+ * Like `writeFileFlushed`, this flushes file contents only and does not flush
+ * parent directory entries (see `syncDir`).
+ */
+export function writeFileFlushedSync(path, data, options) {
+  assertFilePath(path, 'writeFileFlushedSync')
+  const opts = normalizeFlushOptions(options)
+  if (typeof opts !== 'object' || opts === null) return writeFileSync(path, data, opts)
+  const encoding = opts.encoding ?? 'utf8'
+  const payload = typeof data === 'string' ? Buffer.from(data, encoding) : data
+  return writeFileSync(path, payload, opts)
+}
+
+/**
+ * Opens an existing file at `filePath` and calls `fsync` on it before closing.
+ * Uses `'r+'` first because Windows `FlushFileBuffers` requires write access;
+ * on POSIX, falls back to `'r'` if the file is read-only.
+ */
+export async function syncFile(filePath) {
+  assertFilePath(filePath, 'syncFile')
+  let fh
+  try {
+    fh = await open(filePath, 'r+')
+  } catch (error) {
+    if (process.platform === 'win32' || (error?.code !== 'EACCES' && error?.code !== 'EPERM' && error?.code !== 'EROFS')) {
+      throw error
+    }
+    fh = await open(filePath, 'r')
+  }
+  try {
+    await fh.sync()
+  } finally {
+    await fh.close().catch(() => {})
+  }
+}
+
+const DIR_SYNC_UNSUPPORTED = new Set(['EINVAL', 'EBADF', 'EROFS', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'])
+
+/**
+ * Flushes directory-entry metadata for `dirPath` so recent creates, renames,
+ * links, and unlinks in that directory survive power loss.
+ *
+ * Platform durability limit: on POSIX (macOS, Linux), opening a directory
+ * read-only and calling `fsync(2)` persists directory entries. Genuine
+ * unsupported-fsync codes (`EINVAL`, `EBADF`, `EROFS`, `ENOTSUP`, `EOPNOTSUPP`,
+ * `ENOSYS`) are tolerated while real permission and I/O errors (`EACCES`,
+ * `EPERM`, `EIO`, `ENOENT`, etc.) propagate. On Windows, Node's `fs.open`
+ * cannot open directories with `O_RDONLY` for `FlushFileBuffers` (failing with
+ * `EISDIR`/`EPERM`/`EACCES`), so `syncDir` returns early as a no-op and
+ * durability on Windows is limited to file-data flushes (`writeFileFlushed`,
+ * `writeFileFlushedSync`, `syncFile`).
+ */
+export async function syncDir(dirPath) {
+  assertFilePath(dirPath, 'syncDir')
+  if (process.platform === 'win32') return
+  let fh
+  try {
+    fh = await open(dirPath, 'r')
+  } catch (error) {
+    if (DIR_SYNC_UNSUPPORTED.has(error?.code)) return
+    throw error
+  }
+  try {
+    await fh.sync()
+  } catch (error) {
+    if (DIR_SYNC_UNSUPPORTED.has(error?.code)) return
+    throw error
+  } finally {
+    await fh.close().catch(() => {})
+  }
+}
 
 // On Windows a file cannot be replaced while another program has it open: another DSH
 // reading the team's state, the search indexer, a virus scanner, a sync client. Those

@@ -25,8 +25,6 @@ import { messageAnchor, sessionEventMessageId } from '../../../ds-bot/src/client
 import { deepEqual } from '../../../ds-bot/src/client/sources.js'
 import { clockLabel, elapsedLabel, messageClock, normalizeFileLinks } from '../../../ds-bot/src/client/text.js'
 import { layoutOf, thinkingShown } from '../../../ds-bot/src/client/themes.js'
-import { FailureCell, failureText } from '../../../ds-bot/src/client/turn-error.js'
-import { isAuthLikeFailure } from '../../../ds-bot/src/client/diagnostics.js'
 import { ViaTag, contentParts, mentionableBots } from '../../../ds-bot/src/client/user-message.js'
 import { AnsweredReply } from '../../../ds-bot/src/client/widget-cell.js'
 import { openSessionFollow } from './api.js'
@@ -41,6 +39,7 @@ import { getAppLocale } from './locale.js'
 import { MarkdownImageSession } from './markdown-image.js'
 import { buildSessionRowParts, extractTurnFacts, groupClassicTurnRows } from './session-transcript.js'
 import { CHAT_NODE_SLOT, SlotOutlet, slots as defaultSlots } from './slots.js'
+import { TurnErrorRow } from './turn-error-row.js'
 import { UserMessageText, copyableUserText } from './user-text.js'
 
 const NO_LOCALE = () => {}
@@ -1380,24 +1379,6 @@ const AssistantRow = memo(function AssistantRow({
         ? h('div', { className: 'bt-utime', title: clockLabel(row.time) }, messageClock(row.time))
         : null) : null)
 })
-
-const TurnErrorRow = memo(function TurnErrorRow({ row, bot, sessionId, useRoster, useTurnClock, actions }) {
-  if (typeof useRoster === 'function' && typeof useTurnClock === 'function') {
-    return h(FailureCell, {
-      node: { data: { ...row.error, turn: row.turn } },
-      sessionId,
-      useRoster,
-      useTurnClock,
-      actions,
-    })
-  }
-  const code = row.error?.code ?? ''
-  const text = failureText(code, { name: bot?.name ?? t('This Bot'), provider: t('The model service'), status: row.error?.status })
-  const title = isAuthLikeFailure(code, row.error?.status) ? code : (row.error?.message || code || undefined)
-  return h('div', { className: 'bt-fail', 'data-settled': '', role: 'status', title },
-    h('div', { className: 'bt-fail-head' }, h('span', { className: 'bt-fail-dot', 'aria-hidden': true }), h('span', { className: 'bt-fail-text' }, text)))
-})
-
 
 // Returns true if the tool call tree (root or any nested PTC sub-call) contains a
 // Bot-level tool rendered by DS Bot's `ToolCell`.

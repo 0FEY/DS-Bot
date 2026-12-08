@@ -4388,6 +4388,31 @@ export function install(rt) {
     return false
   }
 
+  // A user retry starts a fresh turn in the member's group Session. The failed
+  // work and its waiter have already settled, so do not reuse their exchange.
+  const retryingRoomSessions = new Set()
+  async function retryRoomMember(room, member, sessionId) {
+    const canRetry = () => rt.roomOf(room.id) === room && !rt.deletingRooms?.has(room.id)
+      && room.members.includes(member.id) && room.sessions?.[member.id] === sessionId
+      && !activeInRoom(room, member.id) && rt.isSwitchingPart?.(sessionId) !== true
+    if (retryingRoomSessions.has(sessionId) || !canRetry()) return
+    retryingRoomSessions.add(sessionId)
+    try {
+      rt.clearRunawayGuard?.(sessionId)
+      rt.clearAutoSwitchChain?.(sessionId)
+      rt.clearToolHistoryRecovery?.(sessionId)
+      await rt.deliver({
+        toId: member.id, sessionId, roomId: room.id, role: 'room', userOriginated: true,
+        note: 'the user retried your failed turn',
+        text: 'Continue from the group conversation.',
+        shouldEnqueue: canRetry,
+      })
+    } finally {
+      retryingRoomSessions.delete(sessionId)
+    }
+  }
+  rt.retryRoomMember = retryRoomMember
+
   const unreadCount = (room, botId) => unseenLines(room, botId).length
   const minutesSince = at => Math.max(1, Math.round((Date.now() - at) / 60000))
   const nextRoomSeq = room => (typeof room?.seq === 'number' ? room.seq + 1 : 1)
@@ -5838,7 +5863,8 @@ export function install(rt) {
         if (idx !== -1) started.splice(idx, 1)
         return null
       }
-      room.seen[member.id] = seenAt
+      // An in-flight delivery can finish flushing after a clean part advances the cursor.
+      room.seen[member.id] = Math.max(room.seen[member.id] ?? 0, seenAt)
       if (meta !== undefined) rt.contextRuntime?.setGroupMeta?.(sessionId, meta, { persist: false })
       if (ledgerDispatchSeqs.length > 0 && slot.ledgerDispatchSeqs !== undefined && slot.ledgerDispatchSeqs.size > 0) {
         const liveMember = ctx.get?.('agents')?.get?.(sessionId)
@@ -5892,6 +5918,17 @@ export function install(rt) {
     const waiters = waitersOf(sessionId)
     for (const waiter of waiters) waiter.fail(failure)
     return waiters.length > 0
+  }
+  rt.settleUnadmittedRoomCall = (sessionId, source, failure) => {
+    if (typeof source.work !== 'string' || typeof source.idempotencyKey !== 'string') return false
+    const owner = rt.groupOwners.get(sessionId)
+    const room = owner === undefined ? undefined : rt.roomOf(owner.roomId)
+    if (room === undefined) return false
+    const work = writableDb()?.getWork(source.work)
+    if (work?.sessionId !== sessionId || work.activeDeliveryKey !== source.idempotencyKey) return false
+    void settleRoomCallWork(room, work.workId, failure === undefined ? 'stopped' : 'failed', { error: failure })
+      .catch(error => rt.warn('ds-bot: group recovery for %s failed to settle: %s', work.workId, error))
+    return true
   }
   rt.yieldRoomTurn = (sessionId) => { for (const waiter of waitersOf(sessionId)) waiter.approval() }
   // Starting a slow work tool arms the 15s grace timer without clearing idle streaks;
@@ -9046,6 +9083,7 @@ export function install(rt) {
         .filter(id => typeof id === 'string' && id !== ''),
     )
     const active = turn !== undefined
+      || (sessionId !== undefined && rt.effortReplayTurn?.(sessionId) !== undefined)
       || subRunning
       || taskRunning
       || workIds.size > 0
@@ -9097,7 +9135,8 @@ export function install(rt) {
       approvalIds: targetApprovalIds,
       secretRequestIds: targetSecretRequestIds,
     } = target
-    const turnRunning = targetTurn !== undefined
+    const turnRunning = targetTurn !== undefined && targetTurn !== rt.effortReplayTurn?.(sessionId)
+    const stoppedReplay = sessionId !== undefined && rt.cancelEffortReplay?.(sessionId)
     const hasOpenWork = targetWorkIds.size > 0
     const isSameTargetTurn = () => {
       if (targetTurn === undefined || sessionId === undefined) return false
@@ -9132,7 +9171,7 @@ export function install(rt) {
       }
       return rt.cancelStoppedGroupSecretRequests?.(room.id, botId, { includeDirect: true }) === true
     }
-    if (!turnRunning && !subRunning && !taskRunning && !hasOpenWork && !jobsRunning && !approvalsPending) {
+    if (!turnRunning && !stoppedReplay && !subRunning && !taskRunning && !hasOpenWork && !jobsRunning && !approvalsPending) {
       const liveMemberSession = sessionId !== undefined ? ctx.get?.('agents')?.get?.(sessionId)?.session : undefined
       if (!closePrivateRequests()) {
         if (sessionId !== undefined) await rt.stopSubagents?.(sessionId, { flushOnly: true })
@@ -9223,6 +9262,7 @@ export function install(rt) {
       }
     }
     if (cancelError !== undefined) throw cancelError
+    await stoppedReplay
     const takenOverByNewTurn = isTakenOver()
     if (!takenOverByNewTurn) {
       rt.goalTaskReset?.(roomId, botId, 'Stopped by the user', { keepIdle: true })

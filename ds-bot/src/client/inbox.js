@@ -178,7 +178,7 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
       return compact('Continue', () => void run(() => actions.resumeRoomPause(item.roomId)), busy)
     // The chat's own failure card holds every fix (a key, a sign-in, another model).
     case 'blocked':
-      return compact('Retry', () => void run(() => actions.resume(item.botId)), busy)
+      return compact('Retry', () => void run(() => actions.resume(item.botId, { sessionId: item.sessionId, roomId: item.roomId })), busy)
     case 'learning': {
       const proposal = (roster.learning?.[item.botId] ?? []).find(entry => entry.id === item.ref)
       return proposal ? h(ProposalCard, { proposal, actions, onFailure: () => {}, onResolved: () => {} }) : compact('Open in chat', open)

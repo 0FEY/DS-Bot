@@ -11,6 +11,7 @@ import {
   FILE_LIMIT, IMAGE_LIMIT, isHttpUrl, mediaSignal, readCappedBytes, readJson,
 } from './media.js'
 import { retryDelay, retryWait } from './retry.js'
+import { closeOrTerminate, socketClass } from './socket.js'
 
 const GATEWAY = 'https://api.dingtalk.com'
 const OAPI = 'https://oapi.dingtalk.com'
@@ -266,7 +267,7 @@ export default {
       clearSocketTimers()
       const previous = socket
       socket = undefined
-      try { previous?.close(4001, 'reconnect') } catch { /* already gone */ }
+      closeOrTerminate(previous, 4001, 'reconnect')
       handlers.onStatus({ state: 'retrying', error })
       clearTimeout(reconnectTimer)
       reconnectTimer = setTimeout(() => { if (!stopped) void open() }, retryDelay(openFailures))
@@ -319,7 +320,11 @@ export default {
       if (stopped || generation !== gen) return
       let next
       try {
-        next = new env.WebSocket(url)
+        // `ws` loads lazily, so the constructor is asynchronous in shape even
+        // though it stays synchronous for a test's own class.
+        const Socket = await socketClass(env)
+        if (stopped || generation !== gen) return
+        next = new Socket(url)
         socket = next
       } catch (error) {
         retry(gen, `DingTalk could not open a socket: ${error?.message ?? error}`)
@@ -443,7 +448,7 @@ export default {
         sessionWebhooks.clear()
         const previous = socket
         socket = undefined
-        try { previous?.close(1000, 'stop') } catch { /* not open */ }
+        closeOrTerminate(previous, 1000, 'stop')
       },
     }
   },

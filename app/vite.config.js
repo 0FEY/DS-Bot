@@ -81,6 +81,7 @@ const SCOPED_LAZY_ALIASES = new Map([
   ['speech.js', resolve(lazyClientDir, 'speech-lazy.js')],
   ['text-annotation.js', resolve(lazyClientDir, 'text-annotation-lazy.js')],
   ['todo-island.js', resolve(lazyClientDir, 'todo-island-lazy.js')],
+  ['turn-error.js', resolve(lazyClientDir, 'turn-error-lazy.js')],
 ])
 const UI_LAZY_ALIASES = new Map([
   ['approval-dock.js', resolve(lazyClientDir, 'approval-dock-lazy.js')],
@@ -98,6 +99,7 @@ const UI_LAZY_ALIASES = new Map([
   ['image-lightbox.js', resolve(lazyClientDir, 'image-lightbox-lazy.js')],
   ['queue-dock.js', resolve(lazyClientDir, 'queue-dock-lazy.js')],
   ['shortcuts.js', resolve(lazyClientDir, 'shortcuts-lazy.js')],
+  ['turn-error-row.js', resolve(lazyClientDir, 'turn-error-row-lazy.js')],
   ['upload.js', resolve(lazyClientDir, 'upload-lazy.js')],
 ])
 

@@ -4,7 +4,7 @@
 // has it replaced by [secret:<NAME>] before it leaves.
 import { randomUUID } from 'node:crypto'
 import { chmodSync, copyFileSync, readFileSync, statSync } from 'node:fs'
-import { chmod, mkdir, unlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, unlink } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { approveEscalation, ESCALATION_TARGETS, validateEscalationArgs } from '@deepseek-ai/dsh-sandbox'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -16,7 +16,7 @@ import { createSecretRefs, hashShellValue, shellFileKey } from './secret-refs.js
 import { createDefaultProviderRegistry } from './secret-providers/registry.js'
 import { createSecretResolver } from './secret-providers/resolver.js'
 import { serviceOf } from './services.js'
-import { replaceFile } from './files.js'
+import { replaceFile, writeFileFlushed } from './files.js'
 import { output } from './tools.js'
 
 export const GROUP_SCHEDULE_LOCKED = 'The vault is locked or unavailable. Open Settings → Secrets before scheduling a group message.'
@@ -829,7 +829,7 @@ export function install(rt) {
       await mkdir(home, { recursive: true })
       const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
       try {
-        await writeFile(temp, snapshot, { encoding: 'utf8', mode: 0o600 })
+        await writeFileFlushed(temp, snapshot, { encoding: 'utf8', mode: 0o600 })
         await chmod(temp, 0o600)
         assertLease()
         await replaceFile(temp, path, assertLease, { sync: useLease })
