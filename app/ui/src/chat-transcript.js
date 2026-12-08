@@ -262,9 +262,12 @@ export function mergeIncrementalItems(currentItems, deltaItems) {
 export function mergeLatestPage(currentItems, currentCursor, nextItems, nextCursor) {
   if (currentItems.length === 0) return { items: nextItems, cursor: nextCursor }
   if (nextItems.length === 0) {
-    // Keep already-displayed history whenever earlier pages or parts still exist
-    // (a freshly rolled-over empty part or a tail burst of filtered/non-visible events).
-    if (nextCursor && Number.isInteger(nextCursor.part)) {
+    // A freshly rolled-over empty new part (`cursor: { part: N - 1 }` with no `beforeSeq`)
+    // keeps already-displayed earlier-part history on screen until messages arrive in it.
+    // An intra-part empty scan (`beforeSeq` set) returns the host's resumable checkpoint so
+    // auto-fill / `Load earlier` can recover any sandwiched newer message in order without
+    // leaving stale live replies stranded behind a discarded cursor.
+    if (nextCursor && nextCursor.beforeSeq === undefined && Number.isInteger(nextCursor.part)) {
       return { items: currentItems, cursor: currentCursor }
     }
     return { items: [], cursor: nextCursor }
@@ -351,6 +354,42 @@ function writeCachedRoomChat(cache, roomId, entry) {
   }
 }
 
+function reduceLatestRoomView(current, { pageSessionId, pagePartSessionId, pageItems, pageCursor, isIncremental, refresh }) {
+  if (isIncremental) {
+    if (
+      current.sessionId === pageSessionId
+      && (pagePartSessionId === null || current.partSessionId === pagePartSessionId)
+    ) {
+      const nextItems = mergeIncrementalItems(current.items, pageItems)
+      if (nextItems === current.items && !current.loading && !current.failed) return current
+      return { ...current, items: nextItems, loading: false, failed: false, refreshFailed: false }
+    }
+    return current.loading ? { ...current, loading: false } : current
+  }
+  if (refresh && current.sessionId === pageSessionId && current.items.length > 0) {
+    const merged = mergeLatestPage(current.items, current.cursor, pageItems, pageCursor)
+    const nextCursor = merged.cursor ?? null
+    if (merged.items === current.items && nextCursor === (current.cursor ?? null) && current.partSessionId === pagePartSessionId && !current.loading && !current.failed) return current
+    return { ...current, partSessionId: pagePartSessionId, items: merged.items, cursor: nextCursor, loading: false, failed: false, refreshFailed: false }
+  }
+  return { sessionId: pageSessionId, partSessionId: pagePartSessionId, items: pageItems, cursor: pageCursor ?? null, loading: false, failed: false, refreshFailed: false }
+}
+
+function reduceEarlierRoomView(current, { pageSessionId, requestKey, pageItems, pageCursor }) {
+  if (current.sessionId !== pageSessionId) return current
+  if (roomCursorKey(current.cursor) !== requestKey) {
+    return current.loading ? { ...current, loading: false } : current
+  }
+  return {
+    ...current,
+    items: prependRoomItems(current.items, pageItems),
+    cursor: pageCursor ?? null,
+    loading: false,
+    failed: false,
+    refreshFailed: false,
+  }
+}
+
 // Group chat: pages from `room-chat`, incrementally appended when the live feed announces room activity.
 function useRoomChat(roomId, part, feed, keep, onUserMatch) {
   const active = roomId !== undefined
@@ -418,40 +457,18 @@ function useRoomChat(roomId, part, feed, keep, onUserMatch) {
         }
         ready.current = true
         if (page.tip !== undefined) tipRef.current = page.tip
-        const snapForCursor = viewRef.current
-        if (page.incremental !== true) {
-          cursorRef.current = (refresh && snapForCursor.sessionId === pageSessionId && snapForCursor.items.length > 0
-            ? mergeLatestPage(snapForCursor.items, snapForCursor.cursor, pageItems, page.cursor).cursor
-            : page.cursor) ?? null
+        const latestParams = {
+          pageSessionId,
+          pagePartSessionId,
+          pageItems,
+          pageCursor: page.cursor,
+          isIncremental: page.incremental === true,
+          refresh,
         }
-        setView((current) => {
-          if (page.incremental === true) {
-            if (
-              current.sessionId === pageSessionId
-              && (pagePartSessionId === null || current.partSessionId === pagePartSessionId)
-            ) {
-              const nextItems = mergeIncrementalItems(current.items, pageItems)
-              if (nextItems === current.items && !current.loading && !current.failed) return current
-              const nextView = { ...current, items: nextItems, loading: false, failed: false, refreshFailed: false }
-              viewRef.current = nextView
-              return nextView
-            }
-            return current.loading ? { ...current, loading: false } : current
-          }
-          if (refresh && current.sessionId === pageSessionId && current.items.length > 0) {
-            const merged = mergeLatestPage(current.items, current.cursor, pageItems, page.cursor)
-            cursorRef.current = merged.cursor ?? null
-            if (merged.items === current.items && merged.cursor === current.cursor && current.partSessionId === pagePartSessionId && !current.loading && !current.failed) return current
-            const nextView = { ...current, partSessionId: pagePartSessionId, items: merged.items, cursor: merged.cursor, loading: false, failed: false, refreshFailed: false }
-            viewRef.current = nextView
-            return nextView
-          }
-          const nextCursor = page.cursor ?? null
-          cursorRef.current = nextCursor
-          const nextView = { sessionId: pageSessionId, partSessionId: pagePartSessionId, items: pageItems, cursor: nextCursor, loading: false, failed: false, refreshFailed: false }
-          viewRef.current = nextView
-          return nextView
-        })
+        const nextSnap = reduceLatestRoomView(viewRef.current, latestParams)
+        viewRef.current = nextSnap
+        cursorRef.current = nextSnap.cursor ?? null
+        setView(current => reduceLatestRoomView(current, latestParams))
         const initial = !hasLoaded.current
         hasLoaded.current = true
         const freshUsers = []
@@ -467,30 +484,18 @@ function useRoomChat(roomId, part, feed, keep, onUserMatch) {
         for (const item of pageItems) {
           if (item.kind === 'user') knownUserIds.current.add(userItemKey(item))
         }
-        const requestKey = roomCursorKey(cursor)
-        if (viewRef.current.sessionId === pageSessionId && roomCursorKey(viewRef.current.cursor) === requestKey) {
-          cursorRef.current = page.cursor ?? null
+        const earlierParams = {
+          pageSessionId,
+          requestKey: roomCursorKey(cursor),
+          pageItems,
+          pageCursor: page.cursor,
         }
+        const nextSnap = reduceEarlierRoomView(viewRef.current, earlierParams)
+        viewRef.current = nextSnap
+        cursorRef.current = nextSnap.cursor ?? null
         // Content added above the viewport would push the view down; keep its distance from the end.
         if (scroller) keep.current = scroller.scrollHeight - scroller.scrollTop
-        setView((current) => {
-          if (current.sessionId !== pageSessionId) return current
-          if (roomCursorKey(current.cursor) !== requestKey) {
-            return current.loading ? { ...current, loading: false } : current
-          }
-          const nextCursor = page.cursor ?? null
-          cursorRef.current = nextCursor
-          const nextView = {
-            ...current,
-            items: prependRoomItems(current.items, pageItems),
-            cursor: nextCursor,
-            loading: false,
-            failed: false,
-            refreshFailed: false,
-          }
-          viewRef.current = nextView
-          return nextView
-        })
+        setView(current => reduceEarlierRoomView(current, earlierParams))
       }
     } catch {
       if (gen.current !== myGen) return

@@ -7,7 +7,7 @@ import { downloadFile } from '../team/file-download'
 import { PreviewError, fileTarget, previewFormat, readFilePreview, type FilePreview, type FileRef } from '../team/file-preview.ts'
 import { shareFile } from '../team/share-file'
 import type { Agent, Approval, Bot, Room } from '../connection.ts'
-import { createChatCache, createChatHistory, refreshChatHistory, roomHeadPart } from '../team/chat-cache.ts'
+import { canCarryBackfilledRoomHistory, createChatCache, createChatHistory, refreshChatHistory, roomHeadPart } from '../team/chat-cache.ts'
 import { connectorCanConnectOnMobile } from '../team/connectors.ts'
 import { onPrefsChange, peekPrefs, readPrefs } from '../store.ts'
 import { enterMode, sendsOnEnter } from './chat/enter-key.ts'
@@ -38,7 +38,7 @@ const POLL_MS = 15_000
 // is the safe area, which the keyboard covers.
 const KEYBOARD_GAP = 6
 
-interface ChatPage { sessionId?: string; items: ChatItem[]; cursor: unknown; read: number }
+interface ChatPage { sessionId?: string; items: ChatItem[]; cursor: unknown; read: number; tip?: { part?: number; sessionId?: string } }
 interface Row { item: ChatItem; key: string; stamp?: string }
 
 // A refreshed page reuses the item objects that did not change, so the memoized
@@ -160,6 +160,8 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     older: cached?.older ?? [],
     cursor: cached?.cursor,
   }))
+  const pageStateRef = useRef(pageState)
+  pageStateRef.current = pageState
   const page = pageState.key === chatKey ? pageState.page : (cached?.page ?? null)
   const older = pageState.key === chatKey ? pageState.older : (cached?.older ?? [])
   const hasOlder = (pageState.key === chatKey ? pageState.cursor : cached?.cursor) != null
@@ -210,19 +212,39 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
         const sig = `${next.sessionId ?? ''}:${botCount}:${lastBot?.id ?? lastBot?.seq ?? ''}:${lastBot?.text?.length ?? ''}`
         if (prevSigRef.current !== '' && prevSigRef.current !== sig) bumpMarkdownImageCache()
         prevSigRef.current = sig
-        const refreshed = refreshChatHistory(history.current, next.cursor, historyHead(kind, next))
-        const resetHistory = refreshed !== history.current
+        const prevSnap = pageStateRef.current
+        const carryBackfill = kind === 'room'
+          && prevSnap.key === chatKey
+          && canCarryBackfilledRoomHistory(prevSnap.page, next)
+        const nextHead = historyHead(kind, next)
+        const refreshed = carryBackfill
+          ? createChatHistory(history.current.cursor, nextHead)
+          : refreshChatHistory(history.current, next.cursor, nextHead)
+        const replacedHistory = refreshed !== history.current
+        const resetHistory = !carryBackfill && replacedHistory
         history.current = refreshed
-        if (resetHistory) setLoadingOlder(false)
+        if (replacedHistory) setLoadingOlder(false)
         const cursor = refreshed.cursor
-        setPageState(prev => ({
-          key: chatKey,
-          older: prev.key === chatKey && !resetHistory ? prev.older : [],
-          cursor,
-          page: prev.key === chatKey && prev.page !== null && prev.page.sessionId === next.sessionId
-            ? { ...next, items: keepSame(prev.page.items, next.items) }
-            : next,
-        }))
+        const nextState = (prev: { key: string; page: ChatPage | null; older: ChatItem[]; cursor: unknown }) => {
+          if (carryBackfill && prev.key === chatKey && prev.page !== null && canCarryBackfilledRoomHistory(prev.page, next)) {
+            return {
+              key: chatKey,
+              older: [...prev.older, ...prev.page.items],
+              cursor: prev.cursor,
+              page: next,
+            }
+          }
+          return {
+            key: chatKey,
+            older: prev.key === chatKey && !resetHistory ? prev.older : [],
+            cursor,
+            page: prev.key === chatKey && prev.page !== null && prev.page.sessionId === next.sessionId
+              ? { ...next, items: keepSame(prev.page.items, next.items) }
+              : next,
+          }
+        }
+        pageStateRef.current = nextState(prevSnap)
+        setPageState(nextState)
         setLoadError(null)
         const pending = outboxOf(chatKey)
         if (pending.length > 0) {
@@ -255,7 +277,9 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   useEffect(() => {
     const gen = ++generation.current
     const kept = pages.get(chatKey)
-    setPageState({ key: chatKey, page: kept?.page ?? null, older: kept?.older ?? [], cursor: kept?.cursor })
+    const initialState = { key: chatKey, page: kept?.page ?? null, older: kept?.older ?? [], cursor: kept?.cursor }
+    pageStateRef.current = initialState
+    setPageState(initialState)
     history.current = createChatHistory(kept?.cursor, historyHead(kind, kept?.page))
     setLoadingOlder(false)
     setGone(false)
@@ -300,7 +324,11 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
       const next = await readChat(call, kind, id, active.cursor)
       if (generation.current !== gen || history.current !== active) return
       active.cursor = next.cursor
-      setPageState(prev => (prev.key !== chatKey ? prev : { ...prev, older: [...next.items, ...prev.older], cursor: next.cursor }))
+      const nextOlder = (prev: { key: string; page: ChatPage | null; older: ChatItem[]; cursor: unknown }) => (
+        prev.key !== chatKey ? prev : { ...prev, older: [...next.items, ...prev.older], cursor: next.cursor }
+      )
+      pageStateRef.current = nextOlder(pageStateRef.current)
+      setPageState(nextOlder)
     } catch { /* keep the page we have */ }
     finally {
       active.loading = false

@@ -607,7 +607,14 @@ export function install(rt) {
         })
       }
       // The newest part shows what the running round has said so far, where its call sits.
+      // Collect settled `tool/result` callIds before splicing so neither same-page unparseable
+      // results nor results from newer empty pages of this scan splice stale live rows.
       if (cursor === undefined && curIndex === parts.length - 1) {
+        for (const event of events) {
+          if (event?.type !== 'tool/result') continue
+          const callId = event.data?.message?.toolCallId
+          if (typeof callId === 'string') settledCallIds.add(callId)
+        }
         for (const { callId, at } of built.open.reverse()) {
           if (settledCallIds.has(callId)) continue
           const round = rt.roomProgress.get(callId)
@@ -615,11 +622,6 @@ export function install(rt) {
           const said = Number.isInteger(round.from) ? rt.groupRows?.(room.id, round.from, undefined, round.anchor) ?? [] : round.replies ?? []
           const live = stampPartSession(said.map((reply, idx) => replyItem(reply, `${callId}:${idx}`, { live: true })).filter(Boolean), curPart.sessionId)
           partItems.splice(at, 0, ...live)
-        }
-        for (const event of events) {
-          if (event?.type !== 'tool/result') continue
-          const callId = event.data?.message?.toolCallId
-          if (typeof callId === 'string') settledCallIds.add(callId)
         }
       }
 

@@ -66,8 +66,11 @@ function start(config = {}) {
         }
         return { accepted: true }
       },
-      page: async ({ address, beforeSeq, maxMessages }) => {
-        const all = (history[address.sessionId] ?? []).filter(event => beforeSeq === undefined || event.seq < beforeSeq)
+      page: async ({ address, beforeSeq, throughSeq, maxMessages }) => {
+        const all = (history[address.sessionId] ?? []).filter(event => (
+          (throughSeq === undefined || event.seq <= throughSeq)
+          && (beforeSeq === undefined || event.seq < beforeSeq)
+        ))
         const events = maxMessages === undefined ? all : all.slice(-maxMessages)
         return { records: events.map(event => ({ event })), hasMore: events.length < all.length }
       },
@@ -2343,9 +2346,13 @@ test('room-chat skips consecutive filtered tail pages, splices open live rounds,
     user(1, 'Visible before hidden tail', 10),
     relayCall(2, 'call-live'),
     relayCall(3, 'call-settled'),
+    relayCall(4, 'call-unparseable-same-page'),
+    // Non-JSON tool/result leaves `call-unparseable-same-page` inside `roomItems().open`;
+    // `settledCallIds` collected BEFORE splicing must still block stale live rows on this page.
+    relayResult(5, 'call-unparseable-same-page', 'Error: malformed relay output'),
   ]
-  // Append 140 invisible/filtered events (> 2 ROOM_PAGE windows of 60) plus the settled empty result on the newest page.
-  for (let seq = 4; seq <= 143; seq += 1) {
+  // Append 140 invisible/filtered events (> 2 ROOM_PAGE windows of 60) plus the settled result on the newest page.
+  for (let seq = 6; seq <= 143; seq += 1) {
     events.push({
       seq,
       time: seq,
@@ -2353,16 +2360,20 @@ test('room-chat skips consecutive filtered tail pages, splices open live rounds,
       data: { source: { kind: 'bot', role: 'post', senderSessionId: chief, senderName: 'Chief', done: true }, content: [{ type: 'text', text: 'done' }] },
     })
   }
-  events.push(relayResult(144, 'call-settled', []))
+  events.push(relayResult(144, 'call-settled', 'Error: settled on newer page'))
   history[room.id] = events
   rt.roomProgress.set('call-live', {
     roomId: room.id,
     replies: [{ botId: chief, name: 'Chief', text: 'Still running', time: 150 }],
   })
-  // Simulate a race where call-settled's tool/result already landed on page 1 while roomProgress has not deleted it yet.
+  // Simulate a race where both settled calls' tool/results already landed while roomProgress still lists them.
   rt.roomProgress.set('call-settled', {
     roomId: room.id,
-    replies: [{ botId: chief, name: 'Chief', text: 'Stale settled reply', time: 145 }],
+    replies: [{ botId: chief, name: 'Chief', text: 'Stale cross-page reply', time: 145 }],
+  })
+  rt.roomProgress.set('call-unparseable-same-page', {
+    roomId: room.id,
+    replies: [{ botId: chief, name: 'Chief', text: 'Stale same-page reply', time: 12 }],
   })
 
   const page = (await call('room-chat', { roomId: room.id })).value
@@ -2459,6 +2470,19 @@ test('room-chat skips calling sessionController.page on a freshly empty live par
   const res = (await call('room-chat', { roomId: room.id })).value
   assert.deepEqual(calledSessions, [[room.id, 1]])
   assert.deepEqual(res.items.map(item => [item.sessionId, item.id, item.text]), [[room.id, '1', 'Old part kept']])
+  assert.equal(res.cursor, null)
   assert.equal(res.tip.sessionId, 's-room-zero')
   assert.equal(res.tip.seq, -1)
+
+  // When live session seq is lower than archived part throughSeq, use Math.min(live - 1, boundThrough).
+  history[room.id].push(user(3, 'Beyond live cap', 30))
+  saved.parts = [{ sessionId: room.id, endedAt: 30, throughSeq: 3 }]
+  ctx.sessionController.resolveAgent = async sessionId => ({
+    agent: { session: { id: sessionId, seq: sessionId === 's-room-zero' ? 0 : 3 } },
+  })
+  calledSessions.length = 0
+  const cappedByLive = (await call('room-chat', { roomId: room.id })).value
+  assert.deepEqual(calledSessions, [[room.id, 2]])
+  assert.deepEqual(cappedByLive.items.map(item => item.id), ['1', '2'])
+  assert.equal(cappedByLive.cursor, null)
 })

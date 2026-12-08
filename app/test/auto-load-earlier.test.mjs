@@ -56,6 +56,7 @@ const { outputFiles } = await build({
       export { Chat } from './ui/src/chat.js'
       export {
         MAX_AUTO_FILL_PAGES,
+        clearScrollPositionCache,
         mergeLatestPage,
         prependRoomItems,
         shouldAutoFillEarlier,
@@ -121,6 +122,13 @@ class TestComponent {
   setState(next) { this.state = { ...this.state, ...(typeof next === 'function' ? next(this.state, this.props) : next) } }
 }
 const MEMO_TYPE = Symbol.for('react.memo')
+let deferStateUpdaters = false
+let strictDoubleInvoke = false
+let pendingStateUpdates = []
+function flushStateUpdates() {
+  const queue = pendingStateUpdates.splice(0)
+  for (const run of queue) run()
+}
 const react = {
   Component: TestComponent,
   Fragment: 'fragment',
@@ -129,7 +137,18 @@ const react = {
   createElement: (type, props, ...children) => ({ type, props: { ...props, children: children.flat(Infinity) } }),
   useState: (initial) => {
     const cell = slot(() => ({ value: typeof initial === 'function' ? initial() : initial }))
-    return [cell.value, next => { cell.value = typeof next === 'function' ? next(cell.value) : next }]
+    return [cell.value, (next) => {
+      const apply = () => {
+        if (typeof next === 'function') {
+          if (strictDoubleInvoke) next(cell.value)
+          cell.value = next(cell.value)
+        } else {
+          cell.value = next
+        }
+      }
+      if (deferStateUpdaters) pendingStateUpdates.push(apply)
+      else apply()
+    }]
   },
   useRef: initial => slot(() => ({ current: initial === null ? defaultField : initial })),
   useEffect: effect,
@@ -225,7 +244,7 @@ const sandbox = {
   fetch: (...args) => sse.fetch(...args),
 }
 runInNewContext(outputFiles[0].text, sandbox)
-const { Chat, MAX_AUTO_FILL_PAGES, mergeLatestPage, prependRoomItems, shouldAutoFillEarlier } = moduleObj.exports
+const { Chat, MAX_AUTO_FILL_PAGES, clearScrollPositionCache, mergeLatestPage, prependRoomItems, shouldAutoFillEarlier } = moduleObj.exports
 
 const resolveType = type => (type && typeof type === 'object' && type.$$typeof === MEMO_TYPE ? type.type : type)
 const expand = (node, path = 'root') => {
@@ -258,6 +277,7 @@ const mount = (props) => {
     effects: [],
     props,
     render(next = instance.props) {
+      flushStateUpdates()
       instance.props = next
       current = instance
       const out = expand(react.createElement(Chat, next))
@@ -282,6 +302,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve))
 const plain = value => JSON.parse(JSON.stringify(value))
 
 function makeRoomTeam(rooms = [{ id: 'r1', name: 'YTC01', members: ['b1'] }]) {
+  clearScrollPositionCache()
   const listeners = new Set()
   const roomsById = Object.fromEntries(rooms.map(room => [room.id, room]))
   const roster = {
@@ -319,11 +340,11 @@ function makeRoomTeam(rooms = [{ id: 'r1', name: 'YTC01', members: ['b1'] }]) {
   }
 }
 
-test('pure helpers: mergeLatestPage preserves displayed items on empty filtered tail page and clears on null cursor', () => {
+test('pure helpers: mergeLatestPage preserves displayed items on empty part rollover and keeps resumable cursor on intra-part empty scan', () => {
   const existing = [{ id: '1', sessionId: 'r1', kind: 'user', text: 'hello', time: 10 }]
   const cur = { part: 0, beforeSeq: 1 }
   assert.deepEqual(plain(mergeLatestPage(existing, cur, [], { part: 0 })), { items: existing, cursor: cur })
-  assert.deepEqual(plain(mergeLatestPage(existing, cur, [], { part: 0, beforeSeq: 120 })), { items: existing, cursor: cur })
+  assert.deepEqual(plain(mergeLatestPage(existing, null, [], { part: 0, beforeSeq: 1021 })), { items: [], cursor: { part: 0, beforeSeq: 1021 } })
   assert.deepEqual(plain(mergeLatestPage(existing, cur, [], null)), { items: [], cursor: null })
 })
 
@@ -730,32 +751,123 @@ test('DM auto-loads earlier session-page while following when tail contains only
   }
 })
 
-test('group chat drops stale queued earlier cursor when a full refresh advances the cursor, and stops auto-fill on repeating cursor', async () => {
+test('group chat recovers sandwiched visible messages in order after an empty filtered tail refresh', async () => {
   defaultField = makeField()
+  const calls = []
+  let fullPhase = 0
+  sandbox.__testCall = async (_endpoint, body) => {
+    calls.push(plain(body))
+    if (body.cursor) {
+      assert.deepEqual(plain(body.cursor), { part: 0, beforeSeq: 1021 })
+      return {
+        roomId: 'r1',
+        items: [
+          { id: '1000', sessionId: 'r1', kind: 'user', text: 'M-1000', time: 1000 },
+          { id: '1005', sessionId: 'r1', kind: 'user', text: 'V-1005 sandwiched', time: 1005 },
+        ],
+        cursor: null,
+      }
+    }
+    fullPhase += 1
+    if (fullPhase === 1) {
+      return {
+        roomId: 'r1',
+        tip: { boot: 'b1', sessionId: 'r1', part: 0, seq: 1000, roomSeq: 1, openCounts: {} },
+        items: [{ id: '1000', sessionId: 'r1', kind: 'user', text: 'M-1000', time: 1000 }],
+        cursor: null,
+      }
+    }
+    // Reconnect full refresh after >480 invisible tail events returned an empty scan checkpoint.
+    return {
+      roomId: 'r1',
+      tip: { boot: 'b1', sessionId: 'r1', part: 0, seq: 1500, roomSeq: 2, openCounts: {} },
+      items: [],
+      cursor: { part: 0, beforeSeq: 1021 },
+    }
+  }
+  const { team, emit } = makeRoomTeam()
+  const inst = mount({ sessionId: 'r1', team })
+  try {
+    inst.render()
+    await tick()
+    let tree = inst.render()
+    assert.deepEqual(plain(all(tree, n => n.type === 'chat-rows')[0].props.items.map(i => i.text)), ['M-1000'])
+
+    emit('hello', { resumed: false })
+    await tick()
+    inst.render() // sees empty view + resumable cursor 1021 -> triggers auto-fill immediately
+    await tick()
+    tree = inst.render()
+    assert.deepEqual(plain(all(tree, n => n.type === 'chat-rows')[0].props.items.map(i => i.text)), [
+      'M-1000',
+      'V-1005 sandwiched',
+    ])
+    assert.equal(all(tree, n => n.type === 'button' && n.props?.className === 'bt-soft').length, 0)
+  } finally {
+    inst.unmount()
+  }
+})
+
+test('group chat stops auto-fill on a non-advancing repeating cursor and allows manual retry', async () => {
+  defaultField = makeField()
+  const calls = []
+  sandbox.__testCall = async (_endpoint, body) => {
+    calls.push(plain(body))
+    if (body.cursor) {
+      return { roomId: 'r1', items: [], cursor: plain(body.cursor) }
+    }
+    return {
+      roomId: 'r1',
+      tip: { boot: 'b1', sessionId: 'r1', part: 0, seq: 50, roomSeq: 1, openCounts: {} },
+      items: [],
+      cursor: { part: 0, beforeSeq: 50 },
+    }
+  }
+  const { team } = makeRoomTeam()
+  const inst = mount({ sessionId: 'r1', team })
+  try {
+    for (let i = 0; i < 4; i += 1) {
+      inst.render()
+      await tick()
+    }
+    const tree = inst.render()
+    assert.equal(calls.filter(c => c.cursor?.beforeSeq === 50).length, 1, 'repeating cursor auto-tried once only')
+    const loadBtn = all(tree, n => n.type === 'button' && n.props?.className === 'bt-soft')[0]
+    assert.ok(loadBtn, 'Load earlier stays visible for manual retry')
+    loadBtn.props.onClick()
+    await tick()
+    assert.equal(calls.filter(c => c.cursor?.beforeSeq === 50).length, 2, 'manual click clears tried cursor and retries')
+  } finally {
+    inst.unmount()
+  }
+})
+
+test('group chat drops stale queued earlier cursor under deferred React 19 state batching and StrictMode double-invoked updaters', async () => {
+  defaultField = makeField()
+  deferStateUpdaters = true
+  strictDoubleInvoke = true
   const calls = []
   let releaseRefresh = null
   let phase = 0
   sandbox.__testCall = async (_endpoint, body) => {
     calls.push(plain(body))
     if (body.cursor) {
-      // Non-advancing cursor reply: repeats the exact requested cursor.
-      return { roomId: 'r1', items: [], cursor: plain(body.cursor) }
+      return { roomId: 'r1', items: [{ id: '1', sessionId: 'r1', kind: 'user', text: 'stale-old' }], cursor: null }
     }
     phase += 1
     if (phase === 1) {
       return {
         roomId: 'r1',
         tip: { boot: 'b1', sessionId: 'r1', part: 0, seq: 10, roomSeq: 1, openCounts: {} },
-        items: [{ id: '10', sessionId: 'r1', kind: 'user', text: 'initial', time: 10 }],
+        items: [{ id: '10', sessionId: 'r1', kind: 'user', text: 'old-10', time: 10 }],
         cursor: { part: 0, beforeSeq: 10 },
       }
     }
     await new Promise((resolve) => { releaseRefresh = resolve })
-    // Full refresh truncation burst moves cursor from beforeSeq: 10 to beforeSeq: 100.
     return {
       roomId: 'r1',
       tip: { boot: 'b1', sessionId: 'r1', part: 0, seq: 160, roomSeq: 2, openCounts: {} },
-      items: [],
+      items: [{ id: '160', sessionId: 'r1', kind: 'user', text: 'burst-160', time: 160 }],
       cursor: { part: 0, beforeSeq: 100 },
     }
   }
@@ -766,28 +878,20 @@ test('group chat drops stale queued earlier cursor when a full refresh advances 
     await tick()
     let tree = inst.render()
     const loadBtn = all(tree, n => n.type === 'button' && n.props?.className === 'bt-soft')[0]
-    assert.ok(loadBtn)
-
-    // Trigger an unresumed hello (forces full refresh), queue the old beforeSeq: 10 click while busy.
     emit('hello', { resumed: false })
-    loadBtn.props.onClick()
+    loadBtn.props.onClick() // queues stale { part: 0, beforeSeq: 10 }
     releaseRefresh?.()
+    // Updaters remain queued (unflushed) while finally() decides whether to run earlierQueued.
     await tick()
     await tick()
+    assert.equal(calls.some(c => c.cursor?.beforeSeq === 10), false, 'stale queued cursor dropped before setView updaters flush')
     tree = inst.render()
-
-    // mergeLatestPage keeps existing visible item (`initial`) and existing cursor (`beforeSeq: 10`) on empty filtered refresh!
-    assert.deepEqual(plain(all(tree, n => n.type === 'chat-rows')[0].props.items.map(i => i.text)), ['initial'])
-    assert.equal(calls.filter(c => c.cursor?.beforeSeq === 10).length, 1, 'non-advancing cursor tried once only')
-
-    // Re-rendering does not loop on the repeating cursor.
-    for (let i = 0; i < 3; i += 1) {
-      inst.render()
-      await tick()
-    }
-    assert.equal(calls.filter(c => c.cursor?.beforeSeq === 10).length, 1, 'repeating cursor does not auto-retry')
+    assert.deepEqual(plain(all(tree, n => n.type === 'chat-rows')[0].props.items.map(i => i.text)), ['burst-160'])
   } finally {
     inst.unmount()
+    flushStateUpdates()
+    deferStateUpdaters = false
+    strictDoubleInvoke = false
   }
 })
 
