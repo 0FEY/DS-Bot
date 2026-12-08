@@ -76,10 +76,10 @@ function formatApprovalCopy(bot, details) {
         : details.spec
       const slotEn = details.slot ? ` and switch the team "${details.slot}" slot to it` : ''
       const slotZh = details.slot ? `并切换团队的「${details.slot}」槽位` : ''
-      const buildsEn = details.approvedBuilds?.length ? ` with build scripts allowed for ${details.approvedBuilds.join(', ')}` : ''
-      const buildsZh = details.approvedBuilds?.length ? `（并允许 ${details.approvedBuilds.join('、')} 的安装脚本）` : ''
+      const buildsEn = details.approvedBuilds?.length ? ` with persistent build-script approval for ${details.approvedBuilds.join(', ')} in this profile` : ''
+      const buildsZh = details.approvedBuilds?.length ? `（并为此配置持久允许 ${details.approvedBuilds.join('、')} 的安装脚本）` : ''
       const regEn = details.registry ? ` from registry ${details.registry}` : ''
-      const regZh = details.registry ? `（来源源 ${details.registry}）` : ''
+      const regZh = details.registry ? `（来源 ${details.registry}）` : ''
       const disabledEn = details.enableAfterInstall === false ? ' (installed disabled)' : ''
       const disabledZh = details.enableAfterInstall === false ? '（仅安装不启用）' : ''
       return {
@@ -293,13 +293,13 @@ export function installPluginManagerBridge(rt, api) {
       const slice = dshItems.slice(page.offset, page.offset + page.limit)
       const entries = slice.map(item => ({
         name: item.packageName || item.id,
-        official: item.trust === 'official',
+        official: Boolean(item.official),
         enabled: Boolean(item.active),
         installed: Boolean(item.installed),
         removable: Boolean(item.removable),
         ...(item.version ? { version: item.version } : {}),
         ...(item.description ? { description: item.description } : {}),
-        ...(item.installSpec ? { installTarget: { spec: item.installSpec } } : {}),
+        ...(item.official && item.installSpec ? { installTarget: { spec: item.installSpec, ...(item.version ? { version: item.version } : {}) } } : {}),
         dsBotId: item.id,
         dsBotStatus: item.status,
         ...(item.slot ? { slot: item.slot, slotActive: view.slots?.[item.slot]?.active ?? null } : {}),
@@ -330,7 +330,11 @@ export function installPluginManagerBridge(rt, api) {
       if (typeof pluginManager?.listVersionExemptions !== 'function') {
         return failResult('operation-error', 'Version exemption listing is unavailable in this environment.')
       }
-      return okResult(pluginManager.listVersionExemptions())
+      const runtimeVersion = await api.runtimeVersion?.()
+      return okResult({
+        ...(runtimeVersion ? { runtimeVersion } : {}),
+        ...pluginManager.listVersionExemptions(),
+      })
     }
 
     const isBundleMutation = action === 'install_bundle' || action === 'remove_bundle' || action === 'set_bundle'
@@ -408,8 +412,14 @@ export function installPluginManagerBridge(rt, api) {
         Array.isArray(bundle.rows) && bundle.rows.some(r => r.entryId === rawTarget || (entry.patchId && r.rowId === entry.patchId)),
       )
       const ownerPkg = owningBundle?.name ?? packageNameFromModule(entry.moduleName)
-      if (ownerPkg && api.isSystemPackage?.(ownerPkg)) {
-        return failResult('management-required', `"${rawTarget}" belongs to host system bundle "${ownerPkg}" and cannot be changed.`)
+      if ((owningBundle && api.isSystemPackage?.(owningBundle)) || (ownerPkg && api.isSystemPackage?.(ownerPkg))) {
+        return failResult('management-required', `"${rawTarget}" belongs to host system bundle "${ownerPkg || owningBundle?.name}" and cannot be changed.`)
+      }
+      if (!ownerPkg && args.enabled) {
+        return failResult(
+          'operation-error',
+          `Could not identify the owning bundle for "${rawTarget}", so DS Bot cannot verify its security or slot status before enabling. Ask the user to manage it in Settings → Plugins.`,
+        )
       }
       const ownerItem = ownerPkg ? resolveDshItem(view.plugins, ownerPkg).item : null
       if (ownerItem?.slot) {
@@ -445,7 +455,11 @@ export function installPluginManagerBridge(rt, api) {
       }
     }
 
-    const resolved = resolveDshItem(view.plugins, rawTarget)
+    let resolved = resolveDshItem(view.plugins, rawTarget)
+    if (!resolved.item && !resolved.ambiguous) {
+      const aliasTargetId = api.resolveCatalogIdForPackage?.(rawTarget.replace(/^dsh:/, ''))
+      if (aliasTargetId) resolved = resolveDshItem(view.plugins, aliasTargetId)
+    }
     if (resolved.ambiguous) {
       return failResult('operation-error', `"${rawTarget}" matches multiple plugins: ${resolved.ambiguous.join(', ')}. Pass an exact bundle package name from list_bundles.`)
     }
@@ -478,7 +492,7 @@ export function installPluginManagerBridge(rt, api) {
         }
       }
       if (!api.canInstallBundles()) {
-        return failResult('operation-error', `Plugin installation is unavailable in this environment. Tell the user to install manually via: dsh plugin add ${installSpec}`)
+        return failResult('operation-error', `Plugin installation is unavailable in this environment. Tell the user to install manually via: dsh plugin --profile <profile> add ${installSpec}`)
       }
       try {
         await api.assertInstallAllowed({ id: item?.id, spec: installSpec, signal: exec.signal })
@@ -518,15 +532,19 @@ export function installPluginManagerBridge(rt, api) {
         const pending = api.pendingRestartFor?.(result?.bundle || after?.packageName)
         const application = pending || result?.application === 'restart-required' || after?.status === 'restart-required'
           ? 'restart-required'
-          : 'applied'
+          : result?.application === 'overridden'
+            ? 'overridden'
+            : 'applied'
         const restartReason = result?.restartReason || after?.restartReason || pending?.reason || undefined
         const nextStep = application === 'restart-required'
           ? `Tell the user to restart DS Bot to finish loading this plugin${restartReason ? ` (${restartReason})` : ''}.`
-          : after?.status === 'consent-required'
-            ? `Installed disabled and requires consent approval in Settings → Plugins${after.error ? ` (${after.error})` : ''}.`
-            : after?.status === 'error' || after?.status === 'killed' || after?.status === 'unverifiable'
-              ? `Plugin installed with status ${after.status}${after.error ? `: ${after.error}` : ''}.`
-              : undefined
+          : application === 'overridden'
+            ? 'Installed, but a higher-priority layer such as the agent preset overrides activation; tell the user it is not in effect.'
+            : after?.status === 'consent-required'
+              ? `Installed disabled and requires consent approval in Settings → Plugins${after.error ? ` (${after.error})` : ''}.`
+              : after?.status === 'error' || after?.status === 'killed' || after?.status === 'unverifiable'
+                ? `Plugin installed with status ${after.status}${after.error ? `: ${after.error}` : ''}.`
+                : undefined
         return okResult({
           changed: true,
           application,
@@ -572,16 +590,24 @@ export function installPluginManagerBridge(rt, api) {
         return failResult('operation-error', error.message)
       }
       try {
-        const nextView = await enqueueMutation(exec.signal, () => api.removePlugin(item.id))
+        const out = await enqueueMutation(exec.signal, () => api.removePlugin(item.id))
+        const nextView = out?.view ?? out
+        const pmResult = out?.result
         const pending = item.packageName ? api.pendingRestartFor?.(item.packageName) : null
-        const application = pending ? 'restart-required' : 'applied'
-        const restartReason = pending?.reason || undefined
+        const application = pending || pmResult?.application === 'restart-required'
+          ? 'restart-required'
+          : pmResult?.application === 'overridden'
+            ? 'overridden'
+            : 'applied'
+        const restartReason = pmResult?.restartReason || pending?.reason || undefined
         const slotActive = item.slot ? nextView?.slots?.[item.slot]?.active : undefined
         const nextStep = application === 'restart-required'
           ? `Tell the user to restart DS Bot to finish unloading ${item.packageName || item.id}${restartReason ? ` (${restartReason})` : ''}; its tools are hidden until restart.`
-          : undefined
+          : application === 'overridden'
+            ? 'Saved, but a higher-priority layer such as the agent preset overrides this change; tell the user it is not in effect.'
+            : undefined
         return okResult({
-          changed: true,
+          changed: pmResult?.changed ?? true,
           application,
           stage: 'remove',
           target: item.packageName || item.id,
@@ -610,7 +636,17 @@ export function installPluginManagerBridge(rt, api) {
           changed: false,
           application: 'applied',
           target: item.packageName || item.id,
+          enabled: false,
           nextStep: `${item.packageName || item.id} is already inactive in the "${item.slot}" slot.`,
+        })
+      }
+      if (!item.slot && Boolean(item.active) === enabling && !api.pendingRestartFor?.(item.packageName)) {
+        return okResult({
+          changed: false,
+          application: 'applied',
+          target: item.packageName || item.id,
+          enabled: enabling,
+          nextStep: `${item.packageName || item.id} is already ${enabling ? 'enabled' : 'disabled'}.`,
         })
       }
       if (enabling && item.status === 'killed') {
@@ -637,17 +673,27 @@ export function installPluginManagerBridge(rt, api) {
         return failResult('operation-error', error.message)
       }
       try {
-        const nextView = await enqueueMutation(exec.signal, () => api.togglePlugin(item.id, enabling))
+        const out = await enqueueMutation(exec.signal, () => api.togglePlugin(item.id, enabling))
+        const nextView = out?.view ?? out
+        const pmResult = out?.result
         const after = nextView?.plugins ? resolveDshItem(nextView.plugins, item.id).item : null
         const pending = item.packageName ? api.pendingRestartFor?.(item.packageName) : null
-        const application = pending || after?.status === 'restart-required' ? 'restart-required' : 'applied'
-        const restartReason = after?.restartReason || pending?.reason || undefined
+        const application = pending || pmResult?.application === 'restart-required' || after?.status === 'restart-required'
+          ? 'restart-required'
+          : pmResult?.application === 'overridden'
+            ? 'overridden'
+            : 'applied'
+        const restartReason = pmResult?.restartReason || after?.restartReason || pending?.reason || undefined
         const slotActive = item.slot ? nextView?.slots?.[item.slot]?.active : undefined
         const nextStep = application === 'restart-required'
           ? `Tell the user to restart DS Bot to apply this change${restartReason ? ` (${restartReason})` : ''}.`
-          : undefined
+          : application === 'overridden'
+            ? 'Saved, but a higher-priority layer such as the agent preset overrides it; tell the user it is not in effect.'
+            : enabling && item.slot && slotActive && slotActive !== item.id
+              ? `Saved, but the "${item.slot}" slot is currently running "${slotActive}" instead of "${item.id}"${after?.error ? ` (${after.error})` : ''}.`
+              : undefined
         return okResult({
-          changed: true,
+          changed: pmResult?.changed ?? true,
           application,
           target: item.packageName || item.id,
           enabled: enabling,

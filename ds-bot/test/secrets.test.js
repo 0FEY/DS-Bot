@@ -758,7 +758,7 @@ test('replacement values exposed to the shell are redacted while the vault write
   try {
     const value = bench.env('b2', 'echo $DSH_SECRET_DEMO_TOKEN').DSH_SECRET_DEMO_TOKEN
     assert.ok(value === initial || value === replacement)
-    const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+    const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack' && listener.name !== 'bridgeBotPluginManager').at(-1)
     const result = await execute({}, async () => ({ isError: false, value: { stdout: value } }))
     assert.equal(result.value.stdout === '[secret:DEMO_TOKEN]', true)
   } finally {
@@ -783,7 +783,7 @@ for (const { endpoint, duplicate, fail } of [
   if (duplicate) assert.equal((await bench.call('secret-set', { name: 'OTHER_TOKEN', value: initial })).ok, true)
   const previous = bench.env('b2', 'echo $DSH_SECRET_DEMO_TOKEN').DSH_SECRET_DEMO_TOKEN
   assert.ok(previous === initial)
-  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack' && listener.name !== 'bridgeBotPluginManager').at(-1)
   const redactOutput = async value => (await execute({}, async () => ({ isError: false, value: { stdout: value } }))).value.stdout
   const blocked = pauseVaultWrite(t, bench.home, { fail })
   const save = bench.call(endpoint, { name, value: replacement })
@@ -878,7 +878,7 @@ test('group shell results hide key names and values across a completed rotation'
   await bench.tool('request_secret', { name, purpose: 'Group work' }, 'g-b2')
   const [request] = (await bench.view()).secretRequests.b2
   assert.equal((await bench.call('secret-set', { requestId: request.id, value: initial })).ok, true)
-  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack' && listener.name !== 'bridgeBotPluginManager').at(-1)
   const command = 'echo $DSH_SECRET_GROUP_TEST_KEY'
   const exec = { name: 'vault_shell', agent: { id: 'g-b2' }, arguments: { command } }
   const output = stdout => ({ isError: false, value: { stdout } })
@@ -906,7 +906,7 @@ test('group vault shell masks short values inside stdout and stderr', async (t) 
   t.after(bench.stop)
   const value = '1749'
   assert.equal((await bench.call('secret-set', { name: 'PIN_KEY', value })).ok, true)
-  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack' && listener.name !== 'bridgeBotPluginManager').at(-1)
   const result = await execute({ name: 'vault_shell', agent: { id: 'g-b2' } }, async () => ({
     value: { stdout: `prefix${value}suffix`, stderr: `errorPIN${value}invalid` },
   }))
@@ -920,7 +920,7 @@ test('group shell results mask the vault environment name, bare key, and purpose
   const value = fresh()
   const purpose = 'private vault purpose'
   assert.equal((await bench.call('secret-set', { name, value, purpose })).ok, true)
-  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack' && listener.name !== 'bridgeBotPluginManager').at(-1)
   const result = await execute({ name: 'vault_shell', agent: { id: 'g-b2' } }, async () => ({
     value: { stdout: `DSH_SECRET_${name}=${value}`, stderr: `${name}: ${purpose}; NOT_PRIVATE_KEY` },
   }))
@@ -954,7 +954,7 @@ test('tool results and model requests lose the values', async (t) => {
   await bench.call('secret-set', { name: 'DEMO_TOKEN', value })
   // The team tools' listener (working_directory) registers first; the schedule list's
   // registers after this one.
-  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack' && listener.name !== 'bridgeBotPluginManager').at(-1)
   const ok = await execute({}, async () => ({ isError: false, value: { kind: 'foreground', stdout: { text: `${value}\n`, truncated: false } }, content: [{ type: 'text', text: value }], meta: { stdout: value } }))
   assert.equal(ok.isError, false)
   assert.deepEqual(ok.value, { kind: 'foreground', stdout: { text: '[secret:DEMO_TOKEN]\n', truncated: false } })
@@ -1578,7 +1578,7 @@ test('multiline redaction covers LF, CRLF, JSON-escaped, URL-encoded, and space-
   assert.equal(priorityRedact(`exact=${partA} ${partB}; multi=${partA}\n${partB}`), 'exact=[secret:EXACT]; multi=[secret:MULTI]')
 
   // Host pipeline redacts CRLF and collapsed output on both tools/execute and llm/stream.
-  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack' && listener.name !== 'bridgeBotPluginManager').at(-1)
   const toolRes = await execute({}, async () => ({
     isError: false,
     value: { stdout: { text: `win=${crlf}\nbash=${collapsed}\n` } },

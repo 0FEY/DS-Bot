@@ -128,6 +128,7 @@ function startEnv({
   approvalOutcome = 'allowed-once',
   withoutApproval = false,
   readOnly,
+  runtimeVersion,
 } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-plugin-bridge-'))
   const baseState = state ?? {
@@ -154,6 +155,11 @@ function startEnv({
   const services = {
     ...(pm ? { pluginManager: pm } : {}),
     ...(approvalService ? { approval: approvalService } : {}),
+    ...(runtimeVersion ? {
+      loader: {
+        import: async mod => (mod === '@deepseek-ai/dsh-app-boot' ? { getDshRuntimeVersion: () => runtimeVersion } : {}),
+      },
+    } : {}),
   }
   const ctx = fakeContext({ services })
   if (withoutApproval) {
@@ -227,6 +233,7 @@ test('zero new tools added to rt.teamTools; list_* bypasses danger-full-access p
       plugins: [{ entryId: 'entry-ego', moduleName: 'dsh-ego-browser', patchId: 'ego-row', enabled: true, meta: { title: 'Ego' } }],
       exemptions: { exemptions: { 'pkg@1.0.0': ['0.9.0'] }, warnings: [] },
     },
+    runtimeVersion: '0.10.2',
   })
   t.after(env.stop)
   await env.rt.load()
@@ -251,6 +258,7 @@ test('zero new tools added to rt.teamTools; list_* bypasses danger-full-access p
 
   const listExemptRes = await env.invokePluginManager({ action: 'list_version_exemptions' }, { botId: 'agy1' })
   assert.deepEqual(listExemptRes.parsed.exemptions, { 'pkg@1.0.0': ['0.9.0'] })
+  assert.equal(listExemptRes.parsed.runtimeVersion, '0.10.2')
   assert.equal(env.getNextCalls(), 0)
   assert.equal(env.approvalRequests.length, 0)
 
@@ -642,4 +650,63 @@ test('set_plugin and set_version_exemption enforce security guards and mandatory
   assert.match(env.approvalRequests[1].displayReason.zh, /崩溃或数据丢失/)
   assert.equal(env.pm.calls.some(c => c.op === 'setVersionExemption' && c.target === 'dsh-normal-plugin@1.0.0'), true)
   assert.equal(env.getNextCalls(), 0)
+})
+
+test('set_bundle/remove_bundle propagate overridden, skip no-op prompts, and set_plugin fails closed on unknown owner or heuristic system bundle', async (t) => {
+  const env = startEnv({
+    bundles: [
+      {
+        name: 'dsh-overridden-pkg',
+        version: '1.0.0',
+        enabled: false,
+        removable: true,
+        rows: [{ rowId: 'ov-row', moduleName: 'dsh-overridden-pkg', entryId: 'entry-ov' }],
+      },
+      {
+        name: 'custom-host-engine',
+        version: '1.0.0',
+        enabled: true,
+        removable: false,
+        optional: false,
+        readOnlyReason: 'management-required',
+        rows: [{ rowId: 'eng-row', moduleName: 'custom-host-engine/ui', entryId: 'entry-eng' }],
+      },
+    ],
+    pmOverrides: {
+      plugins: [
+        { entryId: 'entry-eng', moduleName: 'custom-host-engine/ui', patchId: 'eng-row', enabled: true },
+        { entryId: 'entry-unknown', moduleName: '', patchId: 'orphan-row', enabled: false },
+      ],
+      setBundleEnabled: name => ({ changed: true, application: 'overridden', stage: 'enable', target: name }),
+      removeBundle: name => ({ changed: true, application: 'overridden', stage: 'remove', target: name }),
+    },
+  })
+  t.after(env.stop)
+  await env.rt.load()
+
+  // Non-slot set_bundle no-op returns changed:false without opening an approval card.
+  const noopRes = await env.invokePluginManager({ action: 'set_bundle', target: 'dsh-overridden-pkg', enabled: false })
+  assert.equal(noopRes.parsed.changed, false)
+  assert.equal(noopRes.parsed.application, 'applied')
+  assert.equal(env.approvalRequests.length, 0)
+
+  // set_bundle propagates `overridden` with nextStep instead of falsely claiming `applied`.
+  const ovSet = await env.invokePluginManager({ action: 'set_bundle', target: 'dsh-overridden-pkg', enabled: true })
+  assert.equal(ovSet.parsed.application, 'overridden')
+  assert.match(ovSet.parsed.nextStep, /overrides it/)
+
+  // remove_bundle propagates `overridden` too.
+  const ovRem = await env.invokePluginManager({ action: 'remove_bundle', target: 'dsh-overridden-pkg' })
+  assert.equal(ovRem.parsed.application, 'overridden')
+  assert.match(ovRem.parsed.nextStep, /overrides/)
+
+  // Heuristic system bundle (`management-required` + non-removable + non-optional) is blocked on set_plugin.
+  const engRes = await env.invokePluginManager({ action: 'set_plugin', target: 'entry-eng', enabled: false })
+  assert.equal(engRes.parsed.application, 'failed')
+  assert.equal(engRes.parsed.error.code, 'management-required')
+
+  // Unresolvable owning bundle fails closed on enable before approval.
+  const unkRes = await env.invokePluginManager({ action: 'set_plugin', target: 'entry-unknown', enabled: true })
+  assert.equal(unkRes.parsed.application, 'failed')
+  assert.match(unkRes.parsed.error.diagnostic, /owning bundle/)
 })

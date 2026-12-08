@@ -726,7 +726,7 @@ test('host restart restores unexpired delivery=file redactions and sweep removes
 
   // Unexpired sf-*.secret is restored into redactor (both direct redactSecrets and tools/execute).
   assert.equal(run2.rt.redactSecrets(`leak=${activeSecret}`), 'leak=[secret:DEPLOY_KEY]')
-  const execute = run2.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+  const execute = run2.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack' && listener.name !== 'bridgeBotPluginManager').at(-1)
   const toolRes = await execute({ name: 'bash', agent: { id: 'b2', session: { header: { id: 'b2' } } } }, async () => ({
     isError: false,
     value: { stdout: `out=${activeSecret}` },
