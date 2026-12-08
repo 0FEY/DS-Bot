@@ -367,9 +367,13 @@ export function install(rt) {
   }
 
   async function dshRuntimeVersion() {
-    const appBoot = await loadAppBoot()
-    const version = appBoot?.getDshRuntimeVersion?.()
-    return typeof version === 'string' && version.trim() ? version.trim() : null
+    try {
+      const appBoot = await loadAppBoot()
+      const version = appBoot?.getDshRuntimeVersion?.()
+      return typeof version === 'string' && version.trim() ? version.trim() : null
+    } catch {
+      return null
+    }
   }
 
   async function installedBundleDirOf(packageName) {
@@ -2769,13 +2773,24 @@ function oversizedConsentMessage(hashError) {
 
   // Track in-flight DS Bot plugin mutations so `plugin-manager/changed` emitted
   // inside DSH's file lock does not schedule redundant mid-mutation reconciles.
+  // If a mutation throws mid-flight after mutating DSH state, schedule a coalesced
+  // reconcile once the outermost host mutation unwinds so state self-heals.
   let hostMutationDepth = 0
+  let hostMutationFailed = false
+  let schedulePmChangedReconcile = () => {}
   async function withHostMutation(fn) {
     hostMutationDepth += 1
     try {
       return await fn()
+    } catch (error) {
+      hostMutationFailed = true
+      throw error
     } finally {
       hostMutationDepth -= 1
+      if (hostMutationDepth === 0 && hostMutationFailed) {
+        hostMutationFailed = false
+        schedulePmChangedReconcile()
+      }
     }
   }
 
@@ -3796,7 +3811,7 @@ function oversizedConsentMessage(hashError) {
   let pmChangedTimer = null
   let pmChangedInFlight = false
   let pmChangedDirty = false
-  const schedulePmChangedReconcile = () => {
+  schedulePmChangedReconcile = () => {
     if (stopped || isReadOnly() || hostMutationDepth > 0) return
     if (pmChangedInFlight) {
       pmChangedDirty = true
