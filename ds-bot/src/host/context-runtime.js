@@ -790,9 +790,10 @@ export function install(rt) {
         && applicableLearnedReserve < nextWindow
         && learnedEffectiveInput !== undefined
         && learnedEffectiveInput < currentEffectiveInput
+      // A reserve that no longer fits takes half of the window, the most that linesFor() gives it.
       const effectiveReserve = tightenReserve
         ? applicableLearnedReserve
-        : (nextWindow !== undefined && currentReserve >= nextWindow ? 0 : currentReserve)
+        : (nextWindow !== undefined && currentReserve >= nextWindow ? Math.ceil(nextWindow / 2) : currentReserve)
       const stewardUsable = nextWindow !== undefined
         ? Math.max(nextWindow - effectiveReserve, Math.floor(nextWindow / 2))
         : Infinity
@@ -805,13 +806,10 @@ export function install(rt) {
         && rawInputCeiling < stewardUsable
         && rawInputCeiling < nextWindow
       if (tightenWindow || tightenReserve || tightenInputCeiling) {
-        const nextReserve = tightenReserve
-          ? applicableLearnedReserve
-          : (nextWindow !== undefined && currentReserve >= nextWindow ? 0 : resolved.reserve)
         return {
           ...resolved,
           window: nextWindow,
-          reserve: nextReserve,
+          reserve: effectiveReserve,
           ...(tightenInputCeiling ? { inputCeiling: rawInputCeiling } : {}),
           source: 'learned',
         }

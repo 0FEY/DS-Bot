@@ -1663,6 +1663,42 @@ test('rate/quota limits with combined token wording are never misclassified as c
   assert.equal((await cr.resolveWindow(session)).window, 1_000_000)
 })
 
+test('usage limits per period and standalone output settings stay out of context overflow despite combined token wording', async () => {
+  const usage = [
+    'Usage limit reached: total prompt and completion tokens limit is 1000000 per day',
+    'Total prompt and completion tokens limit is 1,000,000 tokens per month',
+    'Daily combined input and output tokens limit is 1000000',
+  ]
+  const outputConfig = [
+    '400 max_tokens is too large: combined input and output tokens limit is 128000',
+    'max_completion_tokens must be at most 8192; total prompt and completion tokens limit is 128000',
+  ]
+  const ctx = fakeContext()
+  ctx.llm = { resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 }, defaultMaxTokens: 4_000 }) }
+  const cr = installContextRuntime({ ctx, config: {}, state: {} })
+  const route = { provider: 'gateway', model: 'not-an-overflow' }
+
+  for (const message of [...usage, ...outputConfig]) {
+    const failure = { code: 'INVALID_REQUEST', status: 400, message }
+    assert.equal(isContextOverflowMessage(message), false, message)
+    assert.equal(normalizeFailureCode(failure), 'INVALID_REQUEST', message)
+    assert.equal(isTokenContextOverflow(failure), false, message)
+    assert.equal(cr.learnWindowCeiling(route, { ...failure, lastInputTokens: 25_000 }), undefined, message)
+  }
+  for (const message of outputConfig) assert.equal(isOutputConfigLimitMessage(message), true, message)
+  assert.equal(cr.learnedCeilingOf('gateway', 'not-an-overflow'), undefined)
+
+  // The input is part of these overflows, so compacting it does help.
+  for (const message of [
+    'This model accepts at most 128000 combined input and output tokens. Your request has 100000 input tokens and max_tokens is 64000.',
+    'Input tokens plus max_tokens exceed the combined input and output tokens limit of 128000',
+    'Combined input and output tokens limit is 128000',
+  ]) {
+    assert.equal(isOutputConfigLimitMessage(message), false, message)
+    assert.equal(isContextOverflowMessage(message), true, message)
+  }
+})
+
 test('unrecoverable combined overflow where requested output >= combined limit is classified as output config error', () => {
   const unrecoverable = 'This model configuration accepts at most 128000 combined input and output tokens. However, your request has 120 input tokens and asks for 200000 output tokens.'
   assert.equal(parseContextWindowLimit(unrecoverable), 128_000)
@@ -1826,6 +1862,25 @@ test('applyLearned and learnWindowCeiling preserve reserve < window and source:d
   assert.equal(winB.reserve, 4_000)
   assert.ok(winB.reserve < winB.window)
   assert.equal(winB.source, 'learned')
+})
+
+test('a learned window smaller than the configured output reserve still leaves half of it for the output', async () => {
+  const ctx = fakeContext()
+  ctx.llm = { resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 }, defaultMaxTokens: 384_000 }) }
+  const cr = installContextRuntime({ ctx, config: { checkRatio: 0.86 }, state: {} })
+  const route = { provider: 'gateway', model: 'reserve-over-window' }
+  const session = { id: 's-reserve-over-window', requestHeader: () => ({ config: route }) }
+
+  cr.learnWindowCeiling(route, {
+    code: 'CONTEXT_WINDOW_EXCEEDED',
+    status: 400,
+    message: "This model's maximum context length is 200000 tokens.",
+  })
+  const win = await cr.resolveWindow(session)
+  assert.equal(win.window, 200_000)
+  assert.ok(win.reserve > 0 && win.reserve < win.window, `reserve (${win.reserve}) must stay inside the window`)
+  const lines = await cr.linesForSession(session)
+  assert.deepEqual([lines.usable, lines.hard, lines.check], [100_000, 95_000, 86_000])
 })
 
 test('explicit smaller route.maxTokens is not overridden by shared learned reserve, and defaultMaxTokens changes invalidate stale cache', async () => {

@@ -231,7 +231,7 @@ export const isToolHistoryInvalidMessage = (message) => {
 }
 
 export const MIN_LEARNED_WINDOW = 1_024
-export const RATE_OR_QUOTA_LIMIT = /\b(?:rate[\s_-]*limit|tokens?\s+per\s+(?:minute|second|hour|day)|tpm|rpm|tpd|rpd|quota)\b/i
+export const RATE_OR_QUOTA_LIMIT = /\b(?:(?:rate|usage)[\s_-]*limit|(?:tokens?|[\d,]+)\s+per\s+(?:minute|second|hour|day|week|month)|(?:daily|weekly|monthly)\b[^.\n;]{0,60}\blimit|tpm|rpm|tpd|rpd|quota)\b/i
 export const STANDALONE_OUTPUT_TOKENS_LIMIT = /\b(?:output|completion)\s+tokens?\s+limit\b/i
 // Combined input+output overflow (e.g. "input length and max_tokens exceed context limit",
 // "max_tokens and input length exceed context limit") IS genuine context overflow; only
@@ -373,9 +373,11 @@ export function isOutputConfigLimitMessage(message) {
   const text = String(message ?? '')
   if (text === '') return false
   if (isUnrecoverableCombinedOutputLimit(text)) return true
-  if (COMBINED_IO_TOKENS_TERM.test(text)) return false
+  // The combined phrase names both sides itself, so look for the input in the rest of the message.
+  const rest = text.replace(COMBINED_IO_TOKENS_TERM, ' ')
+  if (rest !== text && (parseCombinedOutputReserve(text) !== undefined || INPUT_LENGTH_TERM.test(rest))) return false
   if (INPUT_LENGTH_TERM.test(text) && OUTPUT_LIMIT_TERM.test(text) && CONTEXT_LIMIT_TERM.test(text)) return false
-  return OUTPUT_CONFIG_LIMIT.test(text)
+  return OUTPUT_CONFIG_LIMIT.test(rest)
 }
 
 export function isContextOverflowMessage(message) {
