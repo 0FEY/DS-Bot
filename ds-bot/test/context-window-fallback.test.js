@@ -1668,10 +1668,24 @@ test('usage limits per period and standalone output settings stay out of context
     'Usage limit reached: total prompt and completion tokens limit is 1000000 per day',
     'Total prompt and completion tokens limit is 1,000,000 tokens per month',
     'Daily combined input and output tokens limit is 1000000',
+    'Hourly combined input and output tokens limit is 200000',
+    'Yearly combined input and output tokens limit is 200000',
+    'Combined input and output tokens limit (daily) is 200000',
+    'Total prompt and completion tokens limit per month is 1000000',
+    'Combined input and output tokens limit per week: 1000000',
+    'Combined input and output tokens limit per year is 1000000',
+    'Combined input and output tokens limit is 200000 per 5 hours',
+    'Combined input and output tokens limit is 200000 / min',
   ]
   const outputConfig = [
     '400 max_tokens is too large: combined input and output tokens limit is 128000',
     'max_completion_tokens must be at most 8192; total prompt and completion tokens limit is 128000',
+    'max_tokens: 64000 is invalid; combined input and output tokens limit is 128000',
+    'max_tokens: 64000 is out of range; combined input and output tokens limit is 128000',
+    'max_tokens is too large for input; combined input and output tokens limit is 128000',
+    'total prompt and completion tokens limit exceeded: max_completion_tokens must be at most 8192; total prompt and completion tokens limit is 128000',
+    'Request is invalid: max_tokens exceeds the combined input and output tokens limit of 128000',
+    'max_tokens: 64000 is too large; your request has 20000 input tokens; combined input and output tokens limit is 128000',
   ]
   const ctx = fakeContext()
   ctx.llm = { resolveModelInfo: async () => ({ context: { contextWindow: 1_000_000 }, defaultMaxTokens: 4_000 }) }
@@ -1693,6 +1707,9 @@ test('usage limits per period and standalone output settings stay out of context
     'This model accepts at most 128000 combined input and output tokens. Your request has 100000 input tokens and max_tokens is 64000.',
     'Input tokens plus max_tokens exceed the combined input and output tokens limit of 128000',
     'Combined input and output tokens limit is 128000',
+    'max_tokens is too large: 64000. This model accepts at most 128000 combined input and output tokens and your request has 100000 input tokens.',
+    'max_tokens of 64000 pushes the request over the combined input and output tokens limit of 128000',
+    'Request exceeds the combined input and output tokens limit: max_tokens=64000, limit 128000',
   ]) {
     assert.equal(isOutputConfigLimitMessage(message), false, message)
     assert.equal(isContextOverflowMessage(message), true, message)

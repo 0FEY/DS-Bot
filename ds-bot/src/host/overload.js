@@ -231,7 +231,8 @@ export const isToolHistoryInvalidMessage = (message) => {
 }
 
 export const MIN_LEARNED_WINDOW = 1_024
-export const RATE_OR_QUOTA_LIMIT = /\b(?:(?:rate|usage)[\s_-]*limit|(?:tokens?|[\d,]+)\s+per\s+(?:minute|second|hour|day|week|month)|(?:daily|weekly|monthly)\b[^.\n;]{0,60}\blimit|tpm|rpm|tpd|rpd|quota)\b/i
+// A limit tied to a time period is a usage allowance, never the size of a context window.
+export const RATE_OR_QUOTA_LIMIT = /\b(?:(?:rate|usage)[\s_-]*limit|per\s+(?:(?:\d+|rolling|calendar)[\s-]+)?(?:sec(?:ond)?|min(?:ute)?|hr|hour|day|week|month|year)s?|(?:hourly|daily|weekly|monthly|yearly|annual)\b[^.\n;]{0,60}\blimit|limit\b[^.\n;]{0,20}\b(?:hourly|daily|weekly|monthly|yearly|annual)|tpm|rpm|tpd|rpd|quota)\b|(?:\btokens?|\d)\s*\/\s*(?:sec(?:ond)?|min(?:ute)?|hr|hour|day|week|month|year)\b/i
 export const STANDALONE_OUTPUT_TOKENS_LIMIT = /\b(?:output|completion)\s+tokens?\s+limit\b/i
 // Combined input+output overflow (e.g. "input length and max_tokens exceed context limit",
 // "max_tokens and input length exceed context limit") IS genuine context overflow; only
@@ -240,6 +241,11 @@ const INPUT_LENGTH_TERM = /\b(?:input(?:\s+(?:length|tokens?))?|prompt(?:\s+(?:l
 const OUTPUT_LIMIT_TERM = /\b(?:max[_\s-]?tokens|max[_\s-]?output[_\s-]?tokens|max[_\s-]?completion[_\s-]?tokens)\b/i
 const CONTEXT_LIMIT_TERM = /\b(?:context\s+(?:length|window|limit)|exceed(?:s|ed)?\s+(?:the\s+)?(?:model(?:'s)?\s+)?(?:maximum\s+)?context|too\s+many\s+(?:input|prompt|context)\s+tokens?)\b/i
 export const COMBINED_IO_TOKENS_TERM = /\b(?:combined|total)\s+(?:input\s+(?:and|\+)\s+output|prompt\s+(?:and|\+)\s+completion)\s+tokens?\b/i
+const COMBINED_IO_TOKENS_TERMS = new RegExp(COMBINED_IO_TOKENS_TERM.source, 'gi')
+// The request as a whole, or its input (also together with max_tokens), is what goes over the
+// combined limit. "Request rejected: max_tokens exceeds ..." is still only about the output setting.
+const NOT_OUTPUT_SETTING = String.raw`(?:(?!\bmax[_\s-]?(?:output[_\s-]?|completion[_\s-]?)?tokens\b)[^.\n;]){0,45}`
+const REQUEST_EXCEEDS_COMBINED = new RegExp(String.raw`\b(?:request|input|prompt|messages?)\b${NOT_OUTPUT_SETTING}(?:(?:\b(?:and|plus|with)\s+|\+\s*)['"\x60]?max[_\s-]?(?:output[_\s-]?|completion[_\s-]?)?tokens\b${NOT_OUTPUT_SETTING})?\b(?:exceed(?:s|ed|ing)?|over|(?:greater|larger|more)\s+than)\b[^.\n;]{0,20}${COMBINED_IO_TOKENS_TERM.source}`, 'i')
 const OUTPUT_CONFIG_LIMIT = /\b(?:max[_\s-]?tokens|max[_\s-]?output[_\s-]?tokens|max[_\s-]?completion[_\s-]?tokens)\b[^.\n;]{0,60}\b(?:too\s+(?:large|high|big)|exceed(?:s|ed)?|must\s+be\s+(?:at\s+most|less|<=)|invalid|out\s+of\s+range|greater\s+than|limit|>\s*\d)|\b(?:invalid|unsupported)\s+(?:value\s+for\s+)?[`'"]?(?:max_tokens|max_output_tokens|max_completion_tokens)[`'"]?|\b(?:output|completion)\s+tokens?\s+(?:limit|exceed(?:s|ed)?|too\s+large)\b/i
 const BYTE_PAYLOAD_LIMIT = /(?:^|\b)(?:413(?:\s|:|$|\))|http\s*413\b|status(?:\s+code)?\s*413\b)|(?<![a-z0-9_])request_too_large(?![a-z0-9_])|\b(?:payload|request\s+entity|entity|request\s+body|content|upload)\s+(?:is\s+)?too\s+large\b|\bfailed\s+to\s+buffer\s+the\s+request\s+body\b|\blength\s+limit\s+exceeded\b|\b(?:body|payload|request|content)\s+size\b[^.\n;]{0,40}\b(?:exceed(?:s|ed)?|limit|too\s+large)\b/i
 const CONTEXT_OVERFLOW_PATTERNS = [
@@ -277,8 +283,9 @@ const CONTEXT_WINDOW_LIMIT_PATTERNS = [
 
 const COMBINED_OUTPUT_RESERVE_PATTERNS = [
   /\b(?:asks?\s+for|requested|requesting)\s+([\d,]+)\s+(?:output|completion)\s+tokens?\b/gi,
-  /\bmax[_\s-]?(?:output[_\s-]?|completion[_\s-]?)?tokens?\s*(?:is|of|:|=|\()\s*([\d,]+)/gi,
+  /\bmax[_\s-]?(?:output[_\s-]?|completion[_\s-]?)?tokens?['"`]?\s*(?:is\s+too\s+large\s*)?(?:is|of|:|=|\()\s*([\d,]+)/gi,
 ]
+const REQUEST_INPUT_TOKENS = /\b(\d[\d,]*)\s+(?:input|prompt)\s+tokens?\b|\b(?:input|prompt)(?:\s+(?:length|tokens?))?\s*(?:is|of|:|=|\()?\s*(\d[\d,]*)/i
 const PROVIDER_COMBINED_OUTPUT_RESERVE_PATTERNS = [
   // Anthropic: "input length and `max_tokens` exceed context limit: 140000 + 65536 > 200000"
   /\bcontext(?:\s+tokens?)?\s+limit\s*(?:is|of|:|=|\()\s*[\d,]+\s*\+\s*([\d,]+)\s*>\s*[\d,]+/gi,
@@ -373,11 +380,22 @@ export function isOutputConfigLimitMessage(message) {
   const text = String(message ?? '')
   if (text === '') return false
   if (isUnrecoverableCombinedOutputLimit(text)) return true
-  // The combined phrase names both sides itself, so look for the input in the rest of the message.
-  const rest = text.replace(COMBINED_IO_TOKENS_TERM, ' ')
-  if (rest !== text && (parseCombinedOutputReserve(text) !== undefined || INPUT_LENGTH_TERM.test(rest))) return false
+  // The combined phrase names both sides itself, so look for a rejected output setting in the rest of the message.
+  const rest = text.replace(COMBINED_IO_TOKENS_TERMS, ' ')
+  if (rest !== text) return OUTPUT_CONFIG_LIMIT.test(rest) && !inputTakesPartInCombinedOverflow(text, rest)
   if (INPUT_LENGTH_TERM.test(text) && OUTPUT_LIMIT_TERM.test(text) && CONTEXT_LIMIT_TERM.test(text)) return false
-  return OUTPUT_CONFIG_LIMIT.test(rest)
+  return OUTPUT_CONFIG_LIMIT.test(text)
+}
+
+// Compacting the input only helps when the message says that the request or its input goes over
+// the combined limit, or when the reported input and output add up to more than that limit.
+function inputTakesPartInCombinedOverflow(text, rest) {
+  if (REQUEST_EXCEEDS_COMBINED.test(text)) return true
+  const match = REQUEST_INPUT_TOKENS.exec(rest)
+  const input = parsePositiveTokens(match?.[1] ?? match?.[2])
+  if (input === undefined) return false
+  const limit = parseContextWindowLimit(text)
+  return limit === undefined || input + (parseCombinedOutputReserve(text) ?? 0) > limit
 }
 
 export function isContextOverflowMessage(message) {
