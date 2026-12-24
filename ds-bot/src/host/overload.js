@@ -376,17 +376,6 @@ export function isUnrecoverableCombinedOutputLimit(message) {
   return outputReserve >= combinedLimit || combinedLimit - outputReserve < MIN_LEARNED_WINDOW
 }
 
-export function isOutputConfigLimitMessage(message) {
-  const text = String(message ?? '')
-  if (text === '') return false
-  if (isUnrecoverableCombinedOutputLimit(text)) return true
-  // The combined phrase names both sides itself, so look for a rejected output setting in the rest of the message.
-  const rest = text.replace(COMBINED_IO_TOKENS_TERMS, ' ')
-  if (rest !== text) return OUTPUT_CONFIG_LIMIT.test(rest) && !inputTakesPartInCombinedOverflow(text, rest)
-  if (INPUT_LENGTH_TERM.test(text) && OUTPUT_LIMIT_TERM.test(text) && CONTEXT_LIMIT_TERM.test(text)) return false
-  return OUTPUT_CONFIG_LIMIT.test(text)
-}
-
 // Compacting the input only helps when the message says that the request or its input goes over
 // the combined limit, or when the reported input and output add up to more than that limit.
 function inputTakesPartInCombinedOverflow(text, rest) {
@@ -396,6 +385,17 @@ function inputTakesPartInCombinedOverflow(text, rest) {
   if (input === undefined) return false
   const limit = parseContextWindowLimit(text)
   return limit === undefined || input + (parseCombinedOutputReserve(text) ?? 0) > limit
+}
+
+export function isOutputConfigLimitMessage(message) {
+  const text = String(message ?? '')
+  if (text === '') return false
+  if (isUnrecoverableCombinedOutputLimit(text)) return true
+  // The combined phrase names both sides itself, so look for a rejected output setting in the rest of the message.
+  const rest = text.replace(COMBINED_IO_TOKENS_TERMS, ' ')
+  if (rest !== text) return OUTPUT_CONFIG_LIMIT.test(rest) && !inputTakesPartInCombinedOverflow(text, rest)
+  if (INPUT_LENGTH_TERM.test(text) && OUTPUT_LIMIT_TERM.test(text) && CONTEXT_LIMIT_TERM.test(text)) return false
+  return OUTPUT_CONFIG_LIMIT.test(text)
 }
 
 export function isContextOverflowMessage(message) {
